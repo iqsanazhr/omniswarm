@@ -1,6 +1,7 @@
 {
   "name": "omniswarm",
   "version": "1.0.0",
+  "author": "OmniSwarm Contributors",
   "description": "OmniSwarm — Unified Pure Rust Multi-Agent Swarm Board, Web2API Gateway & Local MCP Desktop App",
   "main": "main.js",
   "scripts": {
