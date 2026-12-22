@@ -1,0 +1,41 @@
+# Rust build artifacts
+target/
+**/*.rs.bk
+*.pdb
+
+# Node / Electron build artifacts
+desktop/node_modules/
+desktop/dist/
+desktop/bin/
+node_modules/
+dist/
+npm-debug.log*
+
+# Local runtime state, secrets, credentials & databases (NEVER commit!)
+.env
+.env.*
+*.db
+*.db-wal
+*.db-shm
+*.sqlite
+*.sqlite3
+*.log
+cookies.json
+config.json
+admin-token.txt
+secret-token.txt
+public-url.txt
+cdp-profiles/
+logs/
+shots/
+undo/
+swarms/
+_automations.json
+*-settings.json
+
+# OS / Editor
+.DS_Store
+Thumbs.db
+desktop.ini
+.vscode/
+.idea/

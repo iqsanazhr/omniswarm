@@ -1,0 +1,974 @@
+<!doctype html>
+<html lang="id">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Gemini Omni - Pusat Kontrol Lokal</title>
+  <link rel="icon" type="image/png" href="/static/favicon.png">
+  <link rel="stylesheet" href="/static/style.css">
+</head>
+<body>
+  <div id="loginView" class="login-wrap">
+    <div class="login-shell">
+      <div class="login-card">
+        <div class="login-titlebar">
+          <div class="traffic-lights" aria-hidden="true">
+            <span class="tl-dot tl-red"></span>
+            <span class="tl-dot tl-yellow"></span>
+            <span class="tl-dot tl-green"></span>
+          </div>
+          <div class="login-utils">
+            <button id="loginLangBtn" type="button" class="mac-pill-btn" aria-label="Ganti bahasa">ID/EN</button>
+            <button id="loginThemeBtn" type="button" class="icon-btn" title="Mode Gelap" aria-label="Mode Gelap" aria-pressed="false">
+              <svg class="theme-ico-sun" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="5"/><line x1="12" y1="1" x2="12" y2="3"/><line x1="12" y1="21" x2="12" y2="23"/><line x1="4.22" y1="4.22" x2="5.64" y2="5.64"/><line x1="18.36" y1="18.36" x2="19.78" y2="19.78"/><line x1="1" y1="12" x2="3" y2="12"/><line x1="21" y1="12" x2="23" y2="12"/><line x1="4.22" y1="19.78" x2="5.64" y2="18.36"/><line x1="18.36" y1="5.64" x2="19.78" y2="4.22"/></svg>
+              <svg class="theme-ico-moon" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z"/></svg>
+            </button>
+          </div>
+        </div>
+
+        <div class="login-body">
+          <div class="login-brand">
+            <img src="/static/logo.png" alt="Gemini Omni" class="brand-logo-lg" width="44" height="44">
+            <div>
+              <h1 class="login-title">Gemini Omni</h1>
+              <p class="muted" data-i18n="login_sub">Pusat Kontrol Daemon Lokal (127.0.0.1)</p>
+            </div>
+          </div>
+
+          <div class="login-guide-box">
+            <strong data-i18n="login_where_title">Di mana token admin?</strong>
+            <p class="muted" data-i18n="login_where_desc">Salin isi file <code>admin-token.txt</code> di folder <code>gemini-omni</code> untuk masuk ke dashboard lokal.</p>
+          </div>
+          <form id="loginForm">
+            <label for="tokenInput" data-i18n="login_token_label">Token Admin (admin-token.txt)</label>
+            <div class="input-with-btn">
+              <input id="tokenInput" type="password" autocomplete="current-password" placeholder="Tempel token admin di sini..." required>
+              <button id="toggleTokenBtn" type="button" class="btn btn-sm" aria-label="Tampilkan token" data-i18n="btn_show">Lihat</button>
+            </div>
+            <div id="totpWrap" class="hidden">
+              <label for="totpInput" data-i18n="login_totp_label">Kode TOTP (6 digit)</label>
+              <input id="totpInput" type="text" maxlength="6" inputmode="numeric" placeholder="123456">
+            </div>
+            <button id="loginSubmitBtn" type="submit" class="btn primary full" data-i18n="login_submit">Masuk ke Pusat Kontrol</button>
+            <p id="loginErr" class="err" role="alert"></p>
+          </form>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <div id="appView" class="app-frame hidden">
+    <a href="#mainContent" class="skip-link">Lompat ke konten utama</a>
+    <div class="mac-window" id="macWindow">
+      <header class="topbar">
+        <div class="topbar-left">
+          <div class="topbar-brand-group">
+            <div class="traffic-lights" aria-hidden="true">
+              <span class="tl-dot tl-red"></span>
+              <span class="tl-dot tl-yellow"></span>
+              <button type="button" class="tl-dot tl-green" title="Toggle Sidebar" onclick="document.getElementById('collapseSidebarBtn').click()"></button>
+            </div>
+            <button id="mobileMenuBtn" type="button" class="icon-btn mobile-drawer-btn" aria-label="Buka menu navigasi" aria-expanded="false" aria-controls="sidebarNav">
+              <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" aria-hidden="true">
+                <rect x="3" y="4" width="18" height="16" rx="2.5"/><line x1="9" y1="4" x2="9" y2="20"/>
+              </svg>
+            </button>
+          </div>
+        </div>
+
+        <div class="topbar-center">
+          <button id="statusPill" type="button" class="titlebar-status tabular" title="Klik untuk melihat Changelog">Memuat...</button>
+        </div>
+
+        <div class="top-actions">
+          <button id="refreshAllBtn" type="button" class="icon-btn" data-i18n-title="btn_refresh" title="Segarkan" aria-label="Segarkan">
+            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="23 4 23 10 17 10"/><path d="M20.49 15a9 9 0 1 1-2.12-9.36L23 10"/></svg>
+          </button>
+          <button id="themeBtn" type="button" class="icon-btn" title="Mode Gelap" aria-label="Mode Gelap" aria-pressed="false">
+            <svg class="theme-ico-sun" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="5"/><line x1="12" y1="1" x2="12" y2="3"/><line x1="12" y1="21" x2="12" y2="23"/><line x1="4.22" y1="4.22" x2="5.64" y2="5.64"/><line x1="18.36" y1="18.36" x2="19.78" y2="19.78"/><line x1="1" y1="12" x2="3" y2="12"/><line x1="21" y1="12" x2="23" y2="12"/><line x1="4.22" y1="19.78" x2="5.64" y2="18.36"/><line x1="18.36" y1="5.64" x2="19.78" y2="4.22"/></svg>
+            <svg class="theme-ico-moon" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z"/></svg>
+          </button>
+
+          <div class="acct-switcher">
+            <button id="acctSwitcherBtn" type="button" class="acct-trigger" aria-haspopup="true" aria-expanded="false" aria-controls="acctDropdown">
+              <span id="acctSwitcherAvatar" class="avatar avatar-c0">OP</span>
+              <span class="acct-trigger-meta">
+                <span id="acctSwitcherLabel">Auto Pool</span>
+                <span id="acctSwitcherSub" class="acct-trigger-sub">0 akun aktif</span>
+              </span>
+              <svg class="acct-chevron" width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="6 9 12 15 18 9"/></svg>
+            </button>
+            <div id="acctDropdown" class="acct-dropdown hidden" role="menu" aria-label="Pengalih akun cepat">
+              <div class="acct-dropdown-head">
+                <strong style="font-size: 0.82rem;">Pool Akun Gemini</strong>
+                <span id="acctDropdownMode" class="pill pill-accent">priority_failover</span>
+              </div>
+              <div id="acctDropdownList" class="acct-dropdown-list"></div>
+              <div class="row wrap">
+                <button id="ddAddAccountBtn" type="button" class="btn btn-sm primary grow">+ Tambah Akun</button>
+                <button type="button" class="btn btn-sm" data-jump-tab="accounts">Kelola</button>
+              </div>
+            </div>
+          </div>
+        </div>
+      </header>
+
+      <div id="drawerBackdrop" class="drawer-backdrop hidden" aria-hidden="true"></div>
+
+      <div class="layout" id="appLayout">
+        <nav id="sidebarNav" class="sidebar" aria-label="Navigasi utama">
+          <div class="sidebar-scroll">
+            <div class="nav-group">
+              <div class="nav-label-row">
+                <div class="nav-label" data-i18n="grp_start">Utama</div>
+                <button id="collapseSidebarBtn" type="button" class="icon-btn sidebar-toggle-btn" title="Ciutkan sidebar" aria-label="Ciutkan sidebar" aria-expanded="true" aria-controls="sidebarNav">
+                  <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" aria-hidden="true">
+                    <rect x="3" y="4" width="18" height="16" rx="2.5"/><line x1="9" y1="4" x2="9" y2="20"/>
+                  </svg>
+                </button>
+              </div>
+              <button type="button" class="nav active" data-tab="dashboard" aria-label="Dasbor" aria-current="page">
+                <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" aria-hidden="true"><rect x="3" y="3" width="7" height="9" rx="1.5"/><rect x="14" y="3" width="7" height="5" rx="1.5"/><rect x="14" y="12" width="7" height="9" rx="1.5"/><rect x="3" y="16" width="7" height="5" rx="1.5"/></svg>
+                <span class="nav-text" data-i18n="tab_dashboard">Dasbor</span>
+              </button>
+              <button type="button" class="nav" data-tab="accounts" aria-label="Akun dan Routing">
+                <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" aria-hidden="true"><path d="M17 21v-2a4 4 0 0 0-4-4H5a4 4 0 0 0-4 4v2"/><circle cx="9" cy="7" r="4"/><path d="M23 21v-2a4 4 0 0 0-3-3.87"/><path d="M16 3.13a4 4 0 0 1 0 7.75"/></svg>
+                <span class="nav-text" data-i18n="tab_accounts">Akun &amp; Routing</span>
+                <span id="accountsNavCount" class="nav-badge nav-badge-neutral hidden">0</span>
+              </button>
+              <button type="button" class="nav" data-tab="usage" aria-label="Usage dan Limit">
+                <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" aria-hidden="true"><line x1="18" y1="20" x2="18" y2="10"/><line x1="12" y1="20" x2="12" y2="4"/><line x1="6" y1="20" x2="6" y2="14"/></svg>
+                <span class="nav-text" data-i18n="tab_usage">Usage &amp; Limit</span>
+              </button>
+              <button type="button" class="nav" data-tab="tutorial" aria-label="Panduan Pemakaian">
+                <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" aria-hidden="true"><path d="M4 19.5A2.5 2.5 0 0 1 6.5 17H20"/><path d="M6.5 2H20v20H6.5A2.5 2.5 0 0 1 4 19.5v-15A2.5 2.5 0 0 1 6.5 2z"/></svg>
+                <span class="nav-text" data-i18n="tab_tutorial">Panduan</span>
+              </button>
+            </div>
+
+            <div class="nav-group">
+              <div class="nav-label" data-i18n="grp_work">Kerja</div>
+              <button type="button" class="nav" data-tab="chat" aria-label="Chat Agen Lokal">
+                <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" aria-hidden="true"><path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"/></svg>
+                <span class="nav-text" data-i18n="tab_chat">Chat Agen Lokal</span>
+              </button>
+              <button type="button" class="nav" data-tab="skills" aria-label="Skill FTS5">
+                <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" aria-hidden="true"><polygon points="12 2 2 7 12 12 22 7 12 2"/><polyline points="2 17 12 22 22 17"/><polyline points="2 12 12 17 22 12"/></svg>
+                <span class="nav-text" data-i18n="tab_skills">Skill (FTS5)</span>
+              </button>
+              <button type="button" class="nav" data-tab="tools" aria-label="Plugin dan Tool">
+                <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" aria-hidden="true"><path d="M14.7 6.3a1 1 0 0 0 0 1.4l1.6 1.6a1 1 0 0 0 1.4 0l3.77-3.77a6 6 0 0 1-7.94 7.94l-6.91 6.91a2.12 2.12 0 0 1-3-3l6.91-6.91a6 6 0 0 1 7.94-7.94l-3.76 3.76z"/></svg>
+                <span class="nav-text" data-i18n="tab_tools">Plugin &amp; Tool</span>
+              </button>
+            </div>
+
+            <div class="nav-group">
+              <div class="nav-label" data-i18n="grp_system">Sistem &amp; Keamanan</div>
+              <button type="button" class="nav" data-tab="gateway" aria-label="Gateway API">
+                <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" aria-hidden="true"><circle cx="12" cy="12" r="9"/><line x1="3.6" y1="9" x2="20.4" y2="9"/><line x1="3.6" y1="15" x2="20.4" y2="15"/></svg>
+                <span class="nav-text" data-i18n="tab_gateway">Gateway API</span>
+              </button>
+              <button type="button" class="nav" data-tab="approvals" aria-label="Persetujuan dan Undo">
+                <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" aria-hidden="true"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/></svg>
+                <span class="nav-text" data-i18n="tab_approvals">Persetujuan &amp; Undo</span>
+                <span id="pendingBadge" class="nav-badge hidden">0</span>
+              </button>
+              <button type="button" class="nav" data-tab="workspace" aria-label="Ruang Kerja">
+                <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" aria-hidden="true"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><polyline points="14 2 14 8 20 8"/></svg>
+                <span class="nav-text" data-i18n="tab_workspace">Ruang Kerja</span>
+              </button>
+              <button type="button" class="nav" data-tab="logs" aria-label="Log dan Pengaturan">
+                <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" aria-hidden="true"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9c.26.6.85 1 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg>
+                <span class="nav-text" data-i18n="tab_logs">Log &amp; Pengaturan</span>
+              </button>
+            </div>
+          </div>
+
+          <div class="sidebar-footer">
+            <div class="sidebar-daemon-row">
+              <span class="status-dot dot-ok"></span>
+              <span class="sidebar-daemon-label tabular">127.0.0.1:8768</span>
+              <button id="langBtn" type="button" class="sidebar-mini-btn" aria-label="Ganti bahasa" title="Ganti bahasa">ID/EN</button>
+            </div>
+            <div class="sidebar-footer-actions">
+              <button id="emergencyBtn" type="button" class="sidebar-action-btn is-danger" title="Hentikan paksa semua proses latar belakang">
+                <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polygon points="13 2 3 14 12 14 11 22 21 10 12 10 13 2"/></svg>
+                <span class="nav-text" data-i18n="btn_emergency">Kill Darurat</span>
+              </button>
+              <button id="logoutBtn" type="button" class="sidebar-action-btn" title="Keluar sesi admin">
+                <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M9 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h4"/><polyline points="16 17 21 12 16 7"/><line x1="21" y1="12" x2="9" y2="12"/></svg>
+                <span class="nav-text" data-i18n="btn_logout">Keluar</span>
+              </button>
+            </div>
+          </div>
+        </nav>
+
+      <main id="mainContent" class="content" tabindex="-1">
+        <!-- 1. DASBOR (MACOS SEQUOIA HIG LAYOUT) -->
+        <section id="tab-dashboard" class="tab active">
+          <div class="page-head">
+            <div>
+              <p class="cg-kicker">Pusat Kontrol Lokal · 127.0.0.1</p>
+              <h2 data-i18n="dash_title">Ringkasan Sistem</h2>
+            </div>
+            <div class="row wrap">
+              <button id="dashAddAccountBtn" type="button" class="btn primary btn-sm">+ Tambah Akun</button>
+            </div>
+          </div>
+
+          <!-- 1) Calm 4-column Tonal Editorial Metric Strip -->
+          <div class="cg-kpi-strip" id="statCards">
+            <div class="kpi-tile featured">
+              <span class="kpi-label">Requests (24j)</span>
+              <p class="kpi-val">-</p>
+              <span class="kpi-sub">Memuat telemetri...</span>
+            </div>
+            <div class="kpi-tile">
+              <span class="kpi-label">RAM Sistem</span>
+              <p class="kpi-val">-</p>
+              <span class="kpi-sub">Memuat...</span>
+            </div>
+            <div class="kpi-tile">
+              <span class="kpi-label">CPU</span>
+              <p class="kpi-val">-</p>
+              <span class="kpi-sub">Memuat...</span>
+            </div>
+            <div class="kpi-tile">
+              <span class="kpi-label">Cooldown / 429</span>
+              <p class="kpi-val">-</p>
+              <span class="kpi-sub">24 jam terakhir</span>
+            </div>
+          </div>
+
+          <!-- 2) Balanced 2-Column Editorial Sheets (Pool Akun | Trafik 24 Jam) -->
+          <div class="cg-main-grid">
+            <div class="card wallet-card">
+              <div>
+                <div class="row-between">
+                  <span class="kpi-label">Pool Akun Aktif</span>
+                  <span id="dashRoutingPill" class="pill pill-accent">priority_failover</span>
+                </div>
+                <div id="dashAccountsHero" class="wallet-hero-num">0 akun</div>
+                <div class="row wrap">
+                  <button type="button" class="btn btn-sm primary" data-jump-tab="accounts">Kelola Akun</button>
+                  <button id="dashVerifyAllBtn" type="button" class="btn btn-sm">Verifikasi Sesi</button>
+                </div>
+              </div>
+              <div>
+                <div class="row-between" style="margin-top: 1.1rem;">
+                  <span class="kpi-label">Akun Terdaftar</span>
+                  <span id="dashTierSummary" class="muted" style="font-size: 0.76rem;">Tier: -</span>
+                </div>
+                <div id="dashWalletGrid" class="wallet-grid">
+                  <div class="empty-box" style="grid-column: 1 / -1; padding: 0.7rem;">Memuat daftar akun...</div>
+                </div>
+              </div>
+            </div>
+
+            <div class="card chart-card">
+              <div class="row-between">
+                <h3>Trafik 24 Jam</h3>
+                <button type="button" class="btn btn-sm" data-jump-tab="usage">Detail</button>
+              </div>
+              <div id="dashTrafficChart" class="line-chart-wrap" style="height: 205px;" aria-label="Grafik garis trafik 24 jam">
+                <div class="empty-box" style="width: 100%; align-self: center;">Belum ada request tercatat dalam 24 jam terakhir.</div>
+              </div>
+              <div class="chart-legend">
+                <span><span class="legend-dot" style="background: var(--teal);"></span>Sukses (2xx)</span>
+                <span><span class="legend-dot" style="background: var(--amber);"></span>Limit (429)</span>
+                <span><span class="legend-dot" style="background: var(--rose);"></span>Error / 401</span>
+              </div>
+            </div>
+          </div>
+
+          <!-- 3) Secondary Editorial Sheet (Kesiapan & Job | Tunnel MCP) -->
+          <div class="obsidian-panel">
+            <div>
+              <div class="row-between" style="margin-bottom: 0.75rem;">
+                <h3 data-i18n="onb_title">Kesiapan &amp; Job</h3>
+                <span id="onbSummaryPill" class="pill pill-amber">Memeriksa...</span>
+              </div>
+              <div id="onboardingStrip" style="margin-bottom: 1rem;">
+                <div id="onbChips" class="chip-row"></div>
+              </div>
+              <div class="row-between" style="margin-bottom: 0.5rem;">
+                <strong style="font-size: 0.84rem; color: var(--ed-ink);" data-i18n="jobs_title">Job Latar Belakang</strong>
+                <span class="muted" style="font-size: 0.75rem;">ProcessSupervisor</span>
+              </div>
+              <div id="jobsList" class="obsidian-list"></div>
+            </div>
+
+            <div class="obsidian-detail">
+              <div class="row-between" style="margin-bottom: 0.65rem;">
+                <h3 data-i18n="tunnel_title">Tunnel MCP</h3>
+                <span id="tunnelBadge" class="pill">inactive</span>
+              </div>
+
+              <div class="form-grid-3">
+                <div>
+                  <label for="tunnelMode" data-i18n="lbl_mode">Mode Tunnel</label>
+                  <select id="tunnelMode">
+                    <option value="tailscale">tailscale (URL permanen)</option>
+                    <option value="cloudflare">cloudflare (URL sementara)</option>
+                    <option value="none">none (lokal saja)</option>
+                  </select>
+                </div>
+                <div>
+                  <label for="tunnelExpose" data-i18n="lbl_expose">Eksposur Tailscale</label>
+                  <select id="tunnelExpose">
+                    <option value="private">private (Serve - tailnet)</option>
+                    <option value="public">public (Funnel - internet)</option>
+                  </select>
+                </div>
+                <div>
+                  <label for="tunnelHttpsPort" data-i18n="lbl_https_port">Port HTTPS</label>
+                  <select id="tunnelHttpsPort">
+                    <option value="443">443</option>
+                    <option value="8443">8443</option>
+                    <option value="10000">10000</option>
+                  </select>
+                </div>
+              </div>
+
+              <div class="row wrap" style="margin-top: 12px; margin-bottom: 12px;">
+                <button id="tunnelStartBtn" type="button" class="btn btn-sm primary" data-i18n="btn_start_tunnel">Buka Tunnel MCP</button>
+                <button id="tunnelStopBtn" type="button" class="btn btn-sm danger-subtle" data-i18n="btn_stop_tunnel">Hentikan Tunnel</button>
+              </div>
+
+              <label for="tunnelMcpUrl" data-i18n="lbl_tunnel_url">URL Endpoint MCP Aktif</label>
+              <div class="row">
+                <input id="tunnelMcpUrl" readonly placeholder="Belum ada tunnel aktif. Klik Buka Tunnel MCP di atas." class="grow mono">
+                <button id="copyTunnelUrlBtn" type="button" class="btn" data-i18n="btn_copy">Salin</button>
+              </div>
+              <p id="tunnelErr" class="err" role="alert"></p>
+            </div>
+          </div>
+        </section>
+
+        <!-- 1B. AKUN & ROUTING MULTI-ACCOUNT -->
+        <section id="tab-accounts" class="tab">
+          <div class="page-head">
+            <div>
+              <h2 data-i18n="acc_title">Akun &amp; Routing</h2>
+            </div>
+            <div class="row wrap">
+              <button id="nativeLoginBtn" type="button" class="btn primary btn-pill">Login Google (Native)</button>
+              <button id="verifyAllAccountsBtn" type="button" class="btn btn-pill">Verifikasi Semua</button>
+              <button id="openAddAccountBtn" type="button" class="btn accent btn-pill">+ Tambah Akun</button>
+            </div>
+          </div>
+
+          <div class="card">
+            <div class="row-between wrap" style="margin-bottom: 0.65rem;">
+              <h3>Strategi Routing</h3>
+            </div>
+            <div class="form-grid-3">
+              <div>
+                <label for="routingStrategySelect">Mode Routing</label>
+                <select id="routingStrategySelect">
+                  <option value="priority_failover">Priority Failover (Urut prioritas, pindah saat 429/limit)</option>
+                  <option value="round_robin">Round Robin (Bagi beban merata antar akun)</option>
+                  <option value="pinned">Pinned Account (Kunci ke 1 akun pilihan)</option>
+                </select>
+              </div>
+              <div id="pinnedAccountWrap">
+                <label for="pinnedAccountSelect">Akun Ter-pin (jika mode Pinned)</label>
+                <select id="pinnedAccountSelect">
+                  <option value="">(Tidak ada akun ter-pin)</option>
+                </select>
+              </div>
+              <div style="display: flex; align-items: flex-end;">
+                <button id="saveRoutingBtn" type="button" class="btn primary" style="width: 100%;">Simpan Strategi Routing</button>
+              </div>
+            </div>
+          </div>
+
+          <div class="card">
+            <div class="row-between wrap" style="margin-bottom: 0.5rem;">
+              <h3>Daftar Akun</h3>
+              <span id="accountsTotalBadge" class="pill pill-cobalt tabular">0 akun</span>
+            </div>
+            <div id="accountsList" class="list-stack">
+              <div class="empty-box">Memuat daftar akun...</div>
+            </div>
+          </div>
+        </section>
+
+        <!-- 1C. USAGE & LIMIT MONITOR -->
+        <section id="tab-usage" class="tab">
+          <div class="page-head">
+            <div>
+              <h2 data-i18n="usage_title">Usage &amp; Limit</h2>
+            </div>
+            <div class="row wrap">
+              <button id="exportUsageJsonBtn" type="button" class="btn btn-sm">JSON</button>
+              <button id="exportUsageCsvBtn" type="button" class="btn btn-sm">CSV</button>
+              <button id="refreshUsageBtn" type="button" class="btn btn-sm icon-btn primary" data-i18n-title="btn_refresh" title="Segarkan" aria-label="Segarkan">
+                <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="23 4 23 10 17 10"/><path d="M20.49 15a9 9 0 1 1-2.12-9.36L23 10"/></svg>
+              </button>
+            </div>
+          </div>
+
+          <div class="usage-toolbar">
+            <div class="segmented-control" id="usageRangePills" role="group" aria-label="Rentang waktu pemakaian">
+              <button type="button" class="seg-btn" data-usage-range="1h">1 Jam</button>
+              <button type="button" class="seg-btn primary" data-usage-range="24h">24 Jam</button>
+              <button type="button" class="seg-btn" data-usage-range="7d">7 Hari</button>
+              <button type="button" class="seg-btn" data-usage-range="30d">30 Hari</button>
+            </div>
+            <div class="row wrap">
+              <label for="usageAccountFilter" class="sr-only">Filter Akun</label>
+              <select id="usageAccountFilter" class="w-sm" aria-label="Filter akun">
+                <option value="">Semua Akun</option>
+              </select>
+              <label for="usageStatusFilter" class="sr-only">Filter Status</label>
+              <select id="usageStatusFilter" class="w-xs" aria-label="Filter status HTTP">
+                <option value="">Semua Status</option>
+                <option value="200">200 OK</option>
+                <option value="429">429 Limit</option>
+                <option value="401">401 Auth</option>
+              </select>
+            </div>
+          </div>
+
+          <div class="stat-grid" id="usageSummaryCards"></div>
+
+          <div class="section-head">
+            <h3>Kuota Akun</h3>
+            <button id="refreshRealtimeQuotaBtn" type="button" class="btn btn-sm">
+              <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="23 4 23 10 17 10"/><path d="M20.49 15a9 9 0 1 1-2.12-9.36L23 10"/></svg>
+              <span class="btn-label">Refresh Kuota</span>
+            </button>
+          </div>
+          <div id="usageQuotaGrid" class="quota-grid">
+            <div class="empty-box" style="grid-column: 1 / -1;">Memuat data kuota...</div>
+          </div>
+
+          <div class="card">
+            <div class="row-between wrap">
+              <h3 id="usageChartTitle">Tren Request (24 Jam)</h3>
+              <div class="chart-legend" style="margin-top: 0;">
+                <span><span class="legend-dot" style="background: var(--teal);"></span>Sukses (2xx)</span>
+                <span><span class="legend-dot" style="background: var(--amber);"></span>Limit (429)</span>
+                <span><span class="legend-dot" style="background: var(--rose);"></span>Error / 401</span>
+              </div>
+            </div>
+            <div id="usageBarChart" class="line-chart-wrap" style="height: 210px;" aria-label="Grafik garis tren pemakaian"></div>
+          </div>
+
+          <div class="card">
+            <div class="row-between wrap" style="margin-bottom: 0.65rem;">
+              <h3>Log Request Terbaru</h3>
+              <span id="usageEventsCount" class="pill tabular">0 event</span>
+            </div>
+            <div class="table-wrap">
+              <table class="data-table">
+                <thead>
+                  <tr>
+                    <th>Waktu</th>
+                    <th>Akun</th>
+                    <th>Model</th>
+                    <th>Status</th>
+                    <th>Latensi</th>
+                    <th>Karakter (In/Out)</th>
+                    <th>Catatan</th>
+                  </tr>
+                </thead>
+                <tbody id="usageEventsTableBody">
+                  <tr><td colspan="7" class="muted" style="text-align: center; padding: 1.2rem;">Belum ada event pemakaian tercatat.</td></tr>
+                </tbody>
+              </table>
+            </div>
+          </div>
+        </section>
+
+        <!-- 2. PANDUAN PEMAKAIAN -->
+        <section id="tab-tutorial" class="tab">
+          <div class="page-head">
+            <div>
+              <h2 data-i18n="tut_title">Panduan Pemakaian</h2>
+            </div>
+          </div>
+
+          <div id="tutorialSteps" class="tutorial-grid"></div>
+
+          <div class="split-2">
+            <div class="card accent-top-cobalt">
+              <h3 data-i18n="tut_ports_title">Peta 3 Port Layanan</h3>
+              <ul class="clean-list">
+                <li><strong>:8081 - LLM Gateway</strong>: API kompatibel OpenAI (<code>/v1/chat/completions</code>) dan Google Gemini (<code>/v1beta/models</code>) memakai cookie pool.</li>
+                <li><strong>:8767 - PC MCP Server</strong>: 68 tool bawaan PC + tool plugin eksternal lewat <code>/{token}/mcp</code> dan <code>/{token}/sse</code>.</li>
+                <li><strong>127.0.0.1:8768 - Admin SPA</strong>: Dashboard lokal ini (terikat localhost saja, memakai token dari <code>admin-token.txt</code>).</li>
+              </ul>
+            </div>
+
+            <div class="card accent-top-amber">
+              <h3 data-i18n="tut_cli_title">Perintah CLI Cepat (PowerShell)</h3>
+              <div class="code-copy-box">
+                <pre id="cliCheatSheet" class="mono">.\scripts\start.ps1 -Tunnel tailscale -Expose public
+.\scripts\start.ps1 -Tunnel cloudflare
+.\target\release\gemini-omni.exe connect claude --write
+.\target\release\gemini-omni.exe launch claude
+.\target\release\gemini-omni.exe mcp-token --ttl 1h --scope readonly
+.\target\release\gemini-omni.exe cdp-login
+.\target\release\gemini-omni.exe plugins enable rea
+.\target\release\gemini-omni.exe skills sync
+.\scripts\start.ps1 -Status</pre>
+                <button id="copyCliBtn" type="button" class="btn btn-sm" data-i18n="btn_copy">Salin</button>
+              </div>
+            </div>
+          </div>
+        </section>
+
+        <!-- 3. CHAT AGEN LOKAL -->
+        <section id="tab-chat" class="tab">
+          <div class="page-head">
+            <div>
+              <h2 data-i18n="chat_title">Chat Agen Lokal</h2>
+            </div>
+            <div class="row wrap">
+              <span id="chatModelStatus" class="pill">Menunggu sinkronisasi model...</span>
+              <button id="chatSyncModelsBtn" type="button" class="btn btn-sm">Sync Model</button>
+            </div>
+          </div>
+          <div id="chatAuthWarn" class="notice-banner hidden" role="status"></div>
+
+          <div class="card chat-card-drop" id="chatCard">
+            <div class="chip-row" id="chatStarterChips">
+              <button type="button" class="chip chip-btn" data-prompt="Cek info CPU, RAM, dan disk PC ini">Cek info sistem PC</button>
+              <button type="button" class="chip chip-btn" data-prompt="Lihat isi folder proyek saat ini dengan list_directory">Lihat isi folder</button>
+              <button type="button" class="chip chip-btn" data-prompt="Cari skill yang tersedia untuk debugging">Cari skill debugging</button>
+              <button type="button" class="chip chip-btn" data-prompt="/rust-anything Ringkas struktur proyek ini">Pakai /rust-anything</button>
+            </div>
+
+            <div id="chatLog" class="chat-log" aria-live="polite">
+              <div class="empty-box" data-i18n="chat_empty">Belum ada percakapan. Pilih contoh di atas, lampirkan file (gambar, PDF, PPT, dokumen), atau ketik perintah di bawah.</div>
+            </div>
+
+            <div id="chatAttachmentsBar" class="chat-attachments-bar hidden" aria-label="Lampiran file"></div>
+
+            <form id="chatForm" class="row wrap chat-form">
+              <label for="chatAccountSelect" class="sr-only">Akun Target</label>
+              <select id="chatAccountSelect" class="w-sm" aria-label="Pilih akun target">
+                <option value="">Auto Pool</option>
+              </select>
+              <label for="chatModel" class="sr-only">Model</label>
+              <select id="chatModel" class="w-md" aria-label="Pilih model Gemini Web"></select>
+              <label for="chatThinkLevel" class="sr-only">Thinking level</label>
+              <select id="chatThinkLevel" class="w-sm" aria-label="Pilih thinking level">
+                <option value="low">Low - Fast and efficient</option>
+                <option value="medium">Medium - Balanced depth</option>
+                <option value="high" selected>High - Extra thorough</option>
+              </select>
+              <input id="chatFileInput" type="file" class="hidden" multiple accept="image/*,.pdf,.ppt,.pptx,.doc,.docx,.xls,.xlsx,.csv,.tsv,.txt,.md,.json,.xml,.html,.css,.js,.ts,.tsx,.py,.rs,.ps1,.sh,.yaml,.yml,.toml,.zip,.rtf">
+              <button id="chatAttachBtn" type="button" class="btn btn-sm" title="Lampirkan file (gambar, PDF, PPT, DOCX, XLSX, TXT, kode — maks 6 file, 15 MB/file)" aria-label="Lampirkan file">
+                + File
+              </button>
+              <label for="chatInput" class="sr-only">Prompt</label>
+              <input id="chatInput" placeholder="Ketik perintah, /nama-skill, atau drag-drop/paste file..." class="grow">
+              <button id="chatSendBtn" type="submit" class="btn primary" data-i18n="btn_send">Kirim Perintah</button>
+            </form>
+          </div>
+        </section>
+
+        <!-- 4. SKILL (FTS5) -->
+        <section id="tab-skills" class="tab">
+          <div class="page-head">
+            <div>
+              <h2 data-i18n="skills_title">Skill (FTS5)</h2>
+            </div>
+            <button id="skillSyncBtn" type="button" class="btn primary" data-i18n="btn_sync_skills">Sinkronkan Skill</button>
+          </div>
+
+          <div class="card">
+            <form id="skillSearchForm" class="row wrap">
+              <label for="skillQuery" class="sr-only">Kata kunci skill</label>
+              <input id="skillQuery" placeholder="Cari skill (mis. rust-anything, anti-ui-slop, debugging)..." class="grow">
+              <button id="skillSearchBtn" type="submit" class="btn primary" data-i18n="btn_search">Cari Skill</button>
+            </form>
+            <div id="skillResults" class="list-stack"></div>
+          </div>
+        </section>
+
+        <!-- 5. PLUGIN & TOOL -->
+        <section id="tab-tools" class="tab">
+          <div class="page-head">
+            <div>
+              <h2 data-i18n="tools_page_title">Plugin &amp; Tool</h2>
+            </div>
+            <button id="syncPluginsBtn" type="button" class="btn primary" data-i18n="btn_sync_plugins">Sinkronkan Plugin</button>
+          </div>
+
+          <div class="card accent-top-amber">
+            <div class="row-between wrap">
+              <h3 data-i18n="plugins_card_title">Plugin Terdeteksi (REA, rust-anything, AGY, Claude)</h3>
+              <div class="row wrap">
+                <input id="pluginSearchInput" type="search" placeholder="Filter plugin..." class="w-sm" aria-label="Filter plugin">
+                <select id="pluginStatusFilter" class="w-xs" aria-label="Filter status plugin">
+                  <option value="all">Semua</option>
+                  <option value="enabled">Aktif</option>
+                  <option value="disabled">Nonaktif</option>
+                </select>
+              </div>
+            </div>
+            <div id="pluginsList" class="list-stack"></div>
+          </div>
+
+          <div class="card">
+            <details>
+              <summary class="summary-toggle" data-i18n="custom_mcp_summary">Tambah atau Kelola Server MCP Custom</summary>
+              <form id="customMcpForm" class="form-grid-3" style="margin-top: 12px;">
+                <div>
+                  <label for="mcpId">ID Server</label>
+                  <input id="mcpId" placeholder="mis. github-custom" required>
+                </div>
+                <div>
+                  <label for="mcpTransport">Transport</label>
+                  <select id="mcpTransport">
+                    <option value="stdio">stdio</option>
+                    <option value="http">http</option>
+                  </select>
+                </div>
+                <div>
+                  <label for="mcpCmdOrUrl">Command / URL</label>
+                  <input id="mcpCmdOrUrl" placeholder="npx atau https://..." required>
+                </div>
+                <div class="span-2">
+                  <label for="mcpArgs">Args (pisahkan dengan spasi, opsional)</label>
+                  <input id="mcpArgs" placeholder="-y @modelcontextprotocol/server-github">
+                </div>
+                <div class="align-end">
+                  <button type="submit" class="btn primary full" data-i18n="btn_add_mcp">Tambah Server MCP</button>
+                </div>
+              </form>
+              <div id="customMcpList" class="list-stack" style="margin-top: 12px;"></div>
+            </details>
+          </div>
+
+          <div class="card accent-top-cobalt">
+            <div class="row-between wrap">
+              <h3 data-i18n="policies_title">Kebijakan Tool</h3>
+              <div class="row wrap">
+                <label for="mcpExposureSelect" class="sr-only">Mode Eksposur MCP</label>
+                <select id="mcpExposureSelect" class="w-md" aria-label="Mode Eksposur MCP Gemini Web">
+                  <option value="compact">MCP Compact: 9 Meta-Tools (Hemat Token)</option>
+                  <option value="curated">MCP Curated: 9 Meta-Tools + 15 Inti</option>
+                  <option value="full">MCP Full: Semua Tool Mentah</option>
+                </select>
+                <button id="reaCompactBtn" type="button" class="btn btn-sm">REA Ringkas (17 tool)</button>
+                <button id="reaFullBtn" type="button" class="btn btn-sm">REA Penuh (263 tool)</button>
+                <input id="toolSearchInput" type="search" placeholder="Cari nama tool..." class="w-sm" aria-label="Cari tool">
+                <select id="toolCatFilter" class="w-sm" aria-label="Filter kategori tool">
+                  <option value="all">Semua Kategori</option>
+                </select>
+              </div>
+            </div>
+            <div id="toolsList" class="list-stack"></div>
+          </div>
+        </section>
+
+        <!-- 6. GATEWAY & COOKIE -->
+        <section id="tab-gateway" class="tab">
+          <div class="page-head">
+            <div>
+              <h2 data-i18n="gw_title">Gateway &amp; Cookie</h2>
+            </div>
+            <button id="gwSyncModelsBtn" type="button" class="btn primary">Sync Model</button>
+          </div>
+
+          <div id="gwAuthWarn" class="notice-banner hidden" role="status"></div>
+          <div class="stat-grid" id="gatewayCards"></div>
+          <div class="card accent-top-teal" id="gwCatalogCard" style="margin-bottom: 14px;">
+            <h3>Katalog Model Akun (Dinamis)</h3>
+            <div id="gwCatalogInfo" class="muted">Memuat katalog model akun...</div>
+          </div>
+
+          <div class="split-2">
+            <div class="card accent-top-cobalt">
+              <h3 data-i18n="gw_cookie_title">Perbarui Cookie Pool</h3>
+              <p class="muted" data-i18n="gw_cookie_hint">Tempel string cookie (pisahkan multi-akun dengan <code>|</code>) atau JSON dari ekstensi Chrome 1-Click Push.</p>
+              <label for="cookieInput" data-i18n="gw_cookie_lbl">Cookie String / JSON</label>
+              <textarea id="cookieInput" rows="5" placeholder="SID=...; __Secure-1PSID=..."></textarea>
+              <button id="saveCookiesBtn" type="button" class="btn primary" style="margin-top: 10px;" data-i18n="btn_save_cookies">Simpan Cookie Pool</button>
+            </div>
+
+            <div class="card accent-top-teal">
+              <h3 data-i18n="gw_test_title">Contoh Pemakaian API Gateway</h3>
+              <p class="muted" data-i18n="gw_test_desc">Arahkan client OpenAI SDK atau script ke URL lokal berikut:</p>
+              <div class="code-copy-box">
+                <pre id="gwSnippet" class="mono">curl http://127.0.0.1:8081/v1/chat/completions \
+  -H "Content-Type: application/json" \
+  -d '{"model":"gemini-4-neon@think=high","messages":[{"role":"user","content":"Halo"}]}'</pre>
+                <button id="copyGwBtn" type="button" class="btn btn-sm" data-i18n="btn_copy">Salin</button>
+              </div>
+            </div>
+          </div>
+          <div class="card accent-top-cobalt" id="connectSnippetsCard" style="margin-top: 14px;">
+            <div class="row-between wrap">
+              <div>
+                <h3 data-i18n="conn_title">Hubungkan Client AI (Connect Snippets)</h3>
+                <p class="muted" data-i18n="conn_sub">Salin konfigurasi siap pakai untuk Claude Code, OpenCode, Codex, atau Cursor memakai port dan model aktif daemon ini.</p>
+              </div>
+              <div class="row wrap">
+                <label class="check-row connect-secret-toggle" for="connectShowSecrets">
+                  <input id="connectShowSecrets" type="checkbox">
+                  <span data-i18n="conn_show_secrets">Tampilkan secret</span>
+                </label>
+                <button id="connectRefreshBtn" type="button" class="btn btn-sm" data-i18n="btn_refresh">Segarkan</button>
+              </div>
+            </div>
+
+            <div id="connectSecretWarn" class="notice-banner hidden" role="status" style="margin-top: 0.75rem; margin-bottom: 0;"></div>
+            <div id="connectCtxMeta" class="connect-ctx-bar" aria-live="polite"></div>
+
+            <div id="connectTargetTabs" class="connect-tabs" role="tablist" aria-label="Pilih client AI">
+              <button type="button" class="btn btn-sm connect-tab active" role="tab" aria-selected="true" data-connect-target="claude">Claude Code</button>
+              <button type="button" class="btn btn-sm connect-tab" role="tab" aria-selected="false" data-connect-target="opencode">OpenCode</button>
+              <button type="button" class="btn btn-sm connect-tab" role="tab" aria-selected="false" data-connect-target="codex">Codex</button>
+              <button type="button" class="btn btn-sm connect-tab" role="tab" aria-selected="false" data-connect-target="cursor">Cursor / Cline</button>
+              <button type="button" class="btn btn-sm connect-tab" role="tab" aria-selected="false" data-connect-target="gemini">Gemini API</button>
+            </div>
+
+            <div id="connectSnippetBody" class="connect-body" role="tabpanel" aria-live="polite">
+              <div class="empty-box" data-i18n="conn_loading">Memuat snippet konfigurasi...</div>
+            </div>
+          </div>
+        </section>
+
+        <!-- 7. PERSETUJUAN & UNDO -->
+        <section id="tab-approvals" class="tab">
+          <div class="page-head">
+            <div>
+              <h2 data-i18n="app_title">Persetujuan &amp; Undo</h2>
+            </div>
+          </div>
+
+          <div class="split-2">
+            <div class="card accent-top-amber">
+              <h3 data-i18n="app_pending_title">Menunggu Persetujuan</h3>
+              <div id="approvalsList" class="list-stack"></div>
+            </div>
+            <div class="card accent-top-teal">
+              <h3 data-i18n="app_undo_title">Snapshot Undo File</h3>
+              <div id="undoList" class="list-stack"></div>
+            </div>
+          </div>
+        </section>
+
+        <!-- 8. RUANG KERJA -->
+        <section id="tab-workspace" class="tab">
+          <div class="page-head">
+            <div>
+              <h2 data-i18n="ws_title">Memori &amp; Aturan</h2>
+            </div>
+          </div>
+
+          <div class="split-2">
+            <div class="card accent-top-cobalt">
+              <h3>memory.md</h3>
+              <label for="memoryEditor" class="sr-only">Editor memory.md</label>
+              <textarea id="memoryEditor" rows="10"></textarea>
+              <button id="saveMemoryBtn" type="button" class="btn primary" style="margin-top: 10px;" data-i18n="btn_save_memory">Simpan Memory</button>
+            </div>
+            <div class="card accent-top-amber">
+              <h3>AGENT_RULES.md</h3>
+              <label for="rulesEditor" class="sr-only">Editor AGENT_RULES.md</label>
+              <textarea id="rulesEditor" rows="10"></textarea>
+              <button id="saveRulesBtn" type="button" class="btn primary" style="margin-top: 10px;" data-i18n="btn_save_rules">Simpan Aturan</button>
+            </div>
+          </div>
+        </section>
+
+        <!-- 9. LOG & PENGATURAN -->
+        <section id="tab-logs" class="tab">
+          <div class="page-head">
+            <div>
+              <h2 data-i18n="logs_title">Log &amp; Pengaturan</h2>
+            </div>
+          </div>
+
+          <div class="card accent-top-amber">
+            <div class="row-between wrap">
+              <div>
+                <h3 data-i18n="scope_title">Akses PC &amp; Keamanan</h3>
+                <p class="muted" data-i18n="scope_sub">Folder sistem, file rahasia, dan tool destruktif tetap dilindungi.</p>
+              </div>
+            </div>
+            <div class="form-grid-3" style="margin-top: 0.75rem;">
+              <div>
+                <label for="scopeModeSelect" data-i18n="scope_mode_lbl">Mode Akses PC</label>
+                <select id="scopeModeSelect">
+                  <option value="full">Full PC (semua folder aman &amp; kontrol PC)</option>
+                  <option value="project">Project Only (hanya folder di daftar)</option>
+                  <option value="app">Apps Only (hanya kontrol aplikasi)</option>
+                  <option value="combined">Combined (folder proyek + aplikasi)</option>
+                </select>
+              </div>
+              <div>
+                <label for="requireApprovalSelect" data-i18n="scope_appr_lbl">Persetujuan Tool Mutating</label>
+                <select id="requireApprovalSelect">
+                  <option value="false">Otomatis untuk Mutating (Destructive tetap Ask)</option>
+                  <option value="true">Minta persetujuan untuk semua Mutating &amp; Destructive</option>
+                </select>
+              </div>
+              <div>
+                <label for="approvalTimeoutInput" data-i18n="scope_timeout_lbl">Timeout Approval (detik)</label>
+                <input id="approvalTimeoutInput" type="number" min="5" max="300" value="30">
+              </div>
+            </div>
+            <div class="split-2" style="margin-top: 0.75rem;">
+              <div>
+                <label for="allowedProjectsInput" data-i18n="scope_proj_lbl">Folder Diizinkan (1 path per baris, untuk Project/Combined)</label>
+                <textarea id="allowedProjectsInput" rows="3" class="mono" placeholder="C:\Projects\my-app&#10;D:\Workspaces\demo"></textarea>
+              </div>
+              <div>
+                <label for="allowedAppsInput" data-i18n="scope_apps_lbl">Aplikasi / Window Diizinkan (1 kata kunci per baris)</label>
+                <textarea id="allowedAppsInput" rows="3" class="mono" placeholder="Code&#10;Notepad"></textarea>
+              </div>
+            </div>
+            <label class="check-row" for="restrictGlobalGuiCheck">
+              <input id="restrictGlobalGuiCheck" type="checkbox">
+              <span data-i18n="scope_gui_lbl">Batasi tool GUI global jika tanpa target aplikasi</span>
+            </label>
+            <div class="row wrap" style="margin-top: 0.85rem;">
+              <button id="saveScopeBtn" type="button" class="btn primary" data-i18n="btn_save_scope">Simpan Akses PC</button>
+              <span id="scopeStatus" class="muted" role="status"></span>
+            </div>
+          </div>
+
+          <div class="split-2">
+            <div class="card accent-top-cobalt" id="mcpTokenCard">
+              <div class="row-between wrap">
+                <div>
+                  <h3 data-i18n="sec_tok_title">Generator Token MCP TTL (omni1)</h3>
+                  <p class="muted" data-i18n="sec_tok_sub">Terbitkan bearer token sementara ber-HMAC untuk client MCP jarak jauh tanpa membagikan master token statis.</p>
+                </div>
+              </div>
+              <form id="mcpTokenForm" class="sec-tok-form">
+                <div class="form-grid-3" style="margin-top: 0.75rem;">
+                  <div>
+                    <label for="mcpTokTtlSelect" data-i18n="sec_tok_ttl_lbl">Masa Berlaku (TTL)</label>
+                    <select id="mcpTokTtlSelect">
+                      <option value="15m">15 menit</option>
+                      <option value="30m" selected>30 menit</option>
+                      <option value="1h">1 jam</option>
+                      <option value="4h">4 jam</option>
+                      <option value="24h">24 jam</option>
+                      <option value="custom">Kustom...</option>
+                    </select>
+                  </div>
+                  <div>
+                    <label for="mcpTokScopeSelect" data-i18n="sec_tok_scope_lbl">Cakupan (Scope)</label>
+                    <select id="mcpTokScopeSelect">
+                      <option value="readonly">readonly (baca saja)</option>
+                      <option value="full" selected>full (semua tool sesuai policy)</option>
+                    </select>
+                  </div>
+                  <div>
+                    <label for="mcpTokIpInput" data-i18n="sec_tok_ip_lbl">Ikat ke IP (opsional)</label>
+                    <input id="mcpTokIpInput" type="text" placeholder="Contoh: 127.0.0.1" autocomplete="off">
+                  </div>
+                </div>
+                <div id="mcpTokCustomWrap" class="hidden" style="margin-top: 0.65rem;">
+                  <label for="mcpTokCustomInput" data-i18n="sec_tok_custom_lbl">Durasi TTL Kustom (contoh: 45m, 2h, 7d)</label>
+                  <input id="mcpTokCustomInput" type="text" placeholder="90m" autocomplete="off">
+                </div>
+                <div class="row wrap" style="margin-top: 0.85rem;">
+                  <button id="mcpTokIssueBtn" type="submit" class="btn primary" data-i18n="btn_issue_mcp_tok">Buat Token TTL</button>
+                  <span id="mcpTokErr" class="err" role="alert"></span>
+                </div>
+              </form>
+
+              <div id="mcpTokResult" class="sec-tok-result hidden" role="status" aria-live="polite">
+                <div class="row-between wrap">
+                  <strong data-i18n="sec_tok_issued_hdr">Token Baru Diterbitkan</strong>
+                  <button id="mcpTokClearBtn" type="button" class="btn btn-sm" data-i18n="btn_clear_screen">Bersihkan</button>
+                </div>
+                <div id="mcpTokMeta" class="muted" style="margin-top: 0.3rem; font-size: 0.82rem;"></div>
+                <div class="code-copy-box">
+                  <pre id="mcpTokValue" class="mono"></pre>
+                  <button id="copyMcpTokBtn" type="button" class="btn btn-sm" data-i18n="btn_copy">Salin</button>
+                </div>
+                <div class="row wrap" style="margin-top: 0.55rem;">
+                  <button id="copyMcpAuthHeaderBtn" type="button" class="btn btn-sm" data-i18n="btn_copy_auth_hdr">Salin Header Bearer</button>
+                </div>
+              </div>
+            </div>
+
+            <div class="card accent-top-teal" id="securityStatusCard">
+              <div class="row-between wrap">
+                <div>
+                  <h3 data-i18n="sec_status_title">Hardening, Fail2Ban &amp; CDP</h3>
+                  <p class="muted" data-i18n="sec_status_sub">Pantau proteksi endpoint MCP, daftar IP terblokir, serta status profil auto-renew cookie.</p>
+                </div>
+                <div class="row wrap">
+                  <button id="secRefreshBtn" type="button" class="btn btn-sm" data-i18n="btn_refresh">Segarkan</button>
+                  <button id="f2bClearAllBtn" type="button" class="btn btn-sm danger" disabled data-i18n="btn_unban_all">Buka Semua Blokir</button>
+                </div>
+              </div>
+
+              <div id="secSummaryBar" class="sec-summary-bar"></div>
+              <div id="secHardeningBox" class="sec-subblock">
+                <div class="empty-box" data-i18n="sec_loading">Memuat status keamanan...</div>
+              </div>
+              <div class="sec-subblock">
+                <div class="row-between wrap" style="margin-bottom: 0.4rem;">
+                  <strong data-i18n="sec_f2b_title">Fail2Ban IP</strong>
+                  <span id="f2bCountMeta" class="muted" style="font-size: 0.8rem;">-</span>
+                </div>
+                <div id="f2bList" class="list-stack"></div>
+              </div>
+              <div class="sec-subblock">
+                <div class="row-between wrap" style="margin-bottom: 0.4rem;">
+                  <strong data-i18n="sec_cdp_title">Profil CDP Auto-Renew</strong>
+                  <span id="cdpCountMeta" class="muted" style="font-size: 0.8rem;">-</span>
+                </div>
+                <div id="cdpProfilesList" class="list-stack"></div>
+              </div>
+            </div>
+          </div>
+
+          <div class="card">
+            <div class="row-between wrap">
+              <h3 data-i18n="logs_audit_title">Audit Log Terbaru</h3>
+              <input id="auditFilterInput" type="search" placeholder="Filter log..." class="w-sm" aria-label="Filter audit log">
+            </div>
+            <div id="auditBox" class="list-stack"></div>
+          </div>
+
+          <div class="card">
+            <div class="row-between wrap">
+              <h3>config.json</h3>
+              <button id="formatConfigBtn" type="button" class="btn btn-sm" data-i18n="btn_format_json">Rapikan JSON</button>
+            </div>
+            <label for="configEditor" class="sr-only">Editor config.json</label>
+            <textarea id="configEditor" rows="14" class="mono"></textarea>
+            <div class="row" style="margin-top: 10px;">
+              <button id="saveConfigBtn" type="button" class="btn primary" data-i18n="btn_save_config">Simpan Konfigurasi</button>
+              <span id="configErr" class="err" role="alert"></span>
+            </div>
+          </div>
+        </section>
+      </main>
+      </div>
+    </div>
+  </div>
+
+  <!-- Accessible Modal Dialog -->
+  <div id="appModal" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="modalTitle">
+    <div class="modal-card">
+      <div class="row-between">
+        <h3 id="modalTitle">Detail</h3>
+        <button id="modalCloseBtn" type="button" class="btn btn-sm" aria-label="Tutup dialog" data-i18n="btn_close">Tutup</button>
+      </div>
+      <div id="modalBody" class="modal-body"></div>
+      <div id="modalFooter" class="modal-footer hidden"></div>
+    </div>
+  </div>
+
+  <!-- Toast Notifications -->
+  <div id="toastRegion" class="toast-region" role="status" aria-live="polite"></div>
+
+  <script src="/static/app.js"></script>
+</body>
+</html>

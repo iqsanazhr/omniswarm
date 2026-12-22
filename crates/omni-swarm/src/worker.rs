@@ -1,0 +1,2118 @@
+use std::collections::HashMap;
+use std::fs::{self, OpenOptions};
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use futures_util::StreamExt;
+use regex::Regex;
+use serde_json::{Map, Value, json};
+use tokio::process::Command;
+use tokio_util::sync::CancellationToken;
+use walkdir::WalkDir;
+
+use crate::board::{
+    ActivityUpdate, SwarmBoardStore, atomic_write_json, clean_canonical, detect_status_tag, now_iso,
+    now_unix_f64, read_json_or, trunc_chars, validate_member_name,
+};
+use crate::harness::read_settings;
+use crate::SwarmState;
+
+#[cfg(windows)]
+const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+pub fn session_path(board: &SwarmBoardStore, swarm_id: &str, name: &str) -> Result<PathBuf, String> {
+    let sdir = board.swarm_dir(swarm_id)?;
+    let nm = validate_member_name(name)?;
+    Ok(sdir.join("sessions").join(format!("{nm}.json")))
+}
+
+pub fn log_path(board: &SwarmBoardStore, swarm_id: &str, name: &str) -> Result<PathBuf, String> {
+    let sdir = board.swarm_dir(swarm_id)?;
+    let nm = validate_member_name(name)?;
+    Ok(sdir.join("logs").join(format!("{nm}.log")))
+}
+
+pub fn load_session(board: &SwarmBoardStore, swarm_id: &str, name: &str) -> Vec<Value> {
+    let Ok(sp) = session_path(board, swarm_id, name) else {
+        return Vec::new();
+    };
+    let val = read_json_or(&sp, json!({}));
+    val.get("messages")
+        .and_then(|v| v.as_array())
+        .cloned()
+        .unwrap_or_default()
+}
+
+pub fn save_session(
+    board: &SwarmBoardStore,
+    swarm_id: &str,
+    name: &str,
+    messages: &[Value],
+    meta: Option<Value>,
+) -> Result<PathBuf, String> {
+    let sp = session_path(board, swarm_id, name)?;
+    let nm = validate_member_name(name)?;
+    let mut payload = json!({
+        "swarm_id": swarm_id,
+        "name": nm,
+        "updated_at": now_iso(),
+        "messages": messages,
+    });
+    if let Some(m) = meta
+        && let Some(obj) = payload.as_object_mut()
+    {
+        obj.insert("meta".to_owned(), m);
+    }
+    atomic_write_json(&sp, &payload)?;
+    Ok(sp)
+}
+
+pub fn compact_session(board: &SwarmBoardStore, swarm_id: &str, name: &str) -> Result<Value, String> {
+    let nm = validate_member_name(name)?;
+    let msgs = load_session(board, swarm_id, &nm);
+    if msgs.len() <= 8 {
+        return Ok(json!({
+            "ok": true,
+            "compacted": false,
+            "before": msgs.len(),
+            "after": msgs.len(),
+        }));
+    }
+    let has_sys = msgs
+        .first()
+        .and_then(|m| m.get("role").and_then(|r| r.as_str()))
+        == Some("system");
+    let sys_end = if has_sys { 1 } else { 0 };
+    let tail_start = msgs.len().saturating_sub(6);
+    let middle = &msgs[sys_end..tail_start];
+    let mut summary_lines = Vec::new();
+    let mid_slice = if middle.len() > 20 {
+        &middle[middle.len() - 20..]
+    } else {
+        middle
+    };
+    for m in mid_slice {
+        let role = m.get("role").and_then(|v| v.as_str()).unwrap_or("msg");
+        let content = m
+            .get("content")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .trim()
+            .replace('\n', " ");
+        if !content.is_empty() {
+            summary_lines.push(format!("- [{role}] {}", trunc_chars(&content, 180)));
+        }
+    }
+    let mut new_msgs = Vec::new();
+    if has_sys {
+        new_msgs.push(msgs[0].clone());
+    }
+    new_msgs.push(json!({
+        "role": "user",
+        "content": format!("[COMPACTED CONTEXT SUMMARY]\n{}", summary_lines.into_iter().take(18).collect::<Vec<_>>().join("\n")),
+    }));
+    new_msgs.extend_from_slice(&msgs[tail_start..]);
+    let before = msgs.len();
+    let after = new_msgs.len();
+    save_session(
+        board,
+        swarm_id,
+        &nm,
+        &new_msgs,
+        Some(json!({"compacted_from": before})),
+    )?;
+    Ok(json!({
+        "ok": true,
+        "compacted": true,
+        "before": before,
+        "after": after,
+    }))
+}
+
+fn load_workspace_rules_snippet(workspace_root: &str) -> String {
+    if workspace_root.trim().is_empty() {
+        return String::new();
+    }
+    let ws = Path::new(workspace_root);
+    if !ws.is_dir() {
+        return String::new();
+    }
+    let mut chunks = Vec::new();
+    for rel in ["AGENTS.md", "CLAUDE.md", ".gemini/rules/AGENTS.md"] {
+        let p = ws.join(rel);
+        if p.is_file()
+            && let Ok(txt) = fs::read_to_string(&p)
+        {
+            let t = txt.trim();
+            if !t.is_empty() {
+                chunks.push(format!("[{rel}]\n{}", trunc_chars(t, 2000)));
+            }
+        }
+    }
+    let rules_dir = ws.join(".gemini").join("rules");
+    if rules_dir.is_dir()
+        && let Ok(rd) = fs::read_dir(&rules_dir)
+    {
+        let mut files: Vec<PathBuf> = rd
+            .flatten()
+            .map(|e| e.path())
+            .filter(|p| {
+                p.extension().and_then(|s| s.to_str()) == Some("md")
+                    && p.file_name()
+                        .and_then(|s| s.to_str())
+                        .is_some_and(|n| !n.eq_ignore_ascii_case("AGENTS.md"))
+            })
+            .collect();
+        files.sort();
+        for rp in files.into_iter().take(3) {
+            if let Ok(txt) = fs::read_to_string(&rp) {
+                let t = txt.trim();
+                if !t.is_empty() {
+                    let fname = rp.file_name().and_then(|s| s.to_str()).unwrap_or("rule.md");
+                    chunks.push(format!("[.gemini/rules/{fname}]\n{}", trunc_chars(t, 1200)));
+                }
+            }
+        }
+    }
+    if chunks.is_empty() {
+        return String::new();
+    }
+    let joined = chunks.join("\n\n");
+    format!("\n\nWORKSPACE RULES (AUTO-LOADED):\n{}", trunc_chars(&joined, 3800))
+}
+
+fn build_system_prompt(
+    swarm_id: &str,
+    name: &str,
+    role: &str,
+    workspace_root: &str,
+    peers: &[String],
+) -> String {
+    let ws_note = if !workspace_root.trim().is_empty() {
+        format!(
+            "\nWorkspace root (isolated): {workspace_root}\nAlways keep file operations and commands scoped to this directory."
+        )
+    } else {
+        "\nNo workspace restriction is active; you can inspect local paths using the provided local tools."
+            .to_owned()
+    };
+    let peer_list: Vec<String> = peers
+        .iter()
+        .filter(|p| {
+            let l = p.to_ascii_lowercase();
+            l != name.to_ascii_lowercase() && !matches!(l.as_str(), "user" | "anda" | "human")
+        })
+        .map(|p| format!("@{p}"))
+        .collect();
+    let peers_note = if peer_list.is_empty() {
+        String::new()
+    } else {
+        format!("\nActive peer agents in this swarm: {}.", peer_list.join(", "))
+    };
+    let ws_rules = load_workspace_rules_snippet(workspace_root);
+    format!(
+        "You are local agent '{name}' (role: {role}) in swarm '{swarm_id}'.{ws_note}{peers_note}{ws_rules}\n\
+        You have full local PC & MCP tools (files, terminal, skills, plugins, MCP servers, swarm P2P). \
+        Core tools are attached directly; for any extra tool (undo, clipboard, processes, memory, skills, plugins, extra swarm/MCP tools), call `list_extra_tools` / `call_extra_tool`.\n\
+        RULES:\n\
+        1. Use ONLY the local JSON tools — never invoke external Gemini Web UI connectors.\n\
+        2. P2P Mesh: mention `@<agent>` or `@all` via `swarm_post` to message peers directly without `@coordinator`.\n\
+        3. Call `swarm_lock`/`swarm_unlock` around shared file edits; end finished turns cleanly with `[done]`.\n\
+        Keep answers concise, direct, and grounded in actual tool outputs."
+    )
+}
+
+pub fn get_tool_schemas() -> Value {
+    json!([
+        {
+            "type": "function",
+            "function": {
+                "name": "swarm_task",
+                "description": "Update this worker's live task checklist shown on the Swarm Board.",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "tasks": {
+                            "type": "array",
+                            "items": {
+                                "type": "object",
+                                "properties": {
+                                    "title": {"type": "string"},
+                                    "status": {"type": "string", "enum": ["pending", "in_progress", "done", "blocked", "skipped"]}
+                                },
+                                "required": ["title", "status"]
+                            }
+                        },
+                        "current_task": {"type": "string"}
+                    }
+                }
+            }
+        },
+        {
+            "type": "function",
+            "function": {
+                "name": "swarm_post",
+                "description": "Post update or P2P @mention message to the swarm board.",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "text": {"type": "string"},
+                        "channel": {"type": "string"}
+                    },
+                    "required": ["text"]
+                }
+            }
+        },
+        {
+            "type": "function",
+            "function": {
+                "name": "read_file",
+                "description": "Read a text file with line numbers.",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "path": {"type": "string"},
+                        "start_line": {"type": "integer"},
+                        "end_line": {"type": "integer"}
+                    },
+                    "required": ["path"]
+                }
+            }
+        },
+        {
+            "type": "function",
+            "function": {
+                "name": "write_file",
+                "description": "Create or overwrite a text file.",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "path": {"type": "string"},
+                        "content": {"type": "string"}
+                    },
+                    "required": ["path", "content"]
+                }
+            }
+        },
+        {
+            "type": "function",
+            "function": {
+                "name": "edit_file",
+                "description": "Replace an exact text block in a file.",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "path": {"type": "string"},
+                        "target_text": {"type": "string"},
+                        "replacement_text": {"type": "string"}
+                    },
+                    "required": ["path", "target_text", "replacement_text"]
+                }
+            }
+        },
+        {
+            "type": "function",
+            "function": {
+                "name": "list_dir",
+                "description": "List entries inside a directory.",
+                "parameters": {
+                    "type": "object",
+                    "properties": {"path": {"type": "string"}},
+                    "required": ["path"]
+                }
+            }
+        },
+        {
+            "type": "function",
+            "function": {
+                "name": "run_command",
+                "description": "Run a local PowerShell/shell command.",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "command": {"type": "string"},
+                        "timeout_seconds": {"type": "integer"}
+                    },
+                    "required": ["command"]
+                }
+            }
+        },
+        {
+            "type": "function",
+            "function": {
+                "name": "grep_search",
+                "description": "Search text/regex across files in a folder.",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "root": {"type": "string"},
+                        "query": {"type": "string"}
+                    },
+                    "required": ["root", "query"]
+                }
+            }
+        },
+        {
+            "type": "function",
+            "function": {
+                "name": "mcp_call_tool",
+                "description": "Call any tool on a configured local MCP server.",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "server_name": {"type": "string"},
+                        "tool_name": {"type": "string"},
+                        "arguments": {"type": "object"}
+                    },
+                    "required": ["server_name", "tool_name"]
+                }
+            }
+        },
+        {
+            "type": "function",
+            "function": {
+                "name": "swarm_spawn",
+                "description": "Spawn a new headless sub-worker in this swarm with a specific brief.",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "name": {"type": "string"},
+                        "role": {"type": "string"},
+                        "brief": {"type": "string"},
+                        "model": {"type": "string"}
+                    },
+                    "required": ["name", "brief"]
+                }
+            }
+        },
+        {
+            "type": "function",
+            "function": {
+                "name": "list_extra_tools",
+                "description": "Search extra local tools (swarm_read_board, swarm_lock, swarm_unlock, swarm_status, find_files, search_skills, read_skill, list_mcp_servers, undo_file).",
+                "parameters": {
+                    "type": "object",
+                    "properties": {"query": {"type": "string"}}
+                }
+            }
+        },
+        {
+            "type": "function",
+            "function": {
+                "name": "call_extra_tool",
+                "description": "Execute any extra local tool by name with JSON arguments.",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "name": {"type": "string"},
+                        "arguments": {"type": "object"}
+                    },
+                    "required": ["name"]
+                }
+            }
+        }
+    ])
+}
+
+fn extra_tools_catalog() -> Vec<Value> {
+    vec![
+        json!({"name": "swarm_read_board", "description": "Read board messages since #seq", "params": ["since", "channel"]}),
+        json!({"name": "swarm_lock", "description": "Acquire advisory file lock before editing", "params": ["path", "note"]}),
+        json!({"name": "swarm_unlock", "description": "Release advisory file lock", "params": ["path"]}),
+        json!({"name": "swarm_status", "description": "Inspect swarm members, locks and status", "params": []}),
+        json!({"name": "find_files", "description": "Find files matching pattern inside root directory", "params": ["root", "pattern", "max_results"]}),
+        json!({"name": "search_skills", "description": "Search local skills via SQLite FTS5", "params": ["query", "limit"]}),
+        json!({"name": "read_skill", "description": "Read full SKILL.md content by name", "params": ["skill_name"]}),
+        json!({"name": "list_mcp_servers", "description": "List configured local MCP servers", "params": []}),
+        json!({"name": "undo_file", "description": "Restore file from latest undo snapshot or git HEAD", "params": ["path"]}),
+    ]
+}
+
+fn describe_tool_activity(tool_name: &str, args: &Map<String, Value>) -> (&'static str, String, String) {
+    match tool_name {
+        "run_command" => {
+            let cmd = args
+                .get("command")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .lines()
+                .next()
+                .unwrap_or("");
+            ("terminal", "Menjalankan terminal".to_owned(), trunc_chars(cmd, 120))
+        }
+        "list_dir" | "find_files" | "grep_search" => {
+            let target = args
+                .get("path")
+                .or_else(|| args.get("root"))
+                .or_else(|| args.get("query"))
+                .and_then(|v| v.as_str())
+                .unwrap_or("");
+            let lbl = match tool_name {
+                "list_dir" => "Memeriksa folder",
+                "find_files" => "Mencari file",
+                _ => "Mencari teks di kode",
+            };
+            ("search", lbl.to_owned(), trunc_chars(target, 120))
+        }
+        "read_file" | "write_file" | "edit_file" | "undo_file" => {
+            let p = args.get("path").and_then(|v| v.as_str()).unwrap_or("");
+            let lbl = match tool_name {
+                "read_file" => "Membaca file",
+                "write_file" => "Menulis file",
+                "edit_file" => "Mengedit file",
+                _ => "Mengembalikan file (undo)",
+            };
+            ("file", lbl.to_owned(), trunc_chars(p, 120))
+        }
+        "mcp_call_tool" | "list_mcp_servers" | "mcp_list_tools" => {
+            let srv = args.get("server_name").and_then(|v| v.as_str()).unwrap_or("");
+            let tn = args.get("tool_name").and_then(|v| v.as_str()).unwrap_or("");
+            let det = format!("{srv} / {tn}").trim_matches(|c| c == ' ' || c == '/').to_owned();
+            let lbl = if tool_name == "mcp_call_tool" {
+                "Memanggil MCP tool"
+            } else {
+                "Mengakses server MCP"
+            };
+            ("mcp", lbl.to_owned(), trunc_chars(&det, 120))
+        }
+        "search_skills" | "read_skill" => {
+            let det = args
+                .get("query")
+                .or_else(|| args.get("skill_name"))
+                .and_then(|v| v.as_str())
+                .unwrap_or("");
+            ("brain", format!("Memeriksa pengetahuan ({tool_name})"), trunc_chars(det, 120))
+        }
+        t if t.starts_with("swarm_") => {
+            let det = args
+                .get("name")
+                .or_else(|| args.get("path"))
+                .and_then(|v| v.as_str())
+                .unwrap_or("");
+            let lbl = match t {
+                "swarm_spawn" => "Menjalankan sub-agent",
+                "swarm_task" => "Memperbarui checklist tugas",
+                "swarm_post" => "Mengirim laporan ke board",
+                "swarm_read_board" => "Membaca pesan board",
+                "swarm_lock" => "Mengunci file",
+                "swarm_unlock" => "Melepas kunci file",
+                "swarm_status" => "Memeriksa status swarm",
+                _ => "Swarm tool",
+            };
+            ("agent", lbl.to_owned(), trunc_chars(det, 120))
+        }
+        _ => ("tool", format!("Memanggil tool {tool_name}"), String::new()),
+    }
+}
+
+fn resolve_scoped_path(raw: &str, workspace_root: &str) -> Result<PathBuf, String> {
+    let expanded = if let Some(rest) = raw.strip_prefix("~/").or_else(|| raw.strip_prefix("~\\")) {
+        let home = std::env::var_os("USERPROFILE")
+            .or_else(|| std::env::var_os("HOME"))
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from("."));
+        home.join(rest)
+    } else {
+        PathBuf::from(raw)
+    };
+    let candidate = if !expanded.is_absolute() && !workspace_root.trim().is_empty() {
+        Path::new(workspace_root).join(&expanded)
+    } else {
+        expanded
+    };
+    let resolved = if candidate.exists() {
+        clean_canonical(&candidate)
+    } else {
+        candidate
+    };
+    if !workspace_root.trim().is_empty() {
+        let ws = clean_canonical(Path::new(workspace_root));
+        if !resolved.starts_with(&ws) {
+            return Err(format!(
+                "Path '{}' is outside workspace root '{}'",
+                resolved.display(),
+                ws.display()
+            ));
+        }
+    }
+    Ok(resolved)
+}
+
+fn compute_compact_diff(before: &str, after: &str) -> (String, usize, usize, String) {
+    let old_lines: Vec<&str> = before.lines().collect();
+    let new_lines: Vec<&str> = after.lines().collect();
+    let mut first_diff = 0usize;
+    while first_diff < old_lines.len()
+        && first_diff < new_lines.len()
+        && old_lines[first_diff] == new_lines[first_diff]
+    {
+        first_diff += 1;
+    }
+    if first_diff == old_lines.len() && first_diff == new_lines.len() {
+        return (String::new(), 0, 0, String::new());
+    }
+    let mut old_end = old_lines.len();
+    let mut new_end = new_lines.len();
+    while old_end > first_diff
+        && new_end > first_diff
+        && old_lines[old_end - 1] == new_lines[new_end - 1]
+    {
+        old_end -= 1;
+        new_end -= 1;
+    }
+    let removed = old_end - first_diff;
+    let added = new_end - first_diff;
+    let start_line = first_diff + 1;
+    let end_line = start_line + added.saturating_sub(1);
+    let line_range = if end_line > start_line {
+        format!("L{start_line}-L{end_line}")
+    } else {
+        format!("L{start_line}")
+    };
+    let ctx_start = first_diff.saturating_sub(2);
+    let mut preview = vec![format!("@@ -{start_line},{removed} +{start_line},{added} @@")];
+    for ln in &old_lines[ctx_start..first_diff] {
+        preview.push(format!(" {ln}"));
+    }
+    for ln in &old_lines[first_diff..old_end] {
+        preview.push(format!("-{ln}"));
+    }
+    for ln in &new_lines[first_diff..new_end] {
+        preview.push(format!("+{ln}"));
+    }
+    let after_ctx_end = (new_end + 2).min(new_lines.len());
+    for ln in &new_lines[new_end..after_ctx_end] {
+        preview.push(format!(" {ln}"));
+    }
+    let body = preview.into_iter().take(36).collect::<Vec<_>>().join("\n");
+    (line_range, added, removed, trunc_chars(&body, 2400))
+}
+
+fn gemini_web_chat_url(conv_id: &str) -> String {
+    let cid = conv_id.trim();
+    if cid.is_empty() {
+        return String::new();
+    }
+    let clean = cid.strip_prefix("c_").unwrap_or(cid);
+    format!("https://gemini.google.com/app/{clean}")
+}
+
+#[derive(Clone)]
+pub struct WorkerDispatchOpts {
+    pub swarm_id: String,
+    pub name: String,
+    pub role: String,
+    pub prompt: String,
+    pub action: String, // "run" | "followup"
+    pub engine: String, // "web2api" | "omni_agent"
+    pub model: String,
+    pub thinking_level: String,
+    pub account_id: String,
+    pub workspace_root: String,
+    pub max_steps: usize,
+}
+
+pub fn spawn_background_worker(state: &Arc<SwarmState>, opts: WorkerDispatchOpts) -> Result<Value, String> {
+    let lp = log_path(&state.board, &opts.swarm_id, &opts.name)?;
+    if let Some(p) = lp.parent() {
+        let _ = fs::create_dir_all(p);
+    }
+    let (vpid, cancel) = state.board.register_running_worker(&opts.swarm_id, &opts.name);
+    let st = Arc::clone(state);
+    let lp_bg = lp.clone();
+    let opts_bg = opts.clone();
+
+    tokio::spawn(async move {
+        if let Ok(mut lf) = OpenOptions::new().create(true).append(true).open(&lp_bg) {
+            let _ = writeln!(
+                lf,
+                "\n--- [{}] {} ({}, pure-rust vpid={}) ---",
+                now_iso(),
+                opts_bg.action,
+                opts_bg.engine,
+                vpid
+            );
+        }
+        let res = run_worker_turn(&st, opts_bg, cancel).await;
+        if let Ok(mut lf) = OpenOptions::new().create(true).append(true).open(&lp_bg) {
+            let _ = writeln!(lf, "{}", trunc_chars(&res.to_string(), 2000));
+        }
+        st.board.unregister_running_worker(vpid);
+    });
+
+    Ok(json!({
+        "ok": true,
+        "pid": vpid,
+        "log_file": lp.to_string_lossy().to_string(),
+        "inprocess": true,
+    }))
+}
+
+pub fn post_message_with_p2p(
+    state: &Arc<SwarmState>,
+    swarm_id: &str,
+    sender: &str,
+    text: &str,
+    channel: &str,
+    auto_route_mentions: bool,
+) -> Result<Value, String> {
+    let (entry, mentions, is_done) = state.board.post_message_raw(swarm_id, sender, text, channel)?;
+    let seq = entry.get("seq").and_then(|v| v.as_u64()).unwrap_or(0);
+    let mut routed_peers = Vec::new();
+
+    if auto_route_mentions && !mentions.is_empty() {
+        let settings = read_settings(&state.settings_path);
+        let p2p_enabled = settings
+            .get("p2p_mesh_enabled")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(true);
+        if p2p_enabled
+            && let Ok(snap) = state.board.get_snapshot(swarm_id)
+            && let Some(members) = snap.get("members").and_then(|v| v.as_object())
+        {
+            let coord_name = snap
+                .get("swarm")
+                .and_then(|s| s.get("coordinator"))
+                .and_then(|v| v.as_str())
+                .unwrap_or("coordinator")
+                .to_ascii_lowercase();
+            let snd_low = sender.to_ascii_lowercase();
+            let mut targets: Vec<String> = Vec::new();
+            if mentions.iter().any(|m| m == "all") {
+                for k in members.keys() {
+                    let kl = k.to_ascii_lowercase();
+                    if kl != snd_low && !matches!(kl.as_str(), "user" | "anda" | "human") && !targets.contains(k) {
+                        targets.push(k.clone());
+                    }
+                }
+            }
+            for m in &mentions {
+                if matches!(m.as_str(), "all" | "user" | "anda" | "human") || m == &snd_low {
+                    continue;
+                }
+                if let Some(matched) = members.keys().find(|k| k.eq_ignore_ascii_case(m))
+                    && !targets.contains(matched)
+                {
+                    targets.push(matched.clone());
+                }
+            }
+
+            for tgt in targets {
+                if is_done && tgt.eq_ignore_ascii_case(&coord_name) && snd_low != "user" {
+                    continue;
+                }
+                let Some(mem) = members.get(&tgt) else {
+                    continue;
+                };
+                let wmode = mem
+                    .get("mode")
+                    .or_else(|| mem.get("engine"))
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("web2api")
+                    .to_ascii_lowercase();
+                if !matches!(wmode.as_str(), "web2api" | "omni_agent") {
+                    continue;
+                }
+                let pid = mem.get("worker_pid").and_then(|v| v.as_u64()).unwrap_or(0);
+                if mem.get("status").and_then(|v| v.as_str()) == Some("working")
+                    && state.board.is_worker_alive(pid)
+                {
+                    continue;
+                }
+                if !state.board.record_p2p_hop(swarm_id, 8) {
+                    break;
+                }
+                let opts = WorkerDispatchOpts {
+                    swarm_id: swarm_id.to_owned(),
+                    name: tgt.clone(),
+                    role: mem.get("role").and_then(|v| v.as_str()).unwrap_or("worker").to_owned(),
+                    prompt: format!(
+                        "[Pesan langsung P2P dari @{sender} (Ref #{seq})]\n{text}\n\n\
+                        Balas langsung ke @{sender} atau peer lain yang relevan lewat swarm_post \
+                        (tidak wajib lewat @coordinator). Jika semua sudah selesai, akhiri dengan [done]."
+                    ),
+                    action: "followup".to_owned(),
+                    engine: wmode,
+                    model: mem.get("model").and_then(|v| v.as_str()).unwrap_or("").to_owned(),
+                    thinking_level: String::new(),
+                    account_id: mem.get("account_id").and_then(|v| v.as_str()).unwrap_or("").to_owned(),
+                    workspace_root: mem.get("worktree").and_then(|v| v.as_str()).unwrap_or("").to_owned(),
+                    max_steps: 12,
+                };
+                if let Ok(wres) = spawn_background_worker(state, opts)
+                    && wres.get("ok").and_then(|v| v.as_bool()).unwrap_or(false)
+                {
+                    let new_pid = wres.get("pid").and_then(|v| v.as_u64());
+                    let _ = state.board.update_member_fields(swarm_id, &tgt, |m| {
+                        m.insert("status".to_owned(), json!("working"));
+                        m.insert("phase".to_owned(), json!("connecting"));
+                        m.insert("started_at_ts".to_owned(), json!(now_unix_f64()));
+                        m.insert("pid_alive".to_owned(), json!(true));
+                        if let Some(p) = new_pid {
+                            m.insert("worker_pid".to_owned(), json!(p));
+                        }
+                        m.insert("current_task".to_owned(), json!(format!("Membalas @{sender}...")));
+                    });
+                    routed_peers.push(tgt);
+                }
+            }
+        }
+    }
+
+    let mut out = json!({"ok": true, "swarm_id": swarm_id, "entry": entry});
+    if !routed_peers.is_empty()
+        && let Some(m) = out.as_object_mut()
+    {
+        m.insert("routed_peers".to_owned(), json!(routed_peers));
+    }
+    Ok(out)
+}
+
+pub fn spawn_worker_chat(
+    state: &Arc<SwarmState>,
+    swarm_id: &str,
+    name: &str,
+    role: &str,
+    brief: &str,
+    mode: &str,
+    model: &str,
+    account_id: &str,
+    workspace_root: &str,
+    max_steps: usize,
+    dry_run: bool,
+) -> Result<Value, String> {
+    let nm = validate_member_name(name)?;
+    let norm_mode = if mode.trim().is_empty() {
+        "web2api".to_owned()
+    } else {
+        mode.trim().to_ascii_lowercase()
+    };
+    let effective_brief = brief.trim();
+    state.board.join_swarm(swarm_id, &nm, role)?;
+    let posted = post_message_with_p2p(
+        state,
+        swarm_id,
+        "coordinator",
+        &format!("@{nm} ({role}) {effective_brief}"),
+        "main",
+        false,
+    )?;
+    let brief_seq = posted
+        .get("entry")
+        .and_then(|e| e.get("seq"))
+        .and_then(|v| v.as_u64())
+        .unwrap_or(0);
+
+    if !dry_run {
+        let cfg = read_settings(&state.settings_path);
+        let max_conc = cfg
+            .get("max_concurrent_workers")
+            .and_then(|v| v.as_u64())
+            .unwrap_or(2)
+            .max(1) as usize;
+        let active = state.board.active_worker_count(swarm_id, &nm);
+        if active >= max_conc {
+            return Ok(json!({
+                "ok": false,
+                "swarm_id": swarm_id,
+                "worker": nm,
+                "mode": norm_mode,
+                "error": format!("Concurrency limit tercapai ({active}/{max_conc} worker aktif). Tunggu selesai atau naikkan max_concurrent_workers di Pengaturan."),
+                "rate_limited": true,
+            }));
+        }
+    }
+
+    let wres = if dry_run {
+        json!({"ok": true, "dry_run": true, "engine": norm_mode})
+    } else {
+        spawn_background_worker(
+            state,
+            WorkerDispatchOpts {
+                swarm_id: swarm_id.to_owned(),
+                name: nm.clone(),
+                role: role.to_owned(),
+                prompt: effective_brief.to_owned(),
+                action: "run".to_owned(),
+                engine: norm_mode.clone(),
+                model: model.to_owned(),
+                thinking_level: String::new(),
+                account_id: account_id.to_owned(),
+                workspace_root: workspace_root.to_owned(),
+                max_steps: max_steps.max(1),
+            },
+        )?
+    };
+    let spawned_ok = wres.get("ok").and_then(|v| v.as_bool()).unwrap_or(false);
+    let _ = state.board.update_member_fields(swarm_id, &nm, |m| {
+        m.insert("status".to_owned(), json!(if spawned_ok { "working" } else { "blocked" }));
+        m.insert("phase".to_owned(), json!(if spawned_ok { "connecting" } else { "stalled" }));
+        m.insert("started_at_ts".to_owned(), json!(if spawned_ok { now_unix_f64() } else { 0.0 }));
+        m.insert("pid_alive".to_owned(), json!(spawned_ok));
+        m.insert("mode".to_owned(), json!(norm_mode.clone()));
+        m.insert("engine".to_owned(), json!(norm_mode.clone()));
+        if !model.is_empty() {
+            m.insert("model".to_owned(), json!(model));
+        }
+        if !account_id.is_empty() {
+            m.insert("account_id".to_owned(), json!(account_id));
+        }
+        if let Some(pid) = wres.get("pid").and_then(|v| v.as_u64()) {
+            m.insert("worker_pid".to_owned(), json!(pid));
+        }
+        if let Some(lf) = wres.get("log_file").and_then(|v| v.as_str()) {
+            m.insert("log_file".to_owned(), json!(lf));
+        }
+    });
+
+    Ok(json!({
+        "ok": true,
+        "swarm_id": swarm_id,
+        "worker": nm,
+        "role": role,
+        "mode": norm_mode,
+        "engine": norm_mode,
+        "model": if model.is_empty() { Value::Null } else { json!(model) },
+        "brief_seq": brief_seq,
+        "spawned_headless": spawned_ok,
+        "worker_pid": wres.get("pid"),
+        "log_file": wres.get("log_file"),
+        "web2api_result": wres,
+    }))
+}
+
+pub fn dispatch_coordinator_prompt(
+    state: &Arc<SwarmState>,
+    swarm_id: &str,
+    message: &str,
+    channel: &str,
+    mode: &str,
+    model: &str,
+    thinking_level: &str,
+    account_id: &str,
+    max_steps: usize,
+    dry_run: bool,
+) -> Result<Value, String> {
+    let clean_msg = message.trim();
+    if clean_msg.is_empty() {
+        return Err("Message text must not be empty".to_owned());
+    }
+    let snap = state.board.get_snapshot(swarm_id)?;
+    let mut target_name = snap
+        .get("swarm")
+        .and_then(|s| s.get("coordinator"))
+        .and_then(|v| v.as_str())
+        .unwrap_or("coordinator")
+        .to_owned();
+    let ws_dir = snap
+        .get("swarm")
+        .and_then(|s| s.get("workspace_dir"))
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .to_owned();
+
+    // Direct P2P from user if message starts with @<existing_worker>
+    let re_lead = Regex::new(r"^@([a-zA-Z0-9_-]{1,32})\b").expect("lead regex");
+    if let Some(cap) = re_lead.captures(clean_msg) {
+        let cand = cap[1].to_ascii_lowercase();
+        if let Some(members) = snap.get("members").and_then(|v| v.as_object())
+            && let Some(matched) = members.keys().find(|k| {
+                k.eq_ignore_ascii_case(&cand)
+                    && !matches!(k.to_ascii_lowercase().as_str(), "user" | "anda" | "human")
+            })
+        {
+            target_name = matched.clone();
+        }
+    }
+
+    let norm_mode = if mode.trim().is_empty() {
+        "web2api".to_owned()
+    } else {
+        mode.trim().to_ascii_lowercase()
+    };
+
+    let sp = session_path(&state.board, swarm_id, &target_name)?;
+    let has_session = sp.is_file();
+    let posted = post_message_with_p2p(
+        state,
+        swarm_id,
+        "user",
+        clean_msg,
+        if channel.trim().is_empty() { "main" } else { channel },
+        false,
+    )?;
+    let seq = posted
+        .get("entry")
+        .and_then(|e| e.get("seq"))
+        .and_then(|v| v.as_u64())
+        .unwrap_or(0);
+
+    let role = snap
+        .get("members")
+        .and_then(|m| m.get(&target_name))
+        .and_then(|v| v.get("role"))
+        .and_then(|v| v.as_str())
+        .unwrap_or("coordinator")
+        .to_owned();
+
+    let wres = if dry_run {
+        json!({"ok": true, "dry_run": true, "engine": norm_mode})
+    } else {
+        spawn_background_worker(
+            state,
+            WorkerDispatchOpts {
+                swarm_id: swarm_id.to_owned(),
+                name: target_name.clone(),
+                role,
+                prompt: clean_msg.to_owned(),
+                action: if has_session { "followup" } else { "run" }.to_owned(),
+                engine: norm_mode.clone(),
+                model: model.to_owned(),
+                thinking_level: thinking_level.to_owned(),
+                account_id: account_id.to_owned(),
+                workspace_root: ws_dir,
+                max_steps: max_steps.max(1),
+            },
+        )?
+    };
+    let spawned_ok = wres.get("ok").and_then(|v| v.as_bool()).unwrap_or(false);
+    let _ = state.board.update_member_fields(swarm_id, &target_name, |m| {
+        m.insert("status".to_owned(), json!(if spawned_ok { "working" } else { "blocked" }));
+        m.insert("phase".to_owned(), json!(if spawned_ok { "connecting" } else { "stalled" }));
+        m.insert("started_at_ts".to_owned(), json!(if spawned_ok { now_unix_f64() } else { 0.0 }));
+        m.insert("pid_alive".to_owned(), json!(spawned_ok));
+        m.insert("mode".to_owned(), json!(norm_mode.clone()));
+        m.insert("engine".to_owned(), json!(norm_mode.clone()));
+        if !model.is_empty() {
+            m.insert("model".to_owned(), json!(model));
+        }
+        if !account_id.is_empty() {
+            m.insert("account_id".to_owned(), json!(account_id));
+        }
+        if let Some(pid) = wres.get("pid").and_then(|v| v.as_u64()) {
+            m.insert("worker_pid".to_owned(), json!(pid));
+        }
+        if let Some(lf) = wres.get("log_file").and_then(|v| v.as_str()) {
+            m.insert("log_file".to_owned(), json!(lf));
+        }
+    });
+
+    Ok(json!({
+        "ok": true,
+        "swarm_id": swarm_id,
+        "seq": seq,
+        "worker": target_name,
+        "launched_coordinator": spawned_ok,
+        "spawned_headless": spawned_ok,
+        "reused_session": has_session,
+        "mode": norm_mode,
+        "engine": norm_mode,
+        "model": if model.is_empty() { Value::Null } else { json!(model) },
+        "worker_pid": wres.get("pid"),
+        "log_file": wres.get("log_file"),
+        "web2api_result": wres,
+    }))
+}
+
+async fn resolve_model(state: &Arc<SwarmState>, requested: &str) -> String {
+    if !requested.trim().is_empty() {
+        return requested.trim().to_owned();
+    }
+    let url = format!("{}/", state.gateway_url().trim_end_matches('/'));
+    if let Ok(resp) = state
+        .http
+        .get(&url)
+        .timeout(Duration::from_secs(3))
+        .send()
+        .await
+        && let Ok(val) = resp.json::<Value>().await
+        && let Some(first) = val
+            .get("models")
+            .and_then(|m| m.as_array())
+            .and_then(|a| a.first())
+            .and_then(|v| v.as_str())
+    {
+        return first.to_owned();
+    }
+    "gemini-helium".to_owned()
+}
+
+pub async fn execute_tool(
+    state: &Arc<SwarmState>,
+    tool_name: &str,
+    args: &Map<String, Value>,
+    swarm_id: &str,
+    name: &str,
+    workspace_root: &str,
+) -> Value {
+    let settings = read_settings(&state.settings_path);
+    let perm_mode = settings
+        .get("tool_permission_mode")
+        .and_then(|v| v.as_str())
+        .unwrap_or("auto_allow")
+        .to_ascii_lowercase();
+    if perm_mode == "ask"
+        && matches!(
+            tool_name,
+            "write_file" | "edit_file" | "run_command" | "swarm_spawn" | "mcp_call_tool"
+        )
+    {
+        return json!({
+            "ok": false,
+            "requires_confirmation": true,
+            "error": format!("Tool '{tool_name}' ditahan karena mode izin sedang 'Ask'. Ubah ke 'Auto Allow' di Pengaturan."),
+        });
+    }
+
+    match tool_name {
+        "swarm_task" => {
+            let tasks = args.get("tasks").and_then(|v| v.as_array());
+            let ct = args.get("current_task").and_then(|v| v.as_str());
+            state
+                .board
+                .update_worker_tasks(swarm_id, name, tasks, ct)
+                .unwrap_or_else(|e| json!({"ok": false, "error": e}))
+        }
+        "swarm_post" => {
+            let txt = args.get("text").and_then(|v| v.as_str()).unwrap_or("");
+            let ch = args.get("channel").and_then(|v| v.as_str()).unwrap_or("main");
+            post_message_with_p2p(state, swarm_id, name, txt, ch, true)
+                .unwrap_or_else(|e| json!({"ok": false, "error": e}))
+        }
+        "swarm_read_board" => {
+            let since = args.get("since").and_then(|v| v.as_u64()).unwrap_or(0);
+            let ch = args.get("channel").and_then(|v| v.as_str()).unwrap_or("main");
+            state
+                .board
+                .read_board(swarm_id, since, ch)
+                .unwrap_or_else(|e| json!({"ok": false, "error": e}))
+        }
+        "swarm_lock" => {
+            let p = args.get("path").and_then(|v| v.as_str()).unwrap_or("");
+            let note = args.get("note").and_then(|v| v.as_str()).unwrap_or("");
+            state
+                .board
+                .acquire_lock(swarm_id, name, p, note)
+                .unwrap_or_else(|e| json!({"ok": false, "error": e}))
+        }
+        "swarm_unlock" => {
+            let p = args.get("path").and_then(|v| v.as_str()).unwrap_or("");
+            state
+                .board
+                .release_lock(swarm_id, name, p, false)
+                .unwrap_or_else(|e| json!({"ok": false, "error": e}))
+        }
+        "swarm_status" => state
+            .board
+            .get_snapshot(swarm_id)
+            .unwrap_or_else(|e| json!({"ok": false, "error": e})),
+        "swarm_spawn" => {
+            let wname = args.get("name").and_then(|v| v.as_str()).unwrap_or("worker");
+            let wrole = args.get("role").and_then(|v| v.as_str()).unwrap_or("worker");
+            let wbrief = args.get("brief").and_then(|v| v.as_str()).unwrap_or("");
+            let wmodel = args.get("model").and_then(|v| v.as_str()).unwrap_or("");
+            spawn_worker_chat(
+                state,
+                swarm_id,
+                wname,
+                wrole,
+                wbrief,
+                "web2api",
+                wmodel,
+                "",
+                workspace_root,
+                12,
+                false,
+            )
+            .unwrap_or_else(|e| json!({"ok": false, "error": e}))
+        }
+        "read_file" => {
+            let raw_p = args.get("path").and_then(|v| v.as_str()).unwrap_or("");
+            let target = match resolve_scoped_path(raw_p, workspace_root) {
+                Ok(p) => p,
+                Err(e) => return json!({"ok": false, "error": e}),
+            };
+            if !target.is_file() {
+                return json!({"ok": false, "error": format!("File not found: {}", target.display())});
+            }
+            match fs::read_to_string(&target) {
+                Ok(txt) => {
+                    let lines: Vec<&str> = txt.lines().collect();
+                    let start = args.get("start_line").and_then(|v| v.as_u64()).unwrap_or(1).max(1) as usize;
+                    let end = (args.get("end_line").and_then(|v| v.as_u64()).unwrap_or(300) as usize).min(lines.len());
+                    let body = if start <= end {
+                        (start..=end)
+                            .map(|i| format!("{i}: {}", lines[i - 1]))
+                            .collect::<Vec<_>>()
+                            .join("\n")
+                    } else {
+                        String::new()
+                    };
+                    json!({
+                        "ok": true,
+                        "path": target.to_string_lossy().to_string(),
+                        "total_lines": lines.len(),
+                        "content": body,
+                    })
+                }
+                Err(e) => json!({"ok": false, "error": e.to_string()}),
+            }
+        }
+        "write_file" => {
+            let raw_p = args.get("path").and_then(|v| v.as_str()).unwrap_or("");
+            let content = args.get("content").and_then(|v| v.as_str()).unwrap_or("");
+            let target = match resolve_scoped_path(raw_p, workspace_root) {
+                Ok(p) => p,
+                Err(e) => return json!({"ok": false, "error": e}),
+            };
+            if let Some(parent) = target.parent() {
+                let _ = fs::create_dir_all(parent);
+            }
+            match fs::write(&target, content.as_bytes()) {
+                Ok(_) => json!({"ok": true, "path": target.to_string_lossy().to_string(), "bytes": content.len()}),
+                Err(e) => json!({"ok": false, "error": e.to_string()}),
+            }
+        }
+        "edit_file" => {
+            let raw_p = args.get("path").and_then(|v| v.as_str()).unwrap_or("");
+            let old = args.get("target_text").and_then(|v| v.as_str()).unwrap_or("");
+            let new = args.get("replacement_text").and_then(|v| v.as_str()).unwrap_or("");
+            let target = match resolve_scoped_path(raw_p, workspace_root) {
+                Ok(p) => p,
+                Err(e) => return json!({"ok": false, "error": e}),
+            };
+            let Ok(original) = fs::read_to_string(&target) else {
+                return json!({"ok": false, "error": format!("File not found: {}", target.display())});
+            };
+            let count = original.matches(old).count();
+            if count == 0 {
+                return json!({"ok": false, "error": "target_text not found"});
+            }
+            let updated = original.replace(old, new);
+            match fs::write(&target, updated.as_bytes()) {
+                Ok(_) => json!({"ok": true, "path": target.to_string_lossy().to_string(), "replaced": count}),
+                Err(e) => json!({"ok": false, "error": e.to_string()}),
+            }
+        }
+        "list_dir" => {
+            let raw_p = args.get("path").and_then(|v| v.as_str()).unwrap_or(".");
+            let target = match resolve_scoped_path(raw_p, workspace_root) {
+                Ok(p) => p,
+                Err(e) => return json!({"ok": false, "error": e}),
+            };
+            let Ok(rd) = fs::read_dir(&target) else {
+                return json!({"ok": false, "error": format!("Directory not found: {}", target.display())});
+            };
+            let mut entries: Vec<Value> = rd
+                .flatten()
+                .map(|e| {
+                    let is_d = e.file_type().map(|t| t.is_dir()).unwrap_or(false);
+                    json!({
+                        "name": e.file_name().to_string_lossy().to_string(),
+                        "type": if is_d { "dir" } else { "file" },
+                    })
+                })
+                .collect();
+            entries.sort_by(|a, b| {
+                a.get("name")
+                    .and_then(|v| v.as_str())
+                    .cmp(&b.get("name").and_then(|v| v.as_str()))
+            });
+            entries.truncate(150);
+            json!({"ok": true, "path": target.to_string_lossy().to_string(), "entries": entries})
+        }
+        "find_files" => {
+            let raw_r = args.get("root").and_then(|v| v.as_str()).unwrap_or(".");
+            let pattern = args
+                .get("pattern")
+                .and_then(|v| v.as_str())
+                .unwrap_or("*")
+                .to_ascii_lowercase();
+            let needle = pattern.trim_matches('*');
+            let max_res = args.get("max_results").and_then(|v| v.as_u64()).unwrap_or(60) as usize;
+            let target = match resolve_scoped_path(raw_r, workspace_root) {
+                Ok(p) => p,
+                Err(e) => return json!({"ok": false, "error": e}),
+            };
+            let mut found = Vec::new();
+            for entry in WalkDir::new(&target).max_depth(8).into_iter().flatten() {
+                let name = entry.file_name().to_string_lossy();
+                if entry.file_type().is_dir() && matches!(name.as_ref(), ".git" | "node_modules" | "target" | "dist") {
+                    continue;
+                }
+                if entry.file_type().is_file()
+                    && (needle.is_empty() || name.to_ascii_lowercase().contains(needle))
+                {
+                    found.push(entry.path().to_string_lossy().to_string());
+                    if found.len() >= max_res {
+                        break;
+                    }
+                }
+            }
+            json!({"ok": true, "count": found.len(), "files": found})
+        }
+        "grep_search" => {
+            let raw_r = args.get("root").and_then(|v| v.as_str()).unwrap_or(".");
+            let query = args.get("query").and_then(|v| v.as_str()).unwrap_or("");
+            let max_m = args.get("max_matches").and_then(|v| v.as_u64()).unwrap_or(50) as usize;
+            let target = match resolve_scoped_path(raw_r, workspace_root) {
+                Ok(p) => p,
+                Err(e) => return json!({"ok": false, "error": e}),
+            };
+            let re = Regex::new(query).ok();
+            let mut matches = Vec::new();
+            for entry in WalkDir::new(&target).max_depth(8).into_iter().flatten() {
+                let p = entry.path();
+                if p.components().any(|c| {
+                    let s = c.as_os_str().to_string_lossy();
+                    matches!(s.as_ref(), ".git" | "node_modules" | "target" | "dist")
+                }) {
+                    continue;
+                }
+                if !entry.file_type().is_file() {
+                    continue;
+                }
+                if entry.metadata().map(|m| m.len()).unwrap_or(0) > 512 * 1024 {
+                    continue;
+                }
+                let Ok(txt) = fs::read_to_string(p) else {
+                    continue;
+                };
+                for (idx, line) in txt.lines().enumerate() {
+                    let hit = match &re {
+                        Some(r) => r.is_match(line),
+                        None => line.contains(query),
+                    };
+                    if hit {
+                        matches.push(json!({
+                            "file": p.to_string_lossy().to_string(),
+                            "line": idx + 1,
+                            "text": trunc_chars(line.trim(), 220),
+                        }));
+                        if matches.len() >= max_m {
+                            break;
+                        }
+                    }
+                }
+                if matches.len() >= max_m {
+                    break;
+                }
+            }
+            json!({"ok": true, "count": matches.len(), "matches": matches})
+        }
+        "run_command" => {
+            let cmd_str = args.get("command").and_then(|v| v.as_str()).unwrap_or("");
+            let timeout_sec = args
+                .get("timeout_seconds")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(60)
+                .clamp(1, 180);
+            let cwd = if !workspace_root.trim().is_empty() {
+                PathBuf::from(workspace_root)
+            } else {
+                std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."))
+            };
+            #[cfg(windows)]
+            let mut proc_cmd = {
+                let mut c = Command::new("powershell.exe");
+                c.args(["-NoProfile", "-Command", cmd_str]);
+                c.creation_flags(CREATE_NO_WINDOW);
+                c
+            };
+            #[cfg(not(windows))]
+            let mut proc_cmd = {
+                let mut c = Command::new("sh");
+                c.args(["-c", cmd_str]);
+                c
+            };
+            proc_cmd.current_dir(&cwd);
+            match tokio::time::timeout(Duration::from_secs(timeout_sec), proc_cmd.output()).await {
+                Ok(Ok(out)) => {
+                    let stdout = String::from_utf8_lossy(&out.stdout).to_string();
+                    let stderr = String::from_utf8_lossy(&out.stderr).to_string();
+                    let out_tail = if stdout.len() > 8000 {
+                        stdout[stdout.len() - 8000..].to_owned()
+                    } else {
+                        stdout
+                    };
+                    let err_tail = if stderr.len() > 4000 {
+                        stderr[stderr.len() - 4000..].to_owned()
+                    } else {
+                        stderr
+                    };
+                    let rc = out.status.code().unwrap_or(1);
+                    json!({"ok": rc == 0, "returncode": rc, "stdout": out_tail, "stderr": err_tail})
+                }
+                Ok(Err(e)) => json!({"ok": false, "error": e.to_string()}),
+                Err(_) => json!({"ok": false, "error": format!("Command timed out after {timeout_sec}s")}),
+            }
+        }
+        "search_skills" => {
+            let q = args.get("query").and_then(|v| v.as_str()).unwrap_or("");
+            let enc = percent_encoding::utf8_percent_encode(q, percent_encoding::NON_ALPHANUMERIC).to_string();
+            let (_, val) = state.admin_json("GET", &format!("/api/skills/search?q={enc}"), None, 8).await;
+            val
+        }
+        "read_skill" => {
+            let sname = args.get("skill_name").and_then(|v| v.as_str()).unwrap_or("");
+            let enc = percent_encoding::utf8_percent_encode(sname, percent_encoding::NON_ALPHANUMERIC).to_string();
+            let (_, val) = state.admin_json("GET", &format!("/api/skills/{enc}"), None, 8).await;
+            val
+        }
+        "list_mcp_servers" => {
+            let (_, val) = state.admin_json("GET", "/api/mcp-servers", None, 8).await;
+            val
+        }
+        "mcp_call_tool" => {
+            let srv = args.get("server_name").and_then(|v| v.as_str()).unwrap_or("");
+            let tn = args.get("tool_name").and_then(|v| v.as_str()).unwrap_or("");
+            let a = args.get("arguments").cloned().unwrap_or_else(|| json!({}));
+            if let Some(ref hub) = state.mcp_hub {
+                let scrubber = omni_core::security::SecretScrubber::new(&[]);
+                let prefixed = format!("{srv}__{tn}");
+                match hub.call_external(&prefixed, &a, &scrubber).await {
+                    Ok(raw) => {
+                        let parsed: Value = serde_json::from_str(&raw).unwrap_or_else(|_| json!(raw));
+                        json!({"ok": true, "result": parsed})
+                    }
+                    Err(e) => json!({"ok": false, "error": e}),
+                }
+            } else {
+                json!({"ok": false, "error": "MCP hub belum tersedia"})
+            }
+        }
+        "undo_file" => {
+            let (_, val) = state.admin_json("GET", "/api/undo", None, 6).await;
+            let raw_p = args.get("path").and_then(|v| v.as_str()).unwrap_or("").trim();
+            let snaps = val
+                .get("snapshots")
+                .and_then(|v| v.as_array())
+                .cloned()
+                .unwrap_or_default();
+            let matched_id = snaps.iter().find_map(|s| {
+                let id = s.get("id").and_then(|v| v.as_str())?;
+                let sp = s.get("path").and_then(|v| v.as_str()).unwrap_or("");
+                if raw_p.is_empty() || sp.eq_ignore_ascii_case(raw_p) || sp.ends_with(raw_p) {
+                    Some(id.to_owned())
+                } else {
+                    None
+                }
+            });
+            if let Some(uid) = matched_id {
+                let enc = percent_encoding::utf8_percent_encode(&uid, percent_encoding::NON_ALPHANUMERIC).to_string();
+                let (_, res) = state.admin_json("POST", &format!("/api/undo/{enc}"), Some(json!({})), 8).await;
+                res
+            } else {
+                json!({"ok": false, "error": "Tidak ditemukan snapshot undo yang cocok"})
+            }
+        }
+        "list_extra_tools" => {
+            let q = args
+                .get("query")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .trim()
+                .to_ascii_lowercase();
+            let matched: Vec<Value> = extra_tools_catalog()
+                .into_iter()
+                .filter(|t| {
+                    if q.is_empty() {
+                        return true;
+                    }
+                    let nm = t.get("name").and_then(|v| v.as_str()).unwrap_or("").to_ascii_lowercase();
+                    let ds = t.get("description").and_then(|v| v.as_str()).unwrap_or("").to_ascii_lowercase();
+                    nm.contains(&q) || ds.contains(&q)
+                })
+                .collect();
+            json!({"ok": true, "count": matched.len(), "tools": matched})
+        }
+        "call_extra_tool" => {
+            let sub = args.get("name").and_then(|v| v.as_str()).unwrap_or("").trim();
+            if sub.is_empty() {
+                return json!({"ok": false, "error": "Missing extra tool name"});
+            }
+            let sub_args = args
+                .get("arguments")
+                .and_then(|v| v.as_object())
+                .cloned()
+                .unwrap_or_default();
+            Box::pin(execute_tool(state, sub, &sub_args, swarm_id, name, workspace_root)).await
+        }
+        other => json!({"ok": false, "error": format!("Unknown tool: {other}")}),
+    }
+}
+
+struct SseChatOutcome {
+    status: u16,
+    content: String,
+    reasoning: String,
+    tool_calls: Vec<Value>,
+    conversation_id: String,
+    error: Option<String>,
+}
+
+async fn http_sse_chat(
+    state: &Arc<SwarmState>,
+    swarm_id: &str,
+    name: &str,
+    step: usize,
+    payload: &Value,
+    account_id: &str,
+    session_id: &str,
+    model_display: &str,
+    cancel: &CancellationToken,
+) -> SseChatOutcome {
+    let url = format!("{}/v1/chat/completions", state.gateway_url().trim_end_matches('/'));
+    let mut req = state
+        .http
+        .post(&url)
+        .header("Accept", "text/event-stream, application/json")
+        .header("Content-Type", "application/json")
+        .header("X-Omni-Session-Id", session_id)
+        .timeout(Duration::from_secs(180))
+        .json(payload);
+    if !state.gateway_api_key.is_empty() {
+        req = req.header("Authorization", format!("Bearer {}", state.gateway_api_key));
+    }
+    if !account_id.is_empty() {
+        req = req.header("X-Omni-Account-Id", account_id);
+    }
+
+    let resp = tokio::select! {
+        _ = cancel.cancelled() => {
+            return SseChatOutcome {
+                status: 499,
+                content: String::new(),
+                reasoning: String::new(),
+                tool_calls: Vec::new(),
+                conversation_id: String::new(),
+                error: Some("Dibatalkan oleh pengguna".to_owned()),
+            };
+        }
+        r = req.send() => match r {
+            Ok(resp) => resp,
+            Err(e) => {
+                return SseChatOutcome {
+                    status: 502,
+                    content: String::new(),
+                    reasoning: String::new(),
+                    tool_calls: Vec::new(),
+                    conversation_id: String::new(),
+                    error: Some(e.to_string()),
+                };
+            }
+        }
+    };
+
+    let status = resp.status().as_u16();
+    let mut conv_id = resp
+        .headers()
+        .get("x-omni-conversation-id")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("")
+        .trim()
+        .to_owned();
+    if !conv_id.is_empty() {
+        let cu = gemini_web_chat_url(&conv_id);
+        let cid_clone = conv_id.clone();
+        let _ = state.board.update_member_fields(swarm_id, name, |m| {
+            m.insert("chat_url".to_owned(), json!(cu));
+            m.insert("conversation_id".to_owned(), json!(cid_clone));
+        });
+    }
+
+    if !(200..300).contains(&status) {
+        let err_txt = resp.text().await.unwrap_or_default();
+        return SseChatOutcome {
+            status,
+            content: String::new(),
+            reasoning: String::new(),
+            tool_calls: Vec::new(),
+            conversation_id: conv_id,
+            error: Some(trunc_chars(&err_txt, 600)),
+        };
+    }
+
+    state.board.push_worker_activity(
+        swarm_id,
+        name,
+        ActivityUpdate {
+            kind: "waiting_upstream".to_owned(),
+            phase: "waiting_upstream".to_owned(),
+            label: "Menunggu respons Gemini...".to_owned(),
+            detail: format!("Model {model_display}"),
+            status: "running".to_owned(),
+            step_id: format!("wait-{step}"),
+            ..Default::default()
+        },
+    );
+
+    let mut content = String::new();
+    let mut reasoning = String::new();
+    let mut tc_map: HashMap<usize, Value> = HashMap::new();
+    let mut stream_error: Option<String> = None;
+    let mut buf = String::new();
+    let mut last_flush = Instant::now();
+    let mut stream = resp.bytes_stream();
+
+    loop {
+        let next_chunk = tokio::select! {
+            _ = cancel.cancelled() => {
+                return SseChatOutcome {
+                    status: 499,
+                    content,
+                    reasoning,
+                    tool_calls: Vec::new(),
+                    conversation_id: conv_id,
+                    error: Some("Dibatalkan oleh pengguna".to_owned()),
+                };
+            }
+            c = stream.next() => c,
+        };
+        let Some(chunk_res) = next_chunk else {
+            break;
+        };
+        let Ok(bytes) = chunk_res else {
+            break;
+        };
+        buf.push_str(&String::from_utf8_lossy(&bytes));
+        while let Some(nl) = buf.find('\n') {
+            let line = buf[..nl].trim().to_owned();
+            buf.drain(..=nl);
+            if line.is_empty() || line.starts_with(':') {
+                continue;
+            }
+            let Some(data_str) = line.strip_prefix("data:").map(|s| s.trim()) else {
+                continue;
+            };
+            if data_str == "[DONE]" {
+                continue;
+            }
+            let Ok(chunk) = serde_json::from_str::<Value>(data_str) else {
+                continue;
+            };
+            if let Some(err_msg) = chunk
+                .get("error")
+                .and_then(|e| e.get("message").or(Some(e)))
+                .and_then(|v| v.as_str())
+            {
+                stream_error = Some(err_msg.to_owned());
+                continue;
+            }
+            if let Some(cid) = chunk.get("conversation_id").and_then(|v| v.as_str())
+                && !cid.trim().is_empty()
+                && conv_id != cid.trim()
+            {
+                conv_id = cid.trim().to_owned();
+                let cu = gemini_web_chat_url(&conv_id);
+                let cid_c = conv_id.clone();
+                let _ = state.board.update_member_fields(swarm_id, name, |m| {
+                    m.insert("chat_url".to_owned(), json!(cu));
+                    m.insert("conversation_id".to_owned(), json!(cid_c));
+                });
+            }
+            let Some(delta) = chunk
+                .get("choices")
+                .and_then(|c| c.as_array())
+                .and_then(|a| a.first())
+                .and_then(|c0| c0.get("delta"))
+            else {
+                continue;
+            };
+            if let Some(rc) = delta
+                .get("reasoning_content")
+                .or_else(|| delta.get("reasoning"))
+                .and_then(|v| v.as_str())
+                && !rc.is_empty()
+            {
+                if !reasoning.is_empty() {
+                    reasoning.push('\n');
+                }
+                reasoning.push_str(rc);
+                if last_flush.elapsed() >= Duration::from_millis(250) {
+                    last_flush = Instant::now();
+                    let detail = reasoning.lines().last().unwrap_or("").to_owned();
+                    state.board.push_worker_activity(
+                        swarm_id,
+                        name,
+                        ActivityUpdate {
+                            kind: "thinking".to_owned(),
+                            phase: "thinking".to_owned(),
+                            label: "Sedang berpikir...".to_owned(),
+                            detail: trunc_chars(&detail, 100),
+                            status: "running".to_owned(),
+                            step_id: format!("think-{step}"),
+                            thinking_preview: Some(reasoning.clone()),
+                            ..Default::default()
+                        },
+                    );
+                }
+            }
+            if let Some(ct) = delta.get("content").and_then(|v| v.as_str())
+                && !ct.is_empty()
+            {
+                content.push_str(ct);
+                if last_flush.elapsed() >= Duration::from_millis(180) {
+                    last_flush = Instant::now();
+                    state.board.push_worker_activity(
+                        swarm_id,
+                        name,
+                        ActivityUpdate {
+                            kind: "writing".to_owned(),
+                            phase: "writing".to_owned(),
+                            label: "Menulis jawaban...".to_owned(),
+                            status: "running".to_owned(),
+                            step_id: format!("write-{step}"),
+                            streaming_text: Some(content.clone()),
+                            ..Default::default()
+                        },
+                    );
+                }
+            }
+            if let Some(tcs) = delta.get("tool_calls").and_then(|v| v.as_array()) {
+                for tc in tcs {
+                    let idx = tc.get("index").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
+                    let entry = tc_map.entry(idx).or_insert_with(|| {
+                        json!({
+                            "id": tc.get("id").and_then(|v| v.as_str()).unwrap_or(&format!("call_{idx}")),
+                            "type": "function",
+                            "function": {"name": "", "arguments": ""}
+                        })
+                    });
+                    if let Some(id) = tc.get("id").and_then(|v| v.as_str())
+                        && !id.is_empty()
+                        && let Some(o) = entry.as_object_mut()
+                    {
+                        o.insert("id".to_owned(), json!(id));
+                    }
+                    if let Some(fn_obj) = tc.get("function")
+                        && let Some(efn) = entry.get_mut("function").and_then(|v| v.as_object_mut())
+                    {
+                        if let Some(n) = fn_obj.get("name").and_then(|v| v.as_str()) {
+                            let cur = efn.get("name").and_then(|v| v.as_str()).unwrap_or("").to_owned();
+                            efn.insert("name".to_owned(), json!(format!("{cur}{n}")));
+                        }
+                        if let Some(a) = fn_obj.get("arguments").and_then(|v| v.as_str()) {
+                            let cur = efn.get("arguments").and_then(|v| v.as_str()).unwrap_or("").to_owned();
+                            efn.insert("arguments".to_owned(), json!(format!("{cur}{a}")));
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let mut keys: Vec<usize> = tc_map.keys().copied().collect();
+    keys.sort();
+    let tool_calls: Vec<Value> = keys.into_iter().filter_map(|k| tc_map.remove(&k)).collect();
+
+    SseChatOutcome {
+        status: if stream_error.is_some() { 502 } else { status },
+        content,
+        reasoning,
+        tool_calls,
+        conversation_id: conv_id,
+        error: stream_error,
+    }
+}
+
+pub async fn run_worker_turn(
+    state: &Arc<SwarmState>,
+    opts: WorkerDispatchOpts,
+    cancel: CancellationToken,
+) -> Value {
+    let Ok(nm) = validate_member_name(&opts.name) else {
+        return json!({"ok": false, "error": "invalid member name"});
+    };
+    let mut chosen_model = resolve_model(state, &opts.model).await;
+    if !opts.thinking_level.is_empty()
+        && !chosen_model.contains("@think=")
+        && chosen_model.starts_with("gemini-")
+    {
+        // Preserve base model display; gateway supports reasoning_effort field too
+    }
+    let _ = state.board.join_swarm(&opts.swarm_id, &nm, &opts.role);
+    let reset_session = opts.action == "run";
+
+    let peers: Vec<String> = state
+        .board
+        .get_snapshot(&opts.swarm_id)
+        .ok()
+        .and_then(|s| s.get("members").and_then(|v| v.as_object()).cloned())
+        .map(|m| m.keys().cloned().collect())
+        .unwrap_or_default();
+
+    let mut messages = if reset_session {
+        Vec::new()
+    } else {
+        load_session(&state.board, &opts.swarm_id, &nm)
+    };
+    if messages.is_empty() {
+        messages.push(json!({
+            "role": "system",
+            "content": build_system_prompt(&opts.swarm_id, &nm, &opts.role, &opts.workspace_root, &peers),
+        }));
+    }
+
+    // Attach pending pasted images if present
+    let mut user_content = json!(opts.prompt);
+    if let Ok(sdir) = state.board.swarm_dir(&opts.swarm_id) {
+        let img_file = sdir.join("pending_images.json");
+        if img_file.is_file() {
+            if let Ok(raw) = fs::read_to_string(&img_file)
+                && let Ok(Value::Array(imgs)) = serde_json::from_str::<Value>(&raw)
+            {
+                let mut parts = vec![json!({"type": "text", "text": opts.prompt})];
+                for u in imgs.into_iter().take(4) {
+                    if let Some(s) = u.as_str()
+                        && s.starts_with("data:image/")
+                    {
+                        parts.push(json!({"type": "image_url", "image_url": {"url": s}}));
+                    }
+                }
+                if parts.len() > 1 {
+                    user_content = Value::Array(parts);
+                }
+            }
+            let _ = fs::remove_file(&img_file);
+        }
+    }
+    messages.push(json!({"role": "user", "content": user_content}));
+
+    let tools = get_tool_schemas();
+    let session_id = if reset_session {
+        format!("swarm:{}:{}:{}", opts.swarm_id, nm, now_unix_f64() as u64)
+    } else {
+        format!("swarm:{}:{}", opts.swarm_id, nm)
+    };
+    let mut remote_conv_id = String::new();
+    let mut last_sent_idx = 0usize;
+    let mut posted_done = false;
+    let mut final_text = String::new();
+    let mut steps_run = 0usize;
+
+    state.board.push_worker_activity(
+        &opts.swarm_id,
+        &nm,
+        ActivityUpdate {
+            kind: "connecting".to_owned(),
+            phase: "connecting".to_owned(),
+            label: "Menghubungkan ke gateway...".to_owned(),
+            detail: format!("Model {chosen_model}"),
+            status: "running".to_owned(),
+            step_id: "step-init".to_owned(),
+            reset: true,
+            ..Default::default()
+        },
+    );
+
+    let settings = read_settings(&state.settings_path);
+    let step_delay = settings
+        .get("step_delay_sec")
+        .and_then(|v| v.as_f64())
+        .unwrap_or(0.15)
+        .max(0.0);
+
+    let max_steps = opts.max_steps.max(1);
+    let mut error_out: Option<String> = None;
+
+    for step in 1..=max_steps {
+        if cancel.is_cancelled() {
+            error_out = Some("Dibatalkan oleh pengguna".to_owned());
+            break;
+        }
+        if step > 1 && step_delay > 0.0 {
+            tokio::time::sleep(Duration::from_secs_f64(step_delay)).await;
+        }
+        steps_run = step;
+
+        let send_messages: &[Value] =
+            if !remote_conv_id.is_empty() && last_sent_idx > 0 && last_sent_idx < messages.len() {
+                &messages[last_sent_idx..]
+            } else {
+                &messages[..]
+            };
+
+        let mut attempt_models = vec![chosen_model.clone()];
+        if !chosen_model.eq_ignore_ascii_case("gemini-helium") {
+            attempt_models.push("gemini-helium".to_owned());
+        }
+
+        let mut outcome: Option<SseChatOutcome> = None;
+        for (idx, try_model) in attempt_models.iter().enumerate() {
+            if idx > 0 {
+                tokio::time::sleep(Duration::from_millis(400)).await;
+                chosen_model = try_model.clone();
+                remote_conv_id.clear();
+            }
+            let msgs_slice = if idx > 0 { &messages[..] } else { send_messages };
+            let mut payload = json!({
+                "model": try_model,
+                "messages": msgs_slice,
+                "tools": tools,
+                "tool_choice": "auto",
+                "stream": true,
+            });
+            if !opts.thinking_level.is_empty()
+                && let Some(o) = payload.as_object_mut()
+            {
+                o.insert("reasoning_effort".to_owned(), json!(opts.thinking_level));
+            }
+            let res = http_sse_chat(
+                state,
+                &opts.swarm_id,
+                &nm,
+                step,
+                &payload,
+                &opts.account_id,
+                &session_id,
+                try_model,
+                &cancel,
+            )
+            .await;
+            let retryable = matches!(res.status, 502 | 503 | 504);
+            let ok = (200..300).contains(&res.status) && res.error.is_none();
+            outcome = Some(res);
+            if ok || !retryable {
+                break;
+            }
+        }
+
+        let Some(out) = outcome else {
+            error_out = Some("Gateway tidak merespons".to_owned());
+            break;
+        };
+        if out.status == 429 {
+            error_out = Some(
+                "HTTP 429 rate limit tercapai — dihentikan aman tanpa retry. Tunggu cooldown akun."
+                    .to_owned(),
+            );
+            break;
+        }
+        if out.error.is_some() || !(200..300).contains(&out.status) {
+            error_out = Some(format!(
+                "Gateway HTTP {}: {}",
+                out.status,
+                out.error.unwrap_or_default()
+            ));
+            break;
+        }
+        if !out.conversation_id.is_empty() {
+            remote_conv_id = out.conversation_id;
+        }
+
+        let mut asst = json!({"role": "assistant", "content": out.content});
+        if !out.reasoning.is_empty()
+            && let Some(o) = asst.as_object_mut()
+        {
+            o.insert("reasoning_content".to_owned(), json!(out.reasoning));
+        }
+        if !out.tool_calls.is_empty()
+            && let Some(o) = asst.as_object_mut()
+        {
+            o.insert("tool_calls".to_owned(), Value::Array(out.tool_calls.clone()));
+        }
+        messages.push(asst);
+        last_sent_idx = messages.len();
+
+        if out.tool_calls.is_empty() {
+            final_text = out.content;
+            break;
+        }
+
+        for tc in &out.tool_calls {
+            let tc_id = tc
+                .get("id")
+                .and_then(|v| v.as_str())
+                .unwrap_or(&format!("call_{step}"))
+                .to_owned();
+            let fn_obj = tc.get("function");
+            let fn_name = fn_obj
+                .and_then(|f| f.get("name"))
+                .and_then(|v| v.as_str())
+                .unwrap_or("");
+            let fn_args_raw = fn_obj
+                .and_then(|f| f.get("arguments"))
+                .cloned()
+                .unwrap_or(Value::Null);
+            let fn_args: Map<String, Value> = match fn_args_raw {
+                Value::Object(m) => m,
+                Value::String(s) => serde_json::from_str::<Value>(&s)
+                    .ok()
+                    .and_then(|v| v.as_object().cloned())
+                    .unwrap_or_default(),
+                _ => Map::new(),
+            };
+
+            let (act_kind, act_label, act_detail) = describe_tool_activity(fn_name, &fn_args);
+            let act_step_id = format!("tool-{step}-{tc_id}");
+            let t0 = Instant::now();
+
+            let mut before_text: Option<String> = None;
+            let mut target_path: Option<PathBuf> = None;
+            if matches!(fn_name, "edit_file" | "write_file" | "read_file")
+                && let Some(rp) = fn_args.get("path").and_then(|v| v.as_str())
+                && let Ok(tp) = resolve_scoped_path(rp, &opts.workspace_root)
+            {
+                if matches!(fn_name, "edit_file" | "write_file") && tp.is_file() {
+                    before_text = fs::read_to_string(&tp).ok();
+                }
+                target_path = Some(tp);
+            }
+
+            state.board.push_worker_activity(
+                &opts.swarm_id,
+                &nm,
+                ActivityUpdate {
+                    kind: act_kind.to_owned(),
+                    phase: "running_tool".to_owned(),
+                    label: act_label.clone(),
+                    detail: act_detail.clone(),
+                    status: "running".to_owned(),
+                    step_id: act_step_id.clone(),
+                    file_path: fn_args
+                        .get("path")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("")
+                        .to_owned(),
+                    ..Default::default()
+                },
+            );
+
+            let res = execute_tool(state, fn_name, &fn_args, &opts.swarm_id, &nm, &opts.workspace_root).await;
+            let tool_ms = t0.elapsed().as_millis() as u64;
+            let tool_ok = res.get("ok").and_then(|v| v.as_bool()) != Some(false);
+
+            let mut diff_range = String::new();
+            let mut diff_preview = String::new();
+            let mut added_lines = None;
+            let mut removed_lines = None;
+            if tool_ok
+                && matches!(fn_name, "edit_file" | "write_file")
+                && let Some(ref tp) = target_path
+                && let Ok(after_txt) = fs::read_to_string(tp)
+            {
+                let (lr, add, rem, prev) =
+                    compute_compact_diff(before_text.as_deref().unwrap_or(""), &after_txt);
+                if !prev.is_empty() {
+                    diff_range = lr;
+                    diff_preview = prev;
+                    added_lines = Some(add);
+                    removed_lines = Some(rem);
+                }
+            }
+
+            state.board.push_worker_activity(
+                &opts.swarm_id,
+                &nm,
+                ActivityUpdate {
+                    kind: act_kind.to_owned(),
+                    phase: "running_tool".to_owned(),
+                    label: act_label,
+                    detail: act_detail,
+                    status: if tool_ok { "done" } else { "error" }.to_owned(),
+                    step_id: act_step_id,
+                    duration_ms: Some(tool_ms),
+                    file_path: fn_args
+                        .get("path")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("")
+                        .to_owned(),
+                    line_range: diff_range,
+                    diff_preview,
+                    added_lines,
+                    removed_lines,
+                    ..Default::default()
+                },
+            );
+
+            if fn_name == "swarm_post" {
+                let pt = fn_args.get("text").and_then(|v| v.as_str()).unwrap_or("");
+                if matches!(detect_status_tag(pt), Some("done" | "blocker")) {
+                    posted_done = true;
+                }
+            }
+
+            messages.push(json!({
+                "role": "tool",
+                "tool_call_id": tc_id,
+                "name": fn_name,
+                "content": trunc_chars(&res.to_string(), 12000),
+            }));
+        }
+    }
+
+    if let Some(err) = error_out {
+        state.board.push_worker_activity(
+            &opts.swarm_id,
+            &nm,
+            ActivityUpdate {
+                kind: "stalled".to_owned(),
+                phase: "stalled".to_owned(),
+                label: "Gagal memproses respons".to_owned(),
+                detail: trunc_chars(&err, 140),
+                status: "error".to_owned(),
+                ..Default::default()
+            },
+        );
+        let _ = save_session(
+            &state.board,
+            &opts.swarm_id,
+            &nm,
+            &messages,
+            Some(json!({"engine": opts.engine, "model": chosen_model, "error": err})),
+        );
+        if !cancel.is_cancelled() {
+            let _ = post_message_with_p2p(
+                state,
+                &opts.swarm_id,
+                &nm,
+                &format!("@coordinator [blocker] web2api error: {err}"),
+                "main",
+                false,
+            );
+        }
+        return json!({"ok": false, "model": chosen_model, "steps": steps_run, "error": err});
+    }
+
+    let _ = save_session(
+        &state.board,
+        &opts.swarm_id,
+        &nm,
+        &messages,
+        Some(json!({"engine": opts.engine, "model": chosen_model, "gateway_url": state.gateway_url()})),
+    );
+
+    if !posted_done {
+        let clean = final_text.trim();
+        let low = clean.to_ascii_lowercase();
+        if clean.is_empty() || matches!(low.as_str(), "@coordinator" | "@coordinator [done]" | "[done]") {
+            let _ = post_message_with_p2p(
+                state,
+                &opts.swarm_id,
+                &nm,
+                "@coordinator [blocker] Respons model kosong atau terpotong. Coba kirim ulang atau ganti model.",
+                "main",
+                false,
+            );
+        } else {
+            let post_body = if let Some(idx) = low.find("@coordinator [done]") {
+                trunc_chars(clean[idx..].trim(), 64000)
+            } else {
+                format!("@coordinator [done] {}", trunc_chars(clean, 64000))
+            };
+            let _ = post_message_with_p2p(state, &opts.swarm_id, &nm, &post_body, "main", true);
+        }
+    }
+
+    json!({
+        "ok": true,
+        "engine": opts.engine,
+        "model": chosen_model,
+        "steps": steps_run,
+        "final_text": final_text,
+        "posted_done": posted_done,
+    })
+}

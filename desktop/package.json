@@ -1,0 +1,40 @@
+{
+  "name": "omniswarm",
+  "version": "1.0.0",
+  "description": "OmniSwarm — Unified Pure Rust Multi-Agent Swarm Board, Web2API Gateway & Local MCP Desktop App",
+  "main": "main.js",
+  "scripts": {
+    "start": "electron .",
+    "build:exe": "electron-builder --win portable"
+  },
+  "build": {
+    "appId": "com.omniswarm.desktop",
+    "productName": "OmniSwarm",
+    "files": [
+      "main.js",
+      "preload.js",
+      "icon.ico",
+      "package.json"
+    ],
+    "extraResources": [
+      {
+        "from": "bin/omniswarm.exe",
+        "to": "bin/omniswarm.exe"
+      }
+    ],
+    "win": {
+      "target": [
+        "portable"
+      ],
+      "icon": "icon.ico",
+      "signExecutable": false
+    },
+    "portable": {
+      "artifactName": "OmniSwarm.exe"
+    }
+  },
+  "devDependencies": {
+    "electron": "^35.0.0",
+    "electron-builder": "^26.0.12"
+  }
+}

@@ -1,0 +1,30 @@
+[package]
+name = "omni-swarm"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+axum.workspace = true
+bytes.workspace = true
+chrono.workspace = true
+futures-util.workspace = true
+mime_guess.workspace = true
+omni-core = { path = "../omni-core" }
+omni-skills = { path = "../omni-skills" }
+omni-tools = { path = "../omni-tools" }
+percent-encoding.workspace = true
+regex.workspace = true
+reqwest.workspace = true
+rust-embed.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+tokio-stream.workspace = true
+tokio-util.workspace = true
+url.workspace = true
+uuid.workspace = true
+walkdir.workspace = true
+
+[dev-dependencies]
+tower = { version = "0.5", features = ["util"] }
+
