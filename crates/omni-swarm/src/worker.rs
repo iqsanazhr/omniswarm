@@ -1473,8 +1473,9 @@ async fn http_sse_chat(
         .header("X-Omni-Session-Id", session_id)
         .timeout(Duration::from_secs(180))
         .json(payload);
-    if !state.gateway_api_key.is_empty() {
-        req = req.header("Authorization", format!("Bearer {}", state.gateway_api_key));
+    let gw_key = state.gateway_api_key();
+    if !gw_key.is_empty() {
+        req = req.header("Authorization", format!("Bearer {gw_key}"));
     }
     if !account_id.is_empty() {
         req = req.header("X-Omni-Account-Id", account_id);

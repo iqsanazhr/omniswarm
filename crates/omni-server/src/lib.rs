@@ -1660,14 +1660,34 @@ fn run_serve(args: ServeArgs) -> i32 {
         let adm_app = admin_router(Arc::clone(&state));
 
         let swarm_app_opt = if swarm_listener.is_some() {
+            let st_gw_key = Arc::clone(&state);
+            let gw_key_fn: Arc<dyn Fn() -> String + Send + Sync> = Arc::new(move || {
+                let live_cfg = st_gw_key.config_snapshot();
+                if let Some(first) = live_cfg.gateway.api_keys.first()
+                    && !first.trim().is_empty()
+                {
+                    return first.trim().to_owned();
+                }
+                let mcp_tok = st_gw_key.mcp_token_value();
+                if !mcp_tok.trim().is_empty() {
+                    return mcp_tok;
+                }
+                std::env::var("GEMINI_OMNI_API_KEY").unwrap_or_default()
+            });
+            let st_adm_tok = Arc::clone(&state);
+            let adm_tok_fn: Arc<dyn Fn() -> String + Send + Sync> =
+                Arc::new(move || st_adm_tok.admin_token_value());
+
             let swarm_state = omni_swarm::SwarmState::new(omni_swarm::SwarmConfig {
                 swarm_root: omni_swarm::default_swarm_root(),
                 settings_path: omni_swarm::default_settings_path(),
                 swarm_port: args.swarm_port,
                 gateway_url: format!("http://127.0.0.1:{}", cfg.gateway.port),
-                gateway_api_key: cfg.gateway.api_keys.first().cloned().unwrap_or_default(),
+                gateway_api_key: String::new(),
+                gateway_api_key_fn: Some(gw_key_fn),
                 admin_url: format!("http://127.0.0.1:{}", cfg.admin.port),
                 admin_token: state.admin_token_value(),
+                admin_token_fn: Some(adm_tok_fn),
                 mcp_port: cfg.server.port,
                 mcp_hub: Some(Arc::clone(&state.executor.mcp_hub)),
             });

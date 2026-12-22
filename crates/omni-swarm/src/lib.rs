@@ -22,8 +22,10 @@ pub struct SwarmConfig {
     pub swarm_port: u16,
     pub gateway_url: String,
     pub gateway_api_key: String,
+    pub gateway_api_key_fn: Option<Arc<dyn Fn() -> String + Send + Sync>>,
     pub admin_url: String,
     pub admin_token: String,
+    pub admin_token_fn: Option<Arc<dyn Fn() -> String + Send + Sync>>,
     pub mcp_port: u16,
     pub mcp_hub: Option<Arc<McpHub>>,
 }
@@ -36,8 +38,10 @@ pub struct SwarmState {
     pub swarm_port: u16,
     pub default_gateway_url: String,
     pub gateway_api_key: String,
+    pub gateway_api_key_fn: Option<Arc<dyn Fn() -> String + Send + Sync>>,
     pub admin_url: String,
     pub admin_token: String,
+    pub admin_token_fn: Option<Arc<dyn Fn() -> String + Send + Sync>>,
     pub mcp_port: u16,
     pub mcp_hub: Option<Arc<McpHub>>,
     pub http: reqwest::Client,
@@ -60,12 +64,37 @@ impl SwarmState {
             swarm_port: cfg.swarm_port,
             default_gateway_url: cfg.gateway_url,
             gateway_api_key: cfg.gateway_api_key,
+            gateway_api_key_fn: cfg.gateway_api_key_fn,
             admin_url: cfg.admin_url,
             admin_token: cfg.admin_token,
+            admin_token_fn: cfg.admin_token_fn,
             mcp_port: cfg.mcp_port,
             mcp_hub: cfg.mcp_hub,
             http,
         })
+    }
+
+    pub fn gateway_api_key(&self) -> String {
+        if let Some(ref f) = self.gateway_api_key_fn {
+            let live = f();
+            if !live.trim().is_empty() {
+                return live;
+            }
+        }
+        if !self.gateway_api_key.trim().is_empty() {
+            return self.gateway_api_key.clone();
+        }
+        std::env::var("GEMINI_OMNI_API_KEY").unwrap_or_default()
+    }
+
+    pub fn admin_token(&self) -> String {
+        if let Some(ref f) = self.admin_token_fn {
+            let live = f();
+            if !live.trim().is_empty() {
+                return live;
+            }
+        }
+        self.admin_token.clone()
     }
 
     pub fn gateway_url(&self) -> String {
@@ -95,7 +124,7 @@ impl SwarmState {
             .http
             .request(m, &url)
             .header("Accept", "application/json, text/csv, text/plain")
-            .header("X-Admin-Token", &self.admin_token)
+            .header("X-Admin-Token", self.admin_token())
             .timeout(Duration::from_secs(timeout_sec));
         if let Some(p) = payload {
             req = req.json(&p);
@@ -266,8 +295,10 @@ mod tests {
             swarm_port: 8765,
             gateway_url: "http://127.0.0.1:8081".to_owned(),
             gateway_api_key: String::new(),
+            gateway_api_key_fn: None,
             admin_url: "http://127.0.0.1:8768".to_owned(),
             admin_token: "test-token".to_owned(),
+            admin_token_fn: None,
             mcp_port: 8767,
             mcp_hub: None,
         })

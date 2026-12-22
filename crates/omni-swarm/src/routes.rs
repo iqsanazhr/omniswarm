@@ -227,8 +227,9 @@ async fn check_gateway_health(state: &SwarmState) -> Value {
     let url = state.gateway_url();
     let probe = format!("{}/", url.trim_end_matches('/'));
     let mut req = state.http.get(&probe).timeout(Duration::from_secs(3));
-    if !state.gateway_api_key.is_empty() {
-        req = req.header("Authorization", format!("Bearer {}", state.gateway_api_key));
+    let gw_key = state.gateway_api_key();
+    if !gw_key.is_empty() {
+        req = req.header("Authorization", format!("Bearer {gw_key}"));
     }
     match req.send().await {
         Ok(resp) => {
