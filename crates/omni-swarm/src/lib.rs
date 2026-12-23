@@ -401,4 +401,51 @@ mod tests {
             "Folder `D:\\testwarm` berhasil dibuat."
         ));
     }
+
+    #[test]
+    fn per_agent_tasks_seed_track_and_finalize() {
+        let tmp = std::env::temp_dir().join(format!("omniswarm_tasks_{}", uuid::Uuid::new_v4().simple()));
+        let st = test_state(&tmp);
+        let created = st.board.create_swarm("Task Test", "coordinator", "").expect("create");
+        let sid = created["swarm_id"].as_str().expect("sid");
+
+        // 1. derive_tasks_from_brief parses bulleted brief into multi-item checklist
+        let derived = worker::derive_tasks_from_brief("1. Buat CSS\n2. Buat HTML\n3. Buat JS");
+        assert_eq!(derived.len(), 3);
+        assert_eq!(derived[0]["status"], "in_progress");
+        assert_eq!(derived[1]["status"], "pending");
+
+        // 2. spawn_worker_chat (dry_run) seeds tasks on sub-agent automatically
+        let _ = worker::spawn_worker_chat(
+            &st,
+            sid,
+            "ui-architect",
+            "worker",
+            "Buat UI web-gemini",
+            "web2api",
+            "gemini-helium",
+            "",
+            "",
+            6,
+            true,
+            None,
+        )
+        .expect("spawn");
+        assert!(st.board.member_has_tasks(sid, "ui-architect"));
+
+        // 3. upsert_auto_task replaces placeholder with concrete deliverables
+        st.board.upsert_auto_task(sid, "ui-architect", "Buat/tulis index.html", "done");
+        st.board.upsert_auto_task(sid, "ui-architect", "Buat/tulis styles.css", "in_progress");
+        st.board.finalize_worker_tasks(sid, "ui-architect", true);
+
+        let snap = st.board.get_snapshot(sid).expect("snap");
+        let ui_tasks = snap["members"]["ui-architect"]["tasks"].as_array().expect("tasks");
+        assert_eq!(ui_tasks.len(), 2);
+        assert_eq!(ui_tasks[0]["status"], "done");
+        assert_eq!(ui_tasks[1]["status"], "done");
+        assert_eq!(snap["members"]["ui-architect"]["progress"]["done"], 2);
+        assert_eq!(snap["members"]["ui-architect"]["progress"]["total"], 2);
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
 }

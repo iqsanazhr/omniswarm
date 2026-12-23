@@ -521,7 +521,21 @@ async fn spawn_swarm_worker(
     let repo = body.get("repo_path").and_then(|v| v.as_str()).unwrap_or("");
     let steps = body.get("max_steps").and_then(|v| v.as_u64()).unwrap_or(12) as usize;
     let dry = body.get("dry_run").and_then(|v| v.as_bool()).unwrap_or(false);
-    match spawn_worker_chat(&state, &sid, name, role, brief, mode, model, acc, repo, steps, dry) {
+    let initial_tasks = body.get("tasks").and_then(|v| v.as_array());
+    match spawn_worker_chat(
+        &state,
+        &sid,
+        name,
+        role,
+        brief,
+        mode,
+        model,
+        acc,
+        repo,
+        steps,
+        dry,
+        initial_tasks,
+    ) {
         Ok(v) => json_resp(StatusCode::OK, v),
         Err(e) => {
             let (st, msg) = err_status(&e);

@@ -1037,38 +1037,81 @@ fn parse_single_tool_json(raw_json: &str, prefer_args_key: bool) -> Option<ToolC
     })
 }
 
+/// Finds the earliest `<omni_call_{nonce}>` tag (6..=16 ASCII alphanumeric/underscore chars).
+/// Returns `(tag_start, tag_end, matched_nonce)`.
+fn find_omni_call_open_tag(s: &str) -> Option<(usize, usize, String)> {
+    const PREFIX: &str = "<omni_call_";
+    let mut offset = 0usize;
+    while let Some(rel) = s[offset..].find(PREFIX) {
+        let start = offset + rel;
+        let nonce_start = start + PREFIX.len();
+        if let Some(gt_rel) = s[nonce_start..].find('>') {
+            let nonce_end = nonce_start + gt_rel;
+            let cand = &s[nonce_start..nonce_end];
+            if (4..=24).contains(&cand.len())
+                && cand
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+            {
+                return Some((start, nonce_end + 1, cand.to_owned()));
+            }
+        }
+        offset = nonce_start;
+    }
+    None
+}
+
 pub fn parse_nonce_tool_calls(text: &str, nonce: &str) -> (String, Vec<ToolCall>) {
     let stripped = strip_builtin_code_exec_tail(text);
-    if nonce.trim().is_empty() {
+    if nonce.trim().is_empty() && !stripped.contains("<omni_call_") {
         return parse_tool_calls(&stripped);
     }
-    let open_tag = format!("<omni_call_{nonce}>");
-    let close_tag = format!("</omni_call_{nonce}>");
     let mut calls = Vec::new();
     let mut clean = String::with_capacity(stripped.len());
     let mut cursor = 0usize;
 
-    while let Some(rel_start) = stripped[cursor..].find(&open_tag) {
+    while let Some((rel_start, rel_end, matched_nonce)) = find_omni_call_open_tag(&stripped[cursor..])
+    {
         let tag_start = cursor + rel_start;
-        let body_start = tag_start + open_tag.len();
+        let body_start = cursor + rel_end;
+        let close_tag = format!("</omni_call_{matched_nonce}>");
         if let Some(js_rel) = stripped[body_start..].find('{') {
             let js_start = body_start + js_rel;
-            if stripped[body_start..js_start].trim().is_empty()
-                && let Some(js_end) = find_balanced_json_object(&stripped, js_start)
-                && let Some(tc) = parse_single_tool_json(&stripped[js_start..js_end], false)
-            {
-                let rest = &stripped[js_end..];
-                if let Some(close_rel) = rest.find(&close_tag)
-                    && rest[..close_rel].trim().is_empty()
+            if stripped[body_start..js_start].trim().is_empty() {
+                if let Some(js_end) = find_balanced_json_object(&stripped, js_start)
+                    && let Some(tc) = parse_single_tool_json(&stripped[js_start..js_end], false)
                 {
-                    calls.push(tc);
-                    clean.push_str(&stripped[cursor..tag_start]);
-                    cursor = js_end + close_rel + close_tag.len();
-                    continue;
+                    let rest = &stripped[js_end..];
+                    if let Some(close_rel) = rest.find(&close_tag)
+                        && rest[..close_rel].trim().is_empty()
+                    {
+                        calls.push(tc);
+                        clean.push_str(&stripped[cursor..tag_start]);
+                        cursor = js_end + close_rel + close_tag.len();
+                        continue;
+                    }
+                    // Complete valid JSON at EOF even if closing tag was truncated
+                    if rest.trim().is_empty() {
+                        calls.push(tc);
+                        clean.push_str(&stripped[cursor..tag_start]);
+                        cursor = stripped.len();
+                        break;
+                    }
                 }
+                // Truncated mid-JSON <omni_call_...> block at EOF: strip it completely so raw
+                // tool-call JSON NEVER leaks into user-facing chat bubbles.
+                clean.push_str(&stripped[cursor..tag_start]);
+                cursor = stripped.len();
+                break;
             }
         }
-        clean.push_str(&stripped[cursor..body_start]);
+        // Unclosed/empty <omni_call_...> at EOF: strip without leaking
+        if stripped[body_start..].trim().is_empty() {
+            clean.push_str(&stripped[cursor..tag_start]);
+            cursor = stripped.len();
+            break;
+        }
+        clean.push_str(&stripped[cursor..tag_start]);
         cursor = body_start;
     }
 
@@ -1137,6 +1180,8 @@ pub fn build_drift_recovery_prompt(
 pub struct NonceStreamingToolParser {
     buf: String,
     nonce: String,
+    active_open_len: usize,
+    active_close_tag: String,
     in_tool_block: bool,
     in_code_ref_trap: bool,
 }
@@ -1146,6 +1191,8 @@ impl NonceStreamingToolParser {
         Self {
             buf: String::new(),
             nonce: nonce.into(),
+            active_open_len: 0,
+            active_close_tag: String::new(),
             in_tool_block: false,
             in_code_ref_trap: false,
         }
@@ -1155,8 +1202,7 @@ impl NonceStreamingToolParser {
         self.buf.push_str(delta);
         let mut prose_out = String::new();
         let mut calls_out = Vec::new();
-        let open_tag = format!("<omni_call_{}>", self.nonce);
-        let close_tag = format!("</omni_call_{}>", self.nonce);
+        const GENERIC_OPEN_PREFIX: &str = "<omni_call_";
 
         loop {
             if self.in_code_ref_trap {
@@ -1182,11 +1228,13 @@ impl NonceStreamingToolParser {
             }
 
             if self.in_tool_block {
-                if let Some(js_rel) = self.buf[open_tag.len()..].find('{') {
-                    let js_start = open_tag.len() + js_rel;
+                if self.buf.len() >= self.active_open_len
+                    && let Some(js_rel) = self.buf[self.active_open_len..].find('{')
+                {
+                    let js_start = self.active_open_len + js_rel;
                     if let Some(js_end) = find_balanced_json_object(&self.buf, js_start) {
                         let rest = &self.buf[js_end..];
-                        if let Some(close_rel) = rest.find(&close_tag)
+                        if let Some(close_rel) = rest.find(&self.active_close_tag)
                             && rest[..close_rel].trim().is_empty()
                         {
                             if let Some(tc) =
@@ -1194,9 +1242,11 @@ impl NonceStreamingToolParser {
                             {
                                 calls_out.push(tc);
                             }
-                            let end_idx = js_end + close_rel + close_tag.len();
+                            let end_idx = js_end + close_rel + self.active_close_tag.len();
                             self.buf.drain(..end_idx);
                             self.in_tool_block = false;
+                            self.active_open_len = 0;
+                            self.active_close_tag.clear();
                             continue;
                         }
                     }
@@ -1205,68 +1255,78 @@ impl NonceStreamingToolParser {
                 break;
             }
 
-            // Look for earliest special marker: `<omni_call_{nonce}>` or ` ``` `
-            let tag_pos = self.buf.find(&open_tag);
+            // Look for earliest special marker: ANY `<omni_call_{hex}>` or ` ``` `
+            let tag_match = find_omni_call_open_tag(&self.buf);
+            let partial_tag_pos = if tag_match.is_none() {
+                self.buf.find(GENERIC_OPEN_PREFIX)
+            } else {
+                None
+            };
             let fence_pos = self.buf.find("```");
 
-            match (tag_pos, fence_pos) {
-                (Some(tp), None) => {
-                    if tp > 0 {
-                        prose_out.push_str(&self.buf[..tp]);
-                        self.buf.drain(..tp);
-                    }
-                    self.in_tool_block = true;
-                    continue;
+            if let Some((tp, tend, matched_nonce)) = tag_match
+                && fence_pos.is_none_or(|fp| tp <= fp)
+            {
+                if tp > 0 {
+                    prose_out.push_str(&self.buf[..tp]);
+                    self.buf.drain(..tp);
                 }
-                (Some(tp), Some(fp)) if tp <= fp => {
-                    if tp > 0 {
-                        prose_out.push_str(&self.buf[..tp]);
-                        self.buf.drain(..tp);
-                    }
-                    self.in_tool_block = true;
-                    continue;
+                self.active_open_len = tend - tp;
+                self.active_close_tag = format!("</omni_call_{matched_nonce}>");
+                self.in_tool_block = true;
+                continue;
+            }
+
+            if let Some(ptp) = partial_tag_pos
+                && fence_pos.is_none_or(|fp| ptp <= fp)
+            {
+                // Incomplete `<omni_call_...` without `>` yet: emit safe prose before it and wait
+                if ptp > 0 {
+                    prose_out.push_str(&self.buf[..ptp]);
+                    self.buf.drain(..ptp);
                 }
-                (_, Some(fp)) => {
-                    // Check if the fence line is complete so we know if it's `?code_reference` or normal markdown
-                    let after_fence = fp + 3;
-                    if let Some(nl_rel) = self.buf[after_fence..].find('\n') {
-                        let header = &self.buf[after_fence..after_fence + nl_rel];
-                        if header.contains("?code_reference") || header.contains("?code_stdout") {
-                            if fp > 0 {
-                                prose_out.push_str(&self.buf[..fp]);
-                            }
-                            self.buf.drain(..after_fence + nl_rel + 1);
-                            self.in_code_ref_trap = true;
-                            continue;
-                        } else {
-                            // Normal markdown code fence: safe to emit up through newline
-                            let safe_end = after_fence + nl_rel + 1;
-                            prose_out.push_str(&self.buf[..safe_end]);
-                            self.buf.drain(..safe_end);
-                            continue;
-                        }
-                    } else {
-                        // Fence header line incomplete: emit prose before ` ``` ` and wait for `\n`
+                break;
+            }
+
+            if let Some(fp) = fence_pos {
+                // Check if the fence line is complete so we know if it's `?code_reference` or normal markdown
+                let after_fence = fp + 3;
+                if let Some(nl_rel) = self.buf[after_fence..].find('\n') {
+                    let header = &self.buf[after_fence..after_fence + nl_rel];
+                    if header.contains("?code_reference") || header.contains("?code_stdout") {
                         if fp > 0 {
                             prose_out.push_str(&self.buf[..fp]);
-                            self.buf.drain(..fp);
                         }
-                        break;
+                        self.buf.drain(..after_fence + nl_rel + 1);
+                        self.in_code_ref_trap = true;
+                        continue;
+                    } else {
+                        // Normal markdown code fence: safe to emit up through newline
+                        let safe_end = after_fence + nl_rel + 1;
+                        prose_out.push_str(&self.buf[..safe_end]);
+                        self.buf.drain(..safe_end);
+                        continue;
                     }
-                }
-                (None, None) => {
-                    // Hold back any trailing prefix of `<omni_call_{nonce}>` or "```"
-                    let hold_tag = trailing_fence_prefix_len(&self.buf, &open_tag);
-                    let hold_fence = trailing_fence_prefix_len(&self.buf, "```");
-                    let hold = hold_tag.max(hold_fence);
-                    let emit_len = self.buf.len().saturating_sub(hold);
-                    if emit_len > 0 {
-                        prose_out.push_str(&self.buf[..emit_len]);
-                        self.buf.drain(..emit_len);
+                } else {
+                    // Fence header line incomplete: emit prose before ` ``` ` and wait for `\n`
+                    if fp > 0 {
+                        prose_out.push_str(&self.buf[..fp]);
+                        self.buf.drain(..fp);
                     }
                     break;
                 }
             }
+
+            // Hold back any trailing prefix of `<omni_call_` or "```"
+            let hold_tag = trailing_fence_prefix_len(&self.buf, GENERIC_OPEN_PREFIX);
+            let hold_fence = trailing_fence_prefix_len(&self.buf, "```");
+            let hold = hold_tag.max(hold_fence);
+            let emit_len = self.buf.len().saturating_sub(hold);
+            if emit_len > 0 {
+                prose_out.push_str(&self.buf[..emit_len]);
+                self.buf.drain(..emit_len);
+            }
+            break;
         }
 
         (prose_out, calls_out)

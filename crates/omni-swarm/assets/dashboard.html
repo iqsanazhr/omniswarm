@@ -5022,18 +5022,25 @@
       openTraces.add(el.dataset.traceSeq);
     });
 
-    // Update Sticky Live Checklist bar above composer (1:1 AGY update_steps)
+    // Update Sticky Live Checklist bar above composer (supports multiple active agents simultaneously)
     const liveBar = $('liveStepsBar');
     if (liveBar) {
-      const taskOwner = workingMembers.find((m) => Array.isArray(m.tasks) && m.tasks.length) || membersList.find((m) => Array.isArray(m.tasks) && m.tasks.some((t) => t && t.status === 'in_progress'));
-      if (taskOwner && Array.isArray(taskOwner.tasks) && taskOwner.tasks.length) {
-        const doneCnt = taskOwner.tasks.filter((t) => t && t.status === 'done').length;
-        const rows = taskOwner.tasks.map((t) => {
-          const ico = t.status === 'done' ? '✓' : (t.status === 'in_progress' ? '●' : '○');
-          const clr = t.status === 'done' ? 'var(--green)' : (t.status === 'in_progress' ? 'var(--accent)' : 'var(--text-tertiary)');
-          return `<div style="display:flex;align-items:center;gap:6px;"><span style="color:${clr};font-weight:700;">${ico}</span><span style="${t.status === 'done' ? 'opacity:.65;text-decoration:line-through;' : ''}">${esc(t.title || '')}</span></div>`;
+      const activeTaskOwners = workingMembers.filter((m) => Array.isArray(m.tasks) && m.tasks.length);
+      const fallbackOwners = activeTaskOwners.length
+        ? activeTaskOwners
+        : membersList.filter((m) => Array.isArray(m.tasks) && m.tasks.some((t) => t && t.status === 'in_progress'));
+      const shownOwners = fallbackOwners.slice(0, 3);
+      if (shownOwners.length) {
+        liveBar.innerHTML = shownOwners.map((owner, idx) => {
+          const doneCnt = owner.tasks.filter((t) => t && (t.status === 'done' || t.status === 'skipped')).length;
+          const rows = owner.tasks.map((t) => {
+            const ico = t.status === 'done' ? '✓' : (t.status === 'in_progress' ? '●' : (t.status === 'blocked' ? '!' : '○'));
+            const clr = t.status === 'done' ? 'var(--green)' : (t.status === 'in_progress' ? 'var(--accent)' : (t.status === 'blocked' ? 'var(--red, #ff3b30)' : 'var(--text-tertiary)'));
+            return `<div style="display:flex;align-items:center;gap:6px;"><span style="color:${clr};font-weight:700;">${ico}</span><span style="${t.status === 'done' ? 'opacity:.65;text-decoration:line-through;' : ''}">${esc(t.title || '')}</span></div>`;
+          }).join('');
+          const sep = idx > 0 ? 'margin-top:8px;padding-top:8px;border-top:1px solid var(--border-subtle, rgba(128,128,128,0.14));' : '';
+          return `<div style="${sep}"><div class="live-steps-head"><span>Checklist · ${esc(owner.name)}</span><span class="mono muted">${doneCnt}/${owner.tasks.length}</span></div>${rows}</div>`;
         }).join('');
-        liveBar.innerHTML = `<div class="live-steps-head"><span>Checklist · ${esc(taskOwner.name)}</span><span class="mono muted">${doneCnt}/${taskOwner.tasks.length}</span></div>${rows}`;
         liveBar.classList.remove('hidden');
       } else {
         liveBar.classList.add('hidden');
@@ -7807,14 +7814,16 @@
     $('badgeTasks').textContent = String(totalAgentTasks + prevBgCnt);
     $('subagentsList').innerHTML = members.length ? members.map((m) => {
       const mTasks = Array.isArray(m.tasks) ? m.tasks : [];
-      const doneCnt = mTasks.filter((t) => t && t.status === 'done').length;
+      const doneCnt = mTasks.filter((t) => t && (t.status === 'done' || t.status === 'skipped')).length;
       const pct = mTasks.length ? Math.round((doneCnt / mTasks.length) * 100) : 0;
+      const hasBlocked = mTasks.some((t) => t && t.status === 'blocked');
+      const barColor = hasBlocked ? '#ff3b30' : (doneCnt === mTasks.length && mTasks.length > 0 ? '#34c759' : '#007aff');
       const progressHtml = mTasks.length ? `
-          <div style="margin-top:4px;display:flex;align-items:center;gap:6px;">
+          <div data-open-agent-tasks="${esc(m.name)}" title="Klik untuk lihat daftar task ${esc(m.name)}" style="margin-top:5px;display:flex;align-items:center;gap:6px;cursor:pointer;">
             <div style="flex:1;height:4px;border-radius:99px;background:rgba(128,128,128,0.18);overflow:hidden;">
-              <div style="width:${pct}%;height:100%;background:${doneCnt === mTasks.length ? '#34c759' : '#007aff'};"></div>
+              <div style="width:${pct}%;height:100%;background:${barColor};transition:width 180ms cubic-bezier(0.23,1,0.32,1);"></div>
             </div>
-            <span class="mono" style="font-size:10px;opacity:0.75;">${doneCnt}/${mTasks.length}</span>
+            <span class="mono" style="font-size:10px;opacity:0.78;">${doneCnt}/${mTasks.length}</span>
           </div>` : '';
       const chatUrl = (m.chat_url && String(m.chat_url).trim())
         ? String(m.chat_url).trim()
@@ -7844,6 +7853,9 @@
       </div>`;
     }).join('') : '<div class="empty-state">Belum ada subagent aktif.</div>';
 
+    $('subagentsList').querySelectorAll('[data-open-agent-tasks]').forEach((el) => {
+      el.onclick = () => setWbTab('tasks');
+    });
     $('subagentsList').querySelectorAll('[data-dm-worker]').forEach((b) => {
       b.onclick = () => {
         setCenterView('conversation');
@@ -7907,23 +7919,45 @@
     state._bgRunningCnt = runningCnt;
 
     const snap = state.snapshot;
-    const members = Object.values((snap && snap.members) || {}).filter((m) => m && Array.isArray(m.tasks) && m.tasks.length);
+    const members = Object.values((snap && snap.members) || {})
+      .filter((m) => m && Array.isArray(m.tasks) && m.tasks.length)
+      .sort((a, b) => {
+        const aw = a.status === 'working' ? 0 : 1;
+        const bw = b.status === 'working' ? 0 : 1;
+        if (aw !== bw) return aw - bw;
+        if (a.name === 'coordinator') return -1;
+        if (b.name === 'coordinator') return 1;
+        return String(a.name || '').localeCompare(String(b.name || ''));
+      });
     let agentTaskCnt = 0;
     const rows = [];
 
     members.forEach((m) => {
-      const doneCnt = m.tasks.filter((t) => t && t.status === 'done').length;
+      const doneCnt = m.tasks.filter((t) => t && (t.status === 'done' || t.status === 'skipped')).length;
+      const pct = m.tasks.length ? Math.round((doneCnt / m.tasks.length) * 100) : 0;
+      const hasBlocked = m.tasks.some((t) => t && t.status === 'blocked');
+      const barColor = hasBlocked ? '#ff3b30' : (doneCnt === m.tasks.length ? '#34c759' : '#007aff');
       agentTaskCnt += m.tasks.length;
-      rows.push(`<div class="item-sub mono" style="padding:8px 10px 4px;font-weight:600;opacity:0.85;">${esc(m.name)} · ${doneCnt}/${m.tasks.length} selesai</div>`);
+      rows.push(`
+        <div style="padding:10px 10px 6px;margin-top:4px;border-top:1px solid rgba(128,128,128,0.12);">
+          <div style="display:flex;align-items:center;gap:8px;margin-bottom:5px;">
+            <img class="msg-avatar" src="${avatarFor(m.name, m.role, m.status)}" alt="" style="width:20px;height:20px;" />
+            <span style="font-size:12px;font-weight:600;flex:1;">${esc(m.name)}</span>
+            <span class="mono" style="font-size:10.5px;opacity:0.7;">${esc(m.role || 'worker')} · ${doneCnt}/${m.tasks.length}</span>
+          </div>
+          <div style="height:3px;border-radius:99px;background:rgba(128,128,128,0.18);overflow:hidden;">
+            <div style="width:${pct}%;height:100%;background:${barColor};"></div>
+          </div>
+        </div>`);
       m.tasks.forEach((tk) => {
         const st = String((tk && tk.status) || 'pending');
         const icon = st === 'done' ? '✓' : (st === 'in_progress' ? '◐' : (st === 'blocked' ? '!' : '○'));
         const color = st === 'done' ? '#34c759' : (st === 'in_progress' ? '#007aff' : (st === 'blocked' ? '#ff3b30' : 'inherit'));
         rows.push(`
-          <div class="item-row">
+          <div class="item-row" style="padding-left:14px;">
             <div class="item-main">
-              <div class="item-title" style="font-size:12px;"><span style="color:${color};font-weight:700;margin-right:6px;">${icon}</span>${esc((tk && tk.title) || '')}</div>
-              <div class="item-sub mono">${esc(m.name)} · ${esc(st)}</div>
+              <div class="item-title" style="font-size:12px;${st === 'done' ? 'opacity:0.72;' : ''}"><span style="color:${color};font-weight:700;margin-right:6px;">${icon}</span>${esc((tk && tk.title) || '')}</div>
+              <div class="item-sub mono">${esc(st)}</div>
             </div>
           </div>`);
       });

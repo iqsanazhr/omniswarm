@@ -212,6 +212,12 @@ fn build_system_prompt(
         format!("\nActive peer agents in this swarm: {}.", peer_list.join(", "))
     };
     let ws_rules = load_workspace_rules_snippet(workspace_root);
+    let is_coord = role.eq_ignore_ascii_case("coordinator") || name.eq_ignore_ascii_case("coordinator");
+    let task_guideline = if is_coord {
+        "4. Task Checklists (Per-Agent): maintain YOUR OWN checklist via `swarm_task`, AND whenever you delegate work with `swarm_spawn`, pass a concrete `tasks` list (2-5 items) for that sub-agent so every worker has its own visible task progress."
+    } else {
+        "4. Task Checklist (Mandatory for Every Agent): before starting multi-step work, call `swarm_task` to register your own 2-5 step checklist (first step `in_progress`, rest `pending`), update it as you finish steps, and mark all items `done` before finishing."
+    };
     format!(
         "You are agent '{name}' (role: {role}) inside the user's local OmniSwarm desktop application (swarm '{swarm_id}').{ws_note}{peers_note}{ws_rules}\n\
         How tool execution works here: you do not touch the disk yourself; instead, whenever you emit a tool call (`run_command`, `write_file`, `edit_file`, `read_file`, `list_dir`, `grep_search`, `mcp_call_tool`, `swarm_post`, `swarm_task`, `swarm_spawn`, `list_extra_tools`, `call_extra_tool`), the local OmniSwarm app on the user's Windows PC executes it for the user and sends you the real output.\n\
@@ -219,7 +225,8 @@ fn build_system_prompt(
         1. When the user asks to create a folder, edit a file, inspect a drive (e.g. C:\\ or D:\\), or run a command — even phrased politely as \"bisakah anda...\" / \"can you...\" — emit the appropriate tool call (such as `run_command` with PowerShell) so OmniSwarm executes it locally.\n\
         2. Use only the attached local tool protocol — do not invoke external web UI connectors.\n\
         3. P2P Mesh: mention `@<agent>` or `@all` via `swarm_post` to message peers directly without `@coordinator`.\n\
-        4. Use `swarm_lock`/`swarm_unlock` around shared file edits, and keep final replies concise and grounded in real tool output."
+        {task_guideline}\n\
+        5. Use `swarm_lock`/`swarm_unlock` around shared file edits, and keep final replies concise and grounded in real tool output."
     )
 }
 
@@ -229,10 +236,11 @@ pub fn get_tool_schemas() -> Value {
             "type": "function",
             "function": {
                 "name": "swarm_task",
-                "description": "Update this worker's live task checklist shown on the Swarm Board.",
+                "description": "Update an agent's live task checklist shown on the Swarm Board (defaults to yourself; coordinator may optionally set `member` to update a sub-agent's checklist).",
                 "parameters": {
                     "type": "object",
                     "properties": {
+                        "member": {"type": "string", "description": "Optional target agent name (defaults to self)."},
                         "tasks": {
                             "type": "array",
                             "items": {
@@ -373,14 +381,31 @@ pub fn get_tool_schemas() -> Value {
             "type": "function",
             "function": {
                 "name": "swarm_spawn",
-                "description": "Spawn a new headless sub-worker in this swarm with a specific brief.",
+                "description": "Spawn a new headless sub-worker in this swarm with a specific brief and its own task checklist.",
                 "parameters": {
                     "type": "object",
                     "properties": {
                         "name": {"type": "string"},
                         "role": {"type": "string"},
                         "brief": {"type": "string"},
-                        "model": {"type": "string"}
+                        "model": {"type": "string"},
+                        "tasks": {
+                            "type": "array",
+                            "description": "Initial checklist items owned by this spawned worker.",
+                            "items": {
+                                "oneOf": [
+                                    {"type": "string"},
+                                    {
+                                        "type": "object",
+                                        "properties": {
+                                            "title": {"type": "string"},
+                                            "status": {"type": "string", "enum": ["pending", "in_progress", "done", "blocked", "skipped"]}
+                                        },
+                                        "required": ["title"]
+                                    }
+                                ]
+                            }
+                        }
                     },
                     "required": ["name", "brief"]
                 }
@@ -769,6 +794,114 @@ pub fn post_message_with_p2p(
     Ok(out)
 }
 
+pub(crate) fn derive_tasks_from_brief(brief: &str) -> Vec<Value> {
+    let trimmed = brief.trim();
+    if trimmed.is_empty() {
+        return Vec::new();
+    }
+    let bullet_re = Regex::new(r"^(?:[-*•]\s+|\d+[.)]\s+)(.+)$").expect("bullet regex");
+    let mut items: Vec<String> = Vec::new();
+    for raw_line in trimmed.lines() {
+        let line = raw_line.trim();
+        if let Some(cap) = bullet_re.captures(line) {
+            let item = cap[1].trim();
+            if item.len() >= 3 {
+                items.push(trunc_chars(item, 96));
+            }
+        }
+    }
+    if items.len() >= 2 {
+        return items
+            .into_iter()
+            .take(6)
+            .enumerate()
+            .map(|(i, title)| {
+                json!({
+                    "id": format!("t{}", i + 1),
+                    "title": title,
+                    "status": if i == 0 { "in_progress" } else { "pending" },
+                    "auto": true,
+                })
+            })
+            .collect();
+    }
+    // Single concise brief seed (marked as auto_placeholder so real deliverable tools can replace it
+    // cleanly if the worker doesn't call `swarm_task` explicitly).
+    let first_line = trimmed
+        .lines()
+        .find(|l| !l.trim().is_empty())
+        .unwrap_or(trimmed)
+        .trim();
+    vec![json!({
+        "id": "t1",
+        "title": trunc_chars(first_line, 96),
+        "status": "in_progress",
+        "auto": true,
+        "auto_placeholder": true,
+    })]
+}
+
+fn describe_deliverable_task(tool_name: &str, args: &Map<String, Value>) -> Option<String> {
+    let short_name = |raw: &str| -> String {
+        Path::new(raw.trim())
+            .file_name()
+            .and_then(|s| s.to_str())
+            .map(|s| s.to_owned())
+            .unwrap_or_else(|| trunc_chars(raw.trim(), 48))
+    };
+    match tool_name {
+        "write_file" => {
+            let p = args.get("path").and_then(|v| v.as_str()).unwrap_or("");
+            if p.trim().is_empty() {
+                None
+            } else {
+                Some(format!("Buat/tulis {}", short_name(p)))
+            }
+        }
+        "edit_file" => {
+            let p = args.get("path").and_then(|v| v.as_str()).unwrap_or("");
+            if p.trim().is_empty() {
+                None
+            } else {
+                Some(format!("Edit {}", short_name(p)))
+            }
+        }
+        "run_command" => {
+            let cmd = args
+                .get("command")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .lines()
+                .next()
+                .unwrap_or("")
+                .trim();
+            if cmd.is_empty() {
+                None
+            } else {
+                Some(format!("Jalankan: {}", trunc_chars(cmd, 64)))
+            }
+        }
+        "mcp_call_tool" => {
+            let srv = args.get("server_name").and_then(|v| v.as_str()).unwrap_or("mcp");
+            let tn = args.get("tool_name").and_then(|v| v.as_str()).unwrap_or("");
+            if tn.is_empty() {
+                None
+            } else {
+                Some(format!("MCP {srv}.{tn}"))
+            }
+        }
+        "swarm_spawn" => {
+            let wn = args.get("name").and_then(|v| v.as_str()).unwrap_or("");
+            if wn.trim().is_empty() {
+                None
+            } else {
+                Some(format!("Delegasikan ke @{wn}"))
+            }
+        }
+        _ => None,
+    }
+}
+
 pub fn spawn_worker_chat(
     state: &Arc<SwarmState>,
     swarm_id: &str,
@@ -781,6 +914,7 @@ pub fn spawn_worker_chat(
     workspace_root: &str,
     max_steps: usize,
     dry_run: bool,
+    initial_tasks: Option<&Vec<Value>>,
 ) -> Result<Value, String> {
     let nm = validate_member_name(name)?;
     let norm_mode = if mode.trim().is_empty() {
@@ -790,6 +924,56 @@ pub fn spawn_worker_chat(
     };
     let effective_brief = brief.trim();
     state.board.join_swarm(swarm_id, &nm, role)?;
+    // Seed per-agent task checklist immediately so EVERY spawned worker has its own visible tasks
+    // right away (explicit tasks from coordinator/UI if supplied, otherwise derived from brief).
+    let seeded_tasks: Vec<Value> = if let Some(explicit) = initial_tasks
+        && !explicit.is_empty()
+    {
+        let mut normalized = Vec::new();
+        let has_active = explicit.iter().any(|item| {
+            item.get("status")
+                .and_then(|v| v.as_str())
+                .is_some_and(|s| s.eq_ignore_ascii_case("in_progress"))
+        });
+        for (i, item) in explicit.iter().take(10).enumerate() {
+            if let Some(s) = item.as_str() {
+                let t = s.trim();
+                if !t.is_empty() {
+                    normalized.push(json!({
+                        "id": format!("t{}", i + 1),
+                        "title": trunc_chars(t, 120),
+                        "status": if !has_active && i == 0 { "in_progress" } else { "pending" },
+                    }));
+                }
+            } else if let Some(obj) = item.as_object() {
+                let t = obj
+                    .get("title")
+                    .or_else(|| obj.get("text"))
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .trim();
+                if !t.is_empty() {
+                    let st = obj
+                        .get("status")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or(if !has_active && i == 0 { "in_progress" } else { "pending" });
+                    normalized.push(json!({
+                        "id": format!("t{}", i + 1),
+                        "title": trunc_chars(t, 120),
+                        "status": st,
+                    }));
+                }
+            }
+        }
+        normalized
+    } else {
+        derive_tasks_from_brief(effective_brief)
+    };
+    if !seeded_tasks.is_empty() {
+        let _ = state
+            .board
+            .update_worker_tasks(swarm_id, &nm, Some(&seeded_tasks), None);
+    }
     let posted = post_message_with_p2p(
         state,
         swarm_id,
@@ -1069,9 +1253,15 @@ pub async fn execute_tool(
         "swarm_task" => {
             let tasks = args.get("tasks").and_then(|v| v.as_array());
             let ct = args.get("current_task").and_then(|v| v.as_str());
+            let target_member = args
+                .get("member")
+                .and_then(|v| v.as_str())
+                .map(|s| s.trim())
+                .filter(|s| !s.is_empty())
+                .unwrap_or(name);
             state
                 .board
-                .update_worker_tasks(swarm_id, name, tasks, ct)
+                .update_worker_tasks(swarm_id, target_member, tasks, ct)
                 .unwrap_or_else(|e| json!({"ok": false, "error": e}))
         }
         "swarm_post" => {
@@ -1112,6 +1302,7 @@ pub async fn execute_tool(
             let wrole = args.get("role").and_then(|v| v.as_str()).unwrap_or("worker");
             let wbrief = args.get("brief").and_then(|v| v.as_str()).unwrap_or("");
             let wmodel = args.get("model").and_then(|v| v.as_str()).unwrap_or("");
+            let wtasks = args.get("tasks").and_then(|v| v.as_array());
             spawn_worker_chat(
                 state,
                 swarm_id,
@@ -1124,6 +1315,7 @@ pub async fn execute_tool(
                 workspace_root,
                 12,
                 false,
+                wtasks,
             )
             .unwrap_or_else(|e| json!({"ok": false, "error": e}))
         }
@@ -1725,6 +1917,9 @@ pub(crate) fn should_suppress_streaming_preview(text: &str) -> bool {
     if trimmed.is_empty() {
         return true;
     }
+    if trimmed.contains("<omni_call_") || trimmed.contains("</omni_call_") {
+        return true;
+    }
     if looks_like_canned_gemini_error(trimmed) || looks_like_false_local_refusal(trimmed) {
         return true;
     }
@@ -1979,6 +2174,19 @@ pub async fn run_worker_turn(
         // Preserve base model display; gateway supports reasoning_effort field too
     }
     let _ = state.board.join_swarm(&opts.swarm_id, &nm, &opts.role);
+    // Ensure non-coordinator workers (and any agent starting with an empty checklist on a real task)
+    // always have an initial per-agent task item even if dispatched via P2P @mention.
+    if !state.board.member_has_tasks(&opts.swarm_id, &nm)
+        && !opts.role.eq_ignore_ascii_case("coordinator")
+        && !nm.eq_ignore_ascii_case("coordinator")
+    {
+        let seeded = derive_tasks_from_brief(&opts.prompt);
+        if !seeded.is_empty() {
+            let _ = state
+                .board
+                .update_worker_tasks(&opts.swarm_id, &nm, Some(&seeded), None);
+        }
+    }
     let reset_session = opts.action == "run";
 
     let peers: Vec<String> = state
@@ -2033,6 +2241,7 @@ pub async fn run_worker_turn(
     let mut refusal_retried = false;
     let mut canned_retried = false;
     let mut empty_retried = false;
+    let mut manual_tasks_updated = false;
     let mut force_tool_choice = prompt_implies_local_tool_action(&opts.prompt);
     let mut final_text = String::new();
     let mut steps_run = 0usize;
@@ -2295,9 +2504,39 @@ pub async fn run_worker_turn(
                 },
             );
 
+            let deliverable_task = if !manual_tasks_updated {
+                describe_deliverable_task(fn_name, &fn_args)
+            } else {
+                None
+            };
+            if let Some(ref task_title) = deliverable_task {
+                state
+                    .board
+                    .upsert_auto_task(&opts.swarm_id, &nm, task_title, "in_progress");
+            }
+
             let res = execute_tool(state, fn_name, &fn_args, &opts.swarm_id, &nm, &opts.workspace_root).await;
             let tool_ms = t0.elapsed().as_millis() as u64;
             let tool_ok = res.get("ok").and_then(|v| v.as_bool()) != Some(false);
+
+            if fn_name == "swarm_task" && tool_ok {
+                let target_m = fn_args
+                    .get("member")
+                    .and_then(|v| v.as_str())
+                    .map(|s| s.trim())
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or(&nm);
+                if target_m.eq_ignore_ascii_case(&nm) {
+                    manual_tasks_updated = true;
+                }
+            } else if let Some(ref task_title) = deliverable_task {
+                state.board.upsert_auto_task(
+                    &opts.swarm_id,
+                    &nm,
+                    task_title,
+                    if tool_ok { "done" } else { "blocked" },
+                );
+            }
 
             let mut diff_range = String::new();
             let mut diff_preview = String::new();
@@ -2359,6 +2598,7 @@ pub async fn run_worker_turn(
     }
 
     if let Some(err) = error_out {
+        state.board.finalize_worker_tasks(&opts.swarm_id, &nm, false);
         state.board.push_worker_activity(
             &opts.swarm_id,
             &nm,
@@ -2403,6 +2643,7 @@ pub async fn run_worker_turn(
         let clean = final_text.trim();
         let low = clean.to_ascii_lowercase();
         if clean.is_empty() || matches!(low.as_str(), "@coordinator" | "@coordinator [done]" | "[done]") {
+            state.board.finalize_worker_tasks(&opts.swarm_id, &nm, false);
             let _ = post_message_with_p2p(
                 state,
                 &opts.swarm_id,
@@ -2412,6 +2653,7 @@ pub async fn run_worker_turn(
                 false,
             );
         } else {
+            state.board.finalize_worker_tasks(&opts.swarm_id, &nm, true);
             let post_body = if let Some(idx) = low.find("@coordinator [done]") {
                 trunc_chars(clean[idx..].trim(), 64000)
             } else {
@@ -2419,6 +2661,8 @@ pub async fn run_worker_turn(
             };
             let _ = post_message_with_p2p(state, &opts.swarm_id, &nm, &post_body, "main", true);
         }
+    } else {
+        state.board.finalize_worker_tasks(&opts.swarm_id, &nm, true);
     }
 
     json!({

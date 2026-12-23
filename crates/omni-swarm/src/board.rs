@@ -1008,7 +1008,21 @@ impl SwarmBoardStore {
                     if title.is_empty() {
                         return None;
                     }
-                    Some(json!({"id": id, "title": trunc_chars(&title, 120), "status": status}))
+                    let auto_flag = item.get("auto").and_then(|v| v.as_bool()).unwrap_or(false);
+                    let placeholder_flag = item
+                        .get("auto_placeholder")
+                        .and_then(|v| v.as_bool())
+                        .unwrap_or(false);
+                    let mut out_obj = json!({"id": id, "title": trunc_chars(&title, 120), "status": status});
+                    if let Some(m) = out_obj.as_object_mut() {
+                        if auto_flag {
+                            m.insert("auto".to_owned(), json!(true));
+                        }
+                        if placeholder_flag {
+                            m.insert("auto_placeholder".to_owned(), json!(true));
+                        }
+                    }
+                    Some(out_obj)
                 })
                 .collect()
         });
@@ -1063,6 +1077,156 @@ impl SwarmBoardStore {
             "progress": out_prog,
             "tasks": out_tasks,
         }))
+    }
+
+    pub fn member_has_tasks(&self, swarm_id: &str, name: &str) -> bool {
+        let Ok(nm) = validate_member_name(name) else {
+            return false;
+        };
+        let Ok(sdir) = self.swarm_dir(swarm_id) else {
+            return false;
+        };
+        let _g = self.io_lock.lock().expect("io_lock");
+        let members_val = read_json_or(&sdir.join("members.json"), json!({}));
+        members_val
+            .get(&nm)
+            .and_then(|m| m.get("tasks"))
+            .and_then(|v| v.as_array())
+            .is_some_and(|arr| !arr.is_empty())
+    }
+
+    pub fn upsert_auto_task(&self, swarm_id: &str, name: &str, title: &str, status: &str) {
+        let Ok(nm) = validate_member_name(name) else {
+            return;
+        };
+        let Ok(sdir) = self.swarm_dir(swarm_id) else {
+            return;
+        };
+        let clean_title = trunc_chars(title.trim(), 120);
+        if clean_title.is_empty() || !sdir.join("swarm.json").is_file() {
+            return;
+        }
+        let norm_status = match status.trim().to_ascii_lowercase().as_str() {
+            "pending" | "in_progress" | "done" | "blocked" | "skipped" => {
+                status.trim().to_ascii_lowercase()
+            }
+            _ => "in_progress".to_owned(),
+        };
+        {
+            let _g = self.io_lock.lock().expect("io_lock");
+            let mut members_val = read_json_or(&sdir.join("members.json"), json!({}));
+            let Some(members) = members_val.as_object_mut() else {
+                return;
+            };
+            let m_val = members
+                .entry(nm.clone())
+                .or_insert_with(|| json!({"name": nm, "role": "worker", "chat_title": "", "status": "working", "last_seen_seq": 0}));
+            let Some(m) = m_val.as_object_mut() else {
+                return;
+            };
+            let mut tasks: Vec<Value> = m
+                .get("tasks")
+                .and_then(|v| v.as_array())
+                .cloned()
+                .unwrap_or_default();
+            // Drop single generic placeholder brief item once real deliverable tasks start arriving
+            tasks.retain(|t| {
+                !t.get("auto_placeholder")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false)
+            });
+            let mut found = false;
+            for item in tasks.iter_mut() {
+                if let Some(obj) = item.as_object_mut()
+                    && obj
+                        .get("title")
+                        .and_then(|v| v.as_str())
+                        .is_some_and(|t| t.eq_ignore_ascii_case(&clean_title))
+                {
+                    obj.insert("status".to_owned(), json!(norm_status.clone()));
+                    found = true;
+                    break;
+                }
+            }
+            if !found && tasks.len() < 12 {
+                let tid = format!("t{}", tasks.len() + 1);
+                tasks.push(json!({
+                    "id": tid,
+                    "title": clean_title,
+                    "status": norm_status,
+                    "auto": true,
+                }));
+            }
+            let done_cnt = tasks
+                .iter()
+                .filter(|t| matches!(t.get("status").and_then(|s| s.as_str()), Some("done" | "skipped")))
+                .count();
+            m.insert("tasks".to_owned(), Value::Array(tasks.clone()));
+            m.insert("progress".to_owned(), json!({"done": done_cnt, "total": tasks.len()}));
+            m.insert("updated_at".to_owned(), json!(now_iso()));
+            let _ = atomic_write_json(&sdir.join("members.json"), &members_val);
+        }
+        self.notify_change();
+    }
+
+    pub fn finalize_worker_tasks(&self, swarm_id: &str, name: &str, succeeded: bool) {
+        let Ok(nm) = validate_member_name(name) else {
+            return;
+        };
+        let Ok(sdir) = self.swarm_dir(swarm_id) else {
+            return;
+        };
+        if !sdir.join("swarm.json").is_file() {
+            return;
+        }
+        let mut changed = false;
+        {
+            let _g = self.io_lock.lock().expect("io_lock");
+            let mut members_val = read_json_or(&sdir.join("members.json"), json!({}));
+            let Some(members) = members_val.as_object_mut() else {
+                return;
+            };
+            let Some(m) = members.get_mut(&nm).and_then(|v| v.as_object_mut()) else {
+                return;
+            };
+            let Some(tasks) = m.get_mut("tasks").and_then(|v| v.as_array_mut()) else {
+                return;
+            };
+            if tasks.is_empty() {
+                return;
+            }
+            for item in tasks.iter_mut() {
+                if let Some(obj) = item.as_object_mut() {
+                    let st = obj
+                        .get("status")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("pending")
+                        .to_ascii_lowercase();
+                    if succeeded {
+                        if matches!(st.as_str(), "in_progress" | "pending") {
+                            obj.insert("status".to_owned(), json!("done"));
+                            changed = true;
+                        }
+                    } else if st == "in_progress" {
+                        obj.insert("status".to_owned(), json!("blocked"));
+                        changed = true;
+                    }
+                }
+            }
+            if changed {
+                let done_cnt = tasks
+                    .iter()
+                    .filter(|t| matches!(t.get("status").and_then(|s| s.as_str()), Some("done" | "skipped")))
+                    .count();
+                let total = tasks.len();
+                m.insert("progress".to_owned(), json!({"done": done_cnt, "total": total}));
+                m.insert("updated_at".to_owned(), json!(now_iso()));
+                let _ = atomic_write_json(&sdir.join("members.json"), &members_val);
+            }
+        }
+        if changed {
+            self.notify_change();
+        }
     }
 
     pub fn acquire_lock(&self, swarm_id: &str, name: &str, path: &str, note: &str) -> Result<Value, String> {
