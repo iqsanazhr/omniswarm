@@ -369,19 +369,48 @@ const ADAPTIVE_COOLDOWN_SECS: &[u64] = &[120, 300, 900, 1800];
 const MAX_USAGE_RING_PER_ACCOUNT: usize = 5000;
 const REALTIME_QUOTA_ROUTING_MAX_AGE_SECS: u64 = 1800;
 
-fn tier_allows_mode(tier: &str, model_id: &str, mode_id: i64) -> bool {
+/// True for models that require a paid tier (Plus/Pro/Ultra) and must NEVER fall back
+/// onto a lower-tier account (Free -> Auto only, Plus -> up to Helium, Pro -> up to Neon).
+fn requires_strict_tier(model_id: &str, mode_id: i64) -> bool {
+    let m = model_id
+        .split('@')
+        .next()
+        .unwrap_or(model_id)
+        .to_ascii_lowercase();
+    if mode_id == 4 || m.starts_with("gemini-auto") || m == "auto" {
+        return false;
+    }
+    mode_id == 1
+        || mode_id == 3
+        || mode_id == 8
+        || m.contains("helium")
+        || m.contains("hydrogen")
+        || m.contains("flash")
+        || m.contains("neon")
+        || m.contains("3.1-pro")
+        || m.contains("carbon")
+}
+
+pub fn tier_allows_mode(tier: &str, model_id: &str, mode_id: i64) -> bool {
     let t = tier.trim().to_ascii_lowercase();
     if t.is_empty() || t == "unknown" || t == "anonymous" {
         return true;
     }
     let m = model_id.split('@').next().unwrap_or(model_id).to_ascii_lowercase();
+    // Auto works on all tiers (Free, Plus, Pro, Ultra)
+    if mode_id == 4 || m.starts_with("gemini-auto") || m == "auto" {
+        return true;
+    }
+    // Carbon -> Ultra only
     if mode_id == 8 || m.contains("carbon") {
         return t == "ultra";
     }
+    // Neon -> Pro / Ultra only
     if mode_id == 3 || m.contains("neon") || m.contains("3.1-pro") {
         return matches!(t.as_str(), "pro" | "ultra");
     }
-    if mode_id == 1 || m.contains("hydrogen") || m.contains("flash") {
+    // Helium / Hydrogen / Flash -> Plus / Pro / Ultra only (NOT Free)
+    if mode_id == 1 || m.contains("helium") || m.contains("hydrogen") || m.contains("flash") {
         return matches!(t.as_str(), "plus" | "pro" | "ultra");
     }
     true
@@ -726,10 +755,18 @@ impl AccountPool {
             {
                 continue;
             }
-            let model_ok = if let Some(cat) = catalogs.and_then(|c| c.get(&acc.id)) {
+            let tier_ok = tier_allows_mode(&acc.tier, model_id, mode_id);
+            let strict = requires_strict_tier(model_id, mode_id);
+            let model_ok = if strict {
+                tier_ok
+                    && catalogs
+                        .and_then(|c| c.get(&acc.id))
+                        .map(|cat| catalog_allows_model(cat, model_id, mode_id))
+                        .unwrap_or(true)
+            } else if let Some(cat) = catalogs.and_then(|c| c.get(&acc.id)) {
                 catalog_allows_model(cat, model_id, mode_id)
             } else {
-                tier_allows_mode(&acc.tier, model_id, mode_id)
+                tier_ok
             };
             let inf = self.in_flight_count(&acc.id);
             eligible.push((idx, acc, model_ok, inf));
@@ -740,6 +777,8 @@ impl AccountPool {
         let compatible: Vec<_> = eligible.iter().copied().filter(|x| x.2).collect();
         let mut pool_view = if !compatible.is_empty() {
             compatible
+        } else if requires_strict_tier(model_id, mode_id) {
+            return None;
         } else {
             eligible
         };
@@ -831,10 +870,18 @@ impl AccountPool {
             {
                 continue;
             }
-            let model_ok = if let Some(cat) = catalogs.and_then(|c| c.get(&acc.id)) {
+            let tier_ok = tier_allows_mode(&acc.tier, model_id, mode_id);
+            let strict = requires_strict_tier(model_id, mode_id);
+            let model_ok = if strict {
+                tier_ok
+                    && catalogs
+                        .and_then(|c| c.get(&acc.id))
+                        .map(|cat| catalog_allows_model(cat, model_id, mode_id))
+                        .unwrap_or(true)
+            } else if let Some(cat) = catalogs.and_then(|c| c.get(&acc.id)) {
                 catalog_allows_model(cat, model_id, mode_id)
             } else {
-                tier_allows_mode(&acc.tier, model_id, mode_id)
+                tier_ok
             };
             let inf = self.in_flight_count(&acc.id);
             let near_soft = self.is_near_soft_limit(acc, now_epoch);
@@ -845,10 +892,12 @@ impl AccountPool {
             return None;
         }
 
-        // Tier/model-aware filtering: if any eligible account supports the model, strictly prefer those
+        // Strict tier enforcement: Free -> Auto only, Plus -> up to Helium, Pro -> up to Neon, Ultra -> all.
         let compatible: Vec<_> = eligible.iter().copied().filter(|x| x.2).collect();
         let mut pool_view = if !compatible.is_empty() {
             compatible
+        } else if requires_strict_tier(model_id, mode_id) {
+            return None;
         } else {
             eligible
         };
@@ -885,22 +934,28 @@ impl AccountPool {
                 }
             }
             RoutingStrategy::PriorityFailover => {
-                pool_view.sort_by_key(|(idx, acc, _, _, inf)| (acc.priority, *inf, *idx));
+                // Least-in-flight first so parallel agents spread evenly across accounts;
+                // ties still honor configured priority and account order.
+                pool_view.sort_by_key(|(idx, acc, _, _, inf)| (*inf, acc.priority, *idx));
                 pool_view[0]
             }
             RoutingStrategy::RoundRobin => {
                 let mut cur = self.cursor.lock().ok()?;
                 let n = guard.len();
-                let mut best = None;
+                let mut best: Option<(usize, &AccountSession, bool, bool, usize)> = None;
                 for offset in 0..n {
                     let target_idx = (*cur + offset) % n;
                     if let Some(found) = pool_view.iter().find(|(i, _, _, _, _)| *i == target_idx) {
-                        *cur = (target_idx + 1) % n;
-                        best = Some(*found);
-                        break;
+                        match best {
+                            None => best = Some(*found),
+                            Some(prev) if found.4 < prev.4 => best = Some(*found),
+                            _ => {}
+                        }
                     }
                 }
-                best.unwrap_or(pool_view[0])
+                let chosen_item = best.unwrap_or(pool_view[0]);
+                *cur = (chosen_item.0 + 1) % n;
+                chosen_item
             }
         };
 
@@ -1592,5 +1647,79 @@ mod tests {
 
         let h_u3 = compute_cookie_hash(c1, Some("3"));
         assert_ne!(h1, h_u3, "different auth_user slot must produce distinct hash");
+    }
+
+    #[test]
+    fn test_strict_three_tier_routing_free_auto_plus_helium_pro_neon() {
+        let mut acc_free = AccountSession::from_cookie_str("SAPISID=free1; __Secure-1PSID=fr", Some("0".to_owned()));
+        acc_free.id = "acc-free".to_owned();
+        acc_free.tier = "free".to_owned();
+        acc_free.priority = 1;
+
+        let mut acc_plus = AccountSession::from_cookie_str("SAPISID=plus1; __Secure-1PSID=pl", Some("1".to_owned()));
+        acc_plus.id = "acc-plus".to_owned();
+        acc_plus.tier = "plus".to_owned();
+        acc_plus.priority = 2;
+
+        let mut acc_pro = AccountSession::from_cookie_str("SAPISID=pro1; __Secure-1PSID=pr", Some("2".to_owned()));
+        acc_pro.id = "acc-pro".to_owned();
+        acc_pro.tier = "pro".to_owned();
+        acc_pro.priority = 3;
+
+        // 1. Pool with ONLY Free -> Auto allowed, Helium & Neon rejected
+        let free_only = Arc::new(AccountPool::new(vec![acc_free.clone()]));
+        assert_eq!(
+            free_only
+                .acquire_for_request("gemini-auto", 4, None, RoutingStrategy::PriorityFailover, None, None, &[])
+                .expect("free allows auto")
+                .session
+                .id,
+            "acc-free"
+        );
+        assert!(
+            free_only
+                .acquire_for_request("gemini-helium", 1, None, RoutingStrategy::PriorityFailover, None, None, &[])
+                .is_none(),
+            "free must not run helium"
+        );
+        assert!(
+            free_only
+                .acquire_for_request("gemini-4-neon", 3, None, RoutingStrategy::PriorityFailover, None, None, &[])
+                .is_none(),
+            "free must not run neon"
+        );
+
+        // 2. Pool with Free + Plus -> Auto & Helium allowed (Helium -> Plus), Neon rejected
+        let free_plus = Arc::new(AccountPool::new(vec![acc_free.clone(), acc_plus.clone()]));
+        assert_eq!(
+            free_plus
+                .acquire_for_request("gemini-helium", 1, None, RoutingStrategy::PriorityFailover, None, None, &[])
+                .expect("plus allows helium")
+                .session
+                .id,
+            "acc-plus"
+        );
+        assert!(
+            free_plus
+                .acquire_for_request("gemini-4-neon", 3, None, RoutingStrategy::PriorityFailover, None, None, &[])
+                .is_none(),
+            "plus/free must not run neon"
+        );
+        assert!(
+            free_plus
+                .acquire_for_relay("gemini-4-neon", 3, None, RoutingStrategy::PriorityFailover, None, None, &[])
+                .is_none(),
+            "plus/free relay must not run neon"
+        );
+
+        // 3. Pool with Free + Plus + Pro -> Neon strictly goes to Pro
+        let all = Arc::new(AccountPool::new(vec![acc_free, acc_plus, acc_pro]));
+        assert_eq!(
+            all.acquire_for_request("gemini-4-neon", 3, None, RoutingStrategy::PriorityFailover, None, None, &[])
+                .expect("pro allows neon")
+                .session
+                .id,
+            "acc-pro"
+        );
     }
 }

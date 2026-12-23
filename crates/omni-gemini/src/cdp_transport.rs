@@ -1374,7 +1374,7 @@ const HELPER_BOOTSTRAP_JS: &str = r#"(() => {
 
         // Step 3: POST sessionStart (ofs=0)
         const effModeCat = cfg.modeCategory || 'MODE_CATEGORY_FAST';
-        const effThinking = (cfg.taskMode || effModeCat === 'MODE_CATEGORY_FAST')
+        const effThinking = cfg.taskMode
           ? 'THINKING_LEVEL_STANDARD'
           : (cfg.thinkingLevel || 'THINKING_LEVEL_STANDARD');
         const reqObj = {

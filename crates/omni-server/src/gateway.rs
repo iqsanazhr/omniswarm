@@ -560,6 +560,7 @@ pub fn gateway_router(state: Arc<AppState>) -> Router {
     Router::new()
         .route("/", get(root_info))
         .route("/v1/models", get(list_openai_models))
+        .route("/v1/quota", get(get_gateway_quota))
         .route("/v1/chat/completions", post(chat_completions))
         .route("/v1/messages", post(anthropic_messages))
         .route("/messages", post(anthropic_messages))
@@ -683,6 +684,43 @@ async fn root_info(State(state): State<Arc<AppState>>) -> Json<Value> {
         "catalog_source": cat.source,
         "models": models
     }))
+}
+
+async fn get_gateway_quota(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Query(q): Query<ApiKeyQuery>,
+) -> Response {
+    if !check_api_key(&state, &headers, &q) {
+        return unauthorized();
+    }
+    let now_inst = std::time::Instant::now();
+    let now_epoch = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0);
+    let sessions = state.account_pool.list_sessions();
+    let accounts: Vec<Value> = sessions
+        .iter()
+        .map(|acc| {
+            let cd_rem = omni_gemini::AccountPool::cooldown_remaining_secs(acc, now_inst, now_epoch);
+            let rq = state.account_pool.get_realtime_quota(&acc.id);
+            json!({
+                "id": acc.id,
+                "label": acc.label,
+                "tier": acc.tier,
+                "enabled": acc.enabled,
+                "cooldown_remaining_secs": cd_rem,
+                "realtime_quota": rq,
+            })
+        })
+        .collect();
+    Json(json!({
+        "ok": true,
+        "synced_at": now_epoch,
+        "accounts": accounts,
+    }))
+    .into_response()
 }
 
 async fn list_openai_models(

@@ -395,11 +395,26 @@ pub fn resolve_model_with_catalog(
 
     if let Some(cat) = catalog {
         if let Some(cm) = find_catalog_model(cat, base_name) {
-            let tm = if cm.supports_thinking_level {
+            let mut tm = if cm.supports_thinking_level {
                 think_override.unwrap_or(cm.default_think)
             } else {
                 cm.default_think
             };
+            // Clamp unsupported thinking levels (e.g. Low on a model whose catalog only unlocks Medium/High)
+            // so Google WebChannel does not reject the request with a canned error.
+            if cm.supports_thinking_level && !cm.thinking_options.is_empty() {
+                let is_valid = cm.thinking_options.iter().any(|o| o.value == tm);
+                if !is_valid {
+                    if let Some(fallback_opt) = cm
+                        .thinking_options
+                        .iter()
+                        .find(|o| o.value == cm.default_think)
+                        .or_else(|| cm.thinking_options.first())
+                    {
+                        tm = fallback_opt.value;
+                    }
+                }
+            }
             let routing_variant_id = cm
                 .thinking_options
                 .iter()

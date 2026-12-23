@@ -638,6 +638,22 @@ impl GeminiWebClient {
                                 .ok()
                         })
                         .unwrap_or_else(|| resolved.clone());
+                    // Strict 3-tier guard: Free -> Auto only, Plus -> up to Helium, Pro -> up to Neon.
+                    if let Some(ref acc) = native_acc
+                        && !crate::cookies::tier_allows_mode(
+                            &acc.tier,
+                            &active_resolved.name,
+                            active_resolved.mode_id,
+                        )
+                    {
+                        let _ = tx
+                            .send(Err(GeminiError::Transport(format!(
+                                "Model '{}' tidak diizinkan untuk akun tier '{}' (aturan: Free->Auto, Plus->Helium, Pro->Neon).",
+                                active_resolved.name, acc.tier
+                            ))))
+                            .await;
+                        return;
+                    }
                     let t0 = Instant::now();
                     let bl = native_acc
                         .as_ref()
@@ -697,6 +713,7 @@ impl GeminiWebClient {
                     let wc_enabled = std::env::var("GEMINI_OMNI_WEBCHANNEL_FASTPATH")
                         .map(|v| !matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "false" | "off"))
                         .unwrap_or(true);
+                    let mut wc_attempted = false;
                     if wc_enabled
                         && req.file_refs.is_empty()
                         && let Some(ref acc) = native_acc
@@ -707,36 +724,52 @@ impl GeminiWebClient {
                             unix_now_secs(),
                         )
                     {
-                        let wc_thinking_level = if active_resolved.task_mode
-                            || active_resolved.mode_id == 1
-                        {
+                        let initial_wc_thinking = if active_resolved.task_mode {
                             "THINKING_LEVEL_STANDARD".to_owned()
                         } else {
                             active_resolved.thinking_level_name.clone()
                         };
-                        let wc_req = NativeWebChannelRequest {
-                            job_id: uuid::Uuid::new_v4().to_string(),
-                            auth_user: auth_user.clone(),
-                            auth_header: auth_hdr,
-                            bin_525001261: bard_meta.encode_525001261_bin(),
-                            prompt: req.prompt.clone(),
-                            mode_id: active_resolved.bard_mode_id.clone(),
-                            mode_category: active_resolved.mode_category_name.clone(),
-                            thinking_level: wc_thinking_level,
-                            temporary_chat: req.temporary_chats,
-                            conversation_id: req.cursor.as_ref().map(|c| c.conversation_id.clone()),
-                            parent_request_id: req.cursor.as_ref().map(|c| c.response_id.clone()),
-                            parent_response_id: req.cursor.as_ref().map(|c| c.choice_id.clone()),
-                            task_mode: active_resolved.task_mode,
-                            mcp_connector_name: req.mcp_connector_name.clone(),
-                            is_confirmation_response: req.is_confirmation_response,
-                            persisted_query_id: cached_sub_sig.clone(),
-                            model: active_resolved.name.clone(),
-                            account_id: Some(acc.id.clone()),
-                        };
-                        if let Ok((mut chunk_rx, mut job_guard)) =
-                            native.dispatch_webchannel(&profile_id, wc_req).await
+                        let mut wc_levels: Vec<(String, i64)> =
+                            vec![(initial_wc_thinking.clone(), active_resolved.think_mode)];
+                        // Fast WebChannel fallback before touching slow 30-75s legacy StreamGenerate:
+                        // - Neon Low -> retry Medium on WebChannel
+                        // - Helium Medium/High -> retry Standard on WebChannel if Google rejects elevated thinking on FAST mode
+                        if active_resolved.name == "gemini-4-neon"
+                            && initial_wc_thinking == "THINKING_LEVEL_STANDARD"
                         {
+                            wc_levels.push(("THINKING_LEVEL_MEDIUM".to_owned(), 4));
+                        } else if active_resolved.name == "gemini-helium"
+                            && initial_wc_thinking != "THINKING_LEVEL_STANDARD"
+                        {
+                            wc_levels.push(("THINKING_LEVEL_STANDARD".to_owned(), 1));
+                        }
+                        for (wc_thinking_level, wc_think_num) in wc_levels {
+                            wc_attempted = true;
+                            let mut attempt_meta = bard_meta.clone();
+                            attempt_meta.thinking_level = Some(wc_think_num);
+                            let wc_req = NativeWebChannelRequest {
+                                job_id: uuid::Uuid::new_v4().to_string(),
+                                auth_user: auth_user.clone(),
+                                auth_header: auth_hdr.clone(),
+                                bin_525001261: attempt_meta.encode_525001261_bin(),
+                                prompt: req.prompt.clone(),
+                                mode_id: active_resolved.bard_mode_id.clone(),
+                                mode_category: active_resolved.mode_category_name.clone(),
+                                thinking_level: wc_thinking_level,
+                                temporary_chat: req.temporary_chats,
+                                conversation_id: req.cursor.as_ref().map(|c| c.conversation_id.clone()),
+                                parent_request_id: req.cursor.as_ref().map(|c| c.response_id.clone()),
+                                parent_response_id: req.cursor.as_ref().map(|c| c.choice_id.clone()),
+                                task_mode: active_resolved.task_mode,
+                                mcp_connector_name: req.mcp_connector_name.clone(),
+                                is_confirmation_response: req.is_confirmation_response,
+                                persisted_query_id: cached_sub_sig.clone(),
+                                model: active_resolved.name.clone(),
+                                account_id: Some(acc.id.clone()),
+                            };
+                            if let Ok((mut chunk_rx, mut job_guard)) =
+                                native.dispatch_webchannel(&profile_id, wc_req).await
+                            {
                             let mut wc_parser = WebChannelStreamParser::new();
                             let mut chars_out: usize = 0;
                             let mut emitted_any = false;
@@ -746,12 +779,19 @@ impl GeminiWebClient {
                             let mut hb_iv = tokio::time::interval(Duration::from_secs(2));
                             hb_iv.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
                             let mut last_activity = Instant::now();
-                            let is_thinking_mode = matches!(active_resolved.think_mode, 2 | 3);
+                            let is_thinking_mode = matches!(active_resolved.think_mode, 2 | 3 | 4);
                             let is_mcp_or_confirm = req.mcp_connector_name.is_some() || req.is_confirmation_response;
+                            // Give Medium (4) and High/Deep (2/3) enough headroom to finish initial thinking
+                            // on large AGY prompts so they stay on fast WebChannel instead of aborting into
+                            // the slow 30-75s legacy StreamGenerate fallback.
                             let wc_zero_frame_timeout = if is_mcp_or_confirm {
-                                Duration::from_secs(35)
+                                Duration::from_secs(45)
+                            } else if matches!(active_resolved.think_mode, 2 | 3) {
+                                Duration::from_secs(75)
+                            } else if active_resolved.think_mode == 4 {
+                                Duration::from_secs(45)
                             } else {
-                                Duration::from_secs(25)
+                                Duration::from_secs(15)
                             };
                             let wc_active_timeout = if active_resolved.task_mode || is_mcp_or_confirm {
                                 Duration::from_secs(300)
@@ -767,13 +807,23 @@ impl GeminiWebClient {
                                 "i'm having a hard time fulfilling your request",
                                 "i encountered an error doing what you asked",
                                 "something went wrong",
+                                "looks like something went wrong",
+                                "there was an error",
+                                "i ran into a problem",
+                                "i ran into an error",
+                                "sorry, i",
+                                "i'm sorry,",
+                                "sepertinya ada masalah",
+                                "ada masalah",
+                                "maaf,",
+                                "terjadi kesalahan",
                             ];
                             let might_be_canned = |s: &str| -> bool {
                                 let low = s.trim_start().to_ascii_lowercase();
                                 if low.is_empty() {
                                     return true;
                                 }
-                                if low.len() > 64 {
+                                if low.len() > 140 {
                                     return false;
                                 }
                                 CANNED_PREFIXES
@@ -982,19 +1032,21 @@ impl GeminiWebClient {
                                     }
                                 }
                             }
-                            if !fallback_to_streamgen {
-                                return;
+                                if !fallback_to_streamgen {
+                                    return;
+                                }
                             }
                         }
                     }
 
-                    let stall_timeout = if matches!(active_resolved.think_mode, 2 | 3) {
-                        Duration::from_secs(120)
+                    let stall_timeout = if matches!(active_resolved.think_mode, 2 | 3 | 4) {
+                        Duration::from_secs(60)
                     } else {
-                        Duration::from_secs(90)
+                        Duration::from_secs(45)
                     };
+                    let max_native_attempts = if wc_attempted { 1 } else { 2 };
 
-                    for native_attempt in 0..2 {
+                    for native_attempt in 0..max_native_attempts {
                         let attempt_cursor = if native_attempt == 0 {
                             req.cursor.as_ref()
                         } else {

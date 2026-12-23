@@ -69,10 +69,37 @@ pub fn is_canned_gemini_error(text: &str) -> bool {
         return false;
     }
     let low = t.to_ascii_lowercase();
+    let has_error_cue = low.contains("error")
+        || low.contains("problem")
+        || low.contains("trouble")
+        || low.contains("hard time")
+        || low.contains("went wrong")
+        || low.contains("couldn't")
+        || low.contains("cannot fulfill")
+        || low.contains("can't fulfill")
+        || low.contains("unable to")
+        || low.contains("masalah")
+        || low.contains("kesalahan")
+        || low.contains("kesulitan")
+        || low.contains("gangguan");
+    let has_deflection_tail = low.ends_with("something else?")
+        || low.ends_with("something else for you?")
+        || low.contains("something else i can")
+        || low.contains("try something else")
+        || low.contains("help with something else")
+        || low.contains("help you with something else")
+        || low.contains("do something else")
+        || low.ends_with("hal lain?")
+        || low.ends_with("hal lain untukmu?")
+        || low.contains("hal lain")
+        || low.contains("coba lagi");
     low.contains("i seem to be encountering an error")
         || low.contains("i'm having a hard time fulfilling your request")
         || low.contains("i encountered an error doing what you asked")
         || low.starts_with("something went wrong")
+        || low.contains("sepertinya ada masalah")
+        || low.starts_with("terjadi kesalahan")
+        || (has_error_cue && has_deflection_tail)
 }
 
 fn strip_xssi(raw: &str) -> &str {
@@ -739,6 +766,22 @@ mod tests {
         ));
         assert!(is_canned_gemini_error(
             "I'm having a hard time fulfilling your request. Can I help you with something else?"
+        ));
+        assert!(is_canned_gemini_error(
+            "Sorry, I ran into a problem. Can I help you with something else?"
+        ));
+        assert!(is_canned_gemini_error(
+            "There was an error processing that. Would you like to try something else?"
+        ));
+        assert!(is_canned_gemini_error(
+            "Sepertinya ada masalah. Bisakah aku melakukan hal lain untukmu?"
+        ));
+        assert!(is_canned_gemini_error(
+            "Maaf, terjadi gangguan. Bisakah saya membantu dengan hal lain?"
+        ));
+        // Normal helpful replies ending with "something else?" must NOT be flagged
+        assert!(!is_canned_gemini_error(
+            "Done! Your file is saved. Can I help you with something else?"
         ));
         assert!(!is_canned_gemini_error("391"));
     }
