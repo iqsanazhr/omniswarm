@@ -32,6 +32,9 @@ pub struct SessionCursorEntry {
     pub account_id: Option<String>,
     pub sent_msg_count: usize,
     pub tool_nonce: Option<String>,
+    pub model: Option<String>,
+    pub prefix_hash: Option<u64>,
+    pub tools_hash: Option<u64>,
 }
 
 pub struct AppState {
@@ -210,6 +213,12 @@ impl AppState {
         }
     }
 
+    pub fn remove_session_entry(&self, session_id: &str) {
+        if let Ok(mut g) = self.session_cursors.write() {
+            g.remove(session_id);
+        }
+    }
+
     pub fn get_session_cursor(&self, session_id: &str) -> Option<(ConversationCursor, Option<String>)> {
         self.get_session_entry(session_id)
             .map(|e| (e.cursor, e.account_id))
@@ -228,7 +237,10 @@ impl AppState {
                 cursor,
                 account_id,
                 sent_msg_count: prev.as_ref().map(|p| p.sent_msg_count).unwrap_or(0),
-                tool_nonce: prev.and_then(|p| p.tool_nonce),
+                tool_nonce: prev.as_ref().and_then(|p| p.tool_nonce.clone()),
+                model: prev.as_ref().and_then(|p| p.model.clone()),
+                prefix_hash: prev.as_ref().and_then(|p| p.prefix_hash),
+                tools_hash: prev.and_then(|p| p.tools_hash),
             },
         );
     }

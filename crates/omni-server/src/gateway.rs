@@ -64,6 +64,99 @@ fn derive_prefix_session_key(prefix: &str, model: &str, system_part: &str, first
     format!("auto:{prefix}:{a:016x}{b:016x}")
 }
 
+fn compute_messages_prefix_hash(messages: &[Value]) -> u64 {
+    let mut h = DefaultHasher::new();
+    messages.len().hash(&mut h);
+    for msg in messages {
+        msg.get("role").and_then(Value::as_str).unwrap_or("").hash(&mut h);
+        if let Some(c) = msg.get("content") {
+            match c {
+                Value::String(s) => {
+                    s.len().hash(&mut h);
+                    s.hash(&mut h);
+                }
+                other => {
+                    let compact = extract_compact_text(other);
+                    compact.hash(&mut h);
+                }
+            }
+        }
+        if let Some(tcs) = msg.get("tool_calls").and_then(Value::as_array) {
+            tcs.len().hash(&mut h);
+            for tc in tcs {
+                tc.pointer("/function/name")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .hash(&mut h);
+            }
+        }
+    }
+    h.finish()
+}
+
+fn compute_tools_hash(tools: Option<&[omni_gemini::ToolDef]>) -> u64 {
+    let mut h = DefaultHasher::new();
+    if let Some(list) = tools {
+        list.len().hash(&mut h);
+        for t in list {
+            t.name.hash(&mut h);
+            t.description.len().hash(&mut h);
+        }
+    }
+    h.finish()
+}
+
+/// Safely prunes oversized old `role: "tool"` outputs (>2000 chars) older than the last 4 messages
+/// on full stateless turns (turn 1 / model switch / fallback). Never touches system prompts, rules,
+/// plugin declarations, user/assistant prose, or the 4 most recent messages.
+fn prune_old_tool_outputs(messages: &[Value]) -> Vec<Value> {
+    const KEEP_RECENT: usize = 4;
+    const MAX_OLD_TOOL_CHARS: usize = 2000;
+    const HEAD_CHARS: usize = 600;
+    const TAIL_CHARS: usize = 300;
+
+    let cutoff = messages.len().saturating_sub(KEEP_RECENT);
+    messages
+        .iter()
+        .enumerate()
+        .map(|(idx, msg)| {
+            if idx >= cutoff {
+                return msg.clone();
+            }
+            if msg.get("role").and_then(Value::as_str) != Some("tool") {
+                return msg.clone();
+            }
+            let Some(content) = msg.get("content").and_then(Value::as_str) else {
+                return msg.clone();
+            };
+            let total_chars = content.chars().count();
+            if total_chars <= MAX_OLD_TOOL_CHARS {
+                return msg.clone();
+            }
+            let head: String = content.chars().take(HEAD_CHARS).collect();
+            let tail: String = content
+                .chars()
+                .rev()
+                .take(TAIL_CHARS)
+                .collect::<String>()
+                .chars()
+                .rev()
+                .collect();
+            let omitted = total_chars.saturating_sub(HEAD_CHARS + TAIL_CHARS);
+            let mut cloned = msg.clone();
+            if let Some(obj) = cloned.as_object_mut() {
+                obj.insert(
+                    "content".to_owned(),
+                    Value::String(format!(
+                        "{head}\n\n[... omitted {omitted} chars of earlier tool output to keep context fast ...]\n\n{tail}"
+                    )),
+                );
+            }
+            cloned
+        })
+        .collect()
+}
+
 fn is_omniai_passthrough_model(model: &str) -> bool {
     let m = model.trim().to_ascii_lowercase();
     m.starts_with("gpt-6") || m.starts_with("omniai/")
@@ -938,32 +1031,36 @@ async fn chat_completions(
                 .filter(|s| !s.is_empty())
                 .map(str::to_owned)
         });
-    let session_id = explicit_session_id.clone().or_else(|| {
-        if messages.is_empty() {
-            return None;
-        }
-        let sys_txt = messages
-            .iter()
-            .find(|m| matches!(m.get("role").and_then(Value::as_str), Some("system" | "developer")))
-            .and_then(|m| m.get("content"))
-            .map(extract_compact_text)
-            .unwrap_or_default();
-        let first_user = messages
-            .iter()
-            .find(|m| !matches!(m.get("role").and_then(Value::as_str), Some("system" | "developer")))
-            .and_then(|m| m.get("content"))
-            .map(extract_compact_text)
-            .unwrap_or_default();
-        if sys_txt.is_empty() && first_user.is_empty() {
-            None
-        } else {
-            Some(derive_prefix_session_key("chat", &model, &sys_txt, &first_user))
-        }
-    });
-    // NativeBrowserEngine WebChannel completes stateless compact-context turns in ~2s with 0
-    // continuation stalls/canned errors, whereas WebChannel `identifiers` continuations frequently
-    // stall 20-60s or emit canned Gemini errors. Prefer stateless fast-path when NativeEngine is
-    // active unless the caller explicitly opts in via `X-Omni-Use-Cursor: 1`.
+    let session_id = explicit_session_id
+        .as_ref()
+        .map(|sid| format!("{sid}:{model}"))
+        .or_else(|| {
+            if messages.is_empty() {
+                return None;
+            }
+            let sys_txt = messages
+                .iter()
+                .find(|m| matches!(m.get("role").and_then(Value::as_str), Some("system" | "developer")))
+                .and_then(|m| m.get("content"))
+                .map(extract_compact_text)
+                .unwrap_or_default();
+            let first_user = messages
+                .iter()
+                .find(|m| !matches!(m.get("role").and_then(Value::as_str), Some("system" | "developer")))
+                .and_then(|m| m.get("content"))
+                .map(extract_compact_text)
+                .unwrap_or_default();
+            if sys_txt.is_empty() && first_user.is_empty() {
+                None
+            } else {
+                Some(derive_prefix_session_key("chat", &model, &sys_txt, &first_user))
+            }
+        });
+    let cur_tools_hash = compute_tools_hash(tools.as_deref());
+    let cur_messages_hash = compute_messages_prefix_hash(&messages);
+    // NativeBrowserEngine WebChannel prefers stateless unless caller opts in via `X-Omni-Use-Cursor: 1`.
+    // When enabled, we verify model + tools_hash + prefix_hash + account availability so 1 AGY conversation
+    // stays in 1 Gemini Web chat cleanly and resets automatically on model switch, compaction, or edits.
     let prefer_stateless_native = state.native_engine.is_available()
         && headers
             .get("x-omni-use-cursor")
@@ -975,7 +1072,32 @@ async fn chat_completions(
         session_id
             .as_deref()
             .and_then(|sid| state.get_session_entry(sid))
-            .filter(|e| explicit_session_id.is_some() || messages.len() > e.sent_msg_count)
+            .filter(|e| {
+                // Model & tools must match
+                if e.model.as_deref().is_some_and(|m| m != model) {
+                    return false;
+                }
+                if e.tools_hash.is_some_and(|th| th != cur_tools_hash) {
+                    return false;
+                }
+                // Pinned account (if any) must still be eligible and not on cooldown
+                if e.account_id.is_some()
+                    && !state.account_pool.has_eligible_account(e.account_id.as_deref(), &[])
+                {
+                    return false;
+                }
+                // Verify prefix integrity when full history is present (guards against edits/compaction)
+                if e.sent_msg_count > 0 && messages.len() > e.sent_msg_count {
+                    let prev_len = e.sent_msg_count.saturating_sub(1);
+                    if let Some(saved_hash) = e.prefix_hash {
+                        return compute_messages_prefix_hash(&messages[..prev_len]) == saved_hash;
+                    }
+                    return true;
+                }
+                explicit_session_id.is_some() && !messages.iter().any(|m| {
+                    matches!(m.get("role").and_then(Value::as_str), Some("system" | "developer"))
+                })
+            })
     };
     let has_system_msg = messages
         .iter()
@@ -997,6 +1119,11 @@ async fn chat_completions(
         generate_tool_nonce()
     };
     let nonce_opt = if tools_present { Some(nonce.as_str()) } else { None };
+    let pruned_stateless_msgs = if !use_delta_slice && !explicit_delta_followup {
+        Some(prune_old_tool_outputs(&messages))
+    } else {
+        None
+    };
     let (mut prompt, images) = if use_delta_slice {
         let start_idx = existing_entry.as_ref().map(|e| e.sent_msg_count).unwrap_or(0);
         messages_to_prompt_with_nonce(
@@ -1014,7 +1141,7 @@ async fn chat_completions(
         )
     } else {
         messages_to_prompt_with_nonce(
-            &messages,
+            pruned_stateless_msgs.as_deref().unwrap_or(&messages),
             tools.as_deref(),
             tool_choice.as_ref(),
             nonce_opt,
@@ -1132,11 +1259,31 @@ async fn chat_completions(
     let cid = format!("chatcmpl-{}", &Uuid::new_v4().simple().to_string()[..12]);
 
     if stream {
+        // Prepare a stateless full-context fallback prompt when running a cursor delta turn,
+        // so if Gemini Web rejects/stalls the continuation cursor, we evict the stale cursor and
+        // seamlessly auto-recover in stateless mode on the exact same SSE stream.
+        let mut fallback_stateless: Option<(String, String)> = if session_cursor.is_some() && use_delta_slice {
+            let fresh_nonce = generate_tool_nonce();
+            let fresh_nonce_opt = if tools_present { Some(fresh_nonce.as_str()) } else { None };
+            let pruned = prune_old_tool_outputs(&messages);
+            let (mut full_prompt, _) = messages_to_prompt_with_nonce(
+                &pruned,
+                tools.as_deref(),
+                tool_choice.as_ref(),
+                fresh_nonce_opt,
+            );
+            if !rf_inst.is_empty() {
+                full_prompt.push_str(&rf_inst);
+            }
+            Some((full_prompt, fresh_nonce))
+        } else {
+            None
+        };
         let mut upstream_rx = match router
             .stream_generate_with_options(
                 &model,
                 &prompt,
-                file_refs,
+                file_refs.clone(),
                 account_id.clone(),
                 session_cursor.clone(),
                 mcp_connector_name.clone(),
@@ -1156,14 +1303,19 @@ async fn chat_completions(
         let (tx, rx) = tokio::sync::mpsc::channel::<Result<Event, Infallible>>(32);
         let state_for_stream = Arc::clone(&state);
         let sid_for_stream = session_id.clone();
-        let acc_for_stream = account_id.clone();
-        let saved_nonce_stream = saved_tool_nonce.clone();
+        let mut acc_for_stream = account_id.clone();
+        let mut saved_nonce_stream = saved_tool_nonce.clone();
+        let router_for_stream = Arc::clone(&router);
+        let model_for_stream = model.clone();
+        let file_refs_for_stream = file_refs;
+        let mcp_for_stream = mcp_connector_name.clone();
         tokio::spawn(async move {
             let mut parser = NonceStreamingToolParser::new(&nonce);
             let mut sent_role = false;
             let mut tc_index: usize = 0;
             let mut output_chars: usize = 0;
 
+            'stream_outer: loop {
             while let Some(ev) = upstream_rx.recv().await {
                 match ev {
                     Ok(StreamEvent::Cursor(c)) => {
@@ -1176,6 +1328,9 @@ async fn chat_completions(
                                     account_id: acc_for_stream.clone(),
                                     sent_msg_count: next_sent_msg_count,
                                     tool_nonce: saved_nonce_stream.clone(),
+                                    model: Some(model_for_stream.clone()),
+                                    prefix_hash: Some(cur_messages_hash),
+                                    tools_hash: Some(cur_tools_hash),
                                 },
                             );
                         }
@@ -1302,15 +1457,42 @@ async fn chat_completions(
                             }
                         }
                     }
-                    Ok(StreamEvent::Done) => break,
+                    Ok(StreamEvent::Done) => break 'stream_outer,
                     Ok(_) => {}
                     Err(e) => {
+                        if !sent_role && tc_index == 0 {
+                            if let Some((full_prompt, fresh_nonce)) = fallback_stateless.take() {
+                                if let Some(ref sid) = sid_for_stream {
+                                    state_for_stream.remove_session_entry(sid);
+                                }
+                                acc_for_stream = None;
+                                parser = NonceStreamingToolParser::new(&fresh_nonce);
+                                saved_nonce_stream = if tools_present { Some(fresh_nonce) } else { None };
+                                if let Ok(retry_rx) = router_for_stream
+                                    .stream_generate_with_options(
+                                        &model_for_stream,
+                                        &full_prompt,
+                                        file_refs_for_stream.clone(),
+                                        None,
+                                        None,
+                                        mcp_for_stream.clone(),
+                                        is_confirmation_response,
+                                    )
+                                    .await
+                                {
+                                    upstream_rx = retry_rx;
+                                    continue 'stream_outer;
+                                }
+                            }
+                        }
                         let err_chunk = json!({"error": {"message": format!("upstream error: {e}")}});
                         let _ = tx.send(Ok(Event::default().data(err_chunk.to_string()))).await;
                         let _ = tx.send(Ok(Event::default().data("[DONE]"))).await;
                         return;
                     }
                 }
+            }
+            break 'stream_outer;
             }
 
             let (tail_prose, tail_calls) = if tools_present {
@@ -1473,6 +1655,9 @@ async fn chat_completions(
                 account_id: account_id.clone(),
                 sent_msg_count: next_sent_msg_count,
                 tool_nonce: saved_tool_nonce.clone(),
+                model: Some(model.clone()),
+                prefix_hash: Some(cur_messages_hash),
+                tools_hash: Some(cur_tools_hash),
             },
         );
     }
@@ -1792,6 +1977,9 @@ async fn anthropic_messages(
                                     account_id: acc_for_stream.clone(),
                                     sent_msg_count: next_sent_msg_count,
                                     tool_nonce: saved_nonce_stream.clone(),
+                                    model: None,
+                                    prefix_hash: None,
+                                    tools_hash: None,
                                 },
                             );
                         }
@@ -2108,6 +2296,9 @@ async fn anthropic_messages(
                 account_id: account_id.clone(),
                 sent_msg_count: next_sent_msg_count,
                 tool_nonce: saved_tool_nonce.clone(),
+                model: None,
+                prefix_hash: None,
+                tools_hash: None,
             },
         );
     }
@@ -2452,6 +2643,9 @@ async fn responses_api(
                             account_id: acc_for_stream.clone(),
                             sent_msg_count: next_sent_msg_count,
                             tool_nonce: saved_nonce_stream.clone(),
+                            model: None,
+                            prefix_hash: None,
+                            tools_hash: None,
                         };
                         state_for_stream.set_session_entry(&rid, entry.clone());
                         if let Some(ref sid) = sid_for_stream {
@@ -2822,6 +3016,9 @@ async fn responses_api(
             account_id: account_id.clone(),
             sent_msg_count: next_sent_msg_count,
             tool_nonce: saved_tool_nonce,
+            model: None,
+            prefix_hash: None,
+            tools_hash: None,
         };
         state.set_session_entry(&rid, entry.clone());
         if let Some(ref sid) = session_id {
@@ -3037,6 +3234,9 @@ async fn google_generate(
                                     account_id: acc_for_stream.clone(),
                                     sent_msg_count: contents_len + 1,
                                     tool_nonce: None,
+                                    model: None,
+                                    prefix_hash: None,
+                                    tools_hash: None,
                                 },
                             );
                         }
@@ -3133,6 +3333,9 @@ async fn google_generate(
                 account_id: account_id.clone(),
                 sent_msg_count: contents_len + 1,
                 tool_nonce: None,
+                model: None,
+                prefix_hash: None,
+                tools_hash: None,
             },
         );
     }
@@ -3289,5 +3492,37 @@ mod tests {
         assert!(check_api_key(&state, &exp_hdr, &empty_q));
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_prefix_hash_and_safe_old_tool_output_pruning() {
+        let big_tool = "x".repeat(4000);
+        let msgs = vec![
+            json!({"role": "system", "content": "AGY full system prompt"}),
+            json!({"role": "user", "content": "read big file"}),
+            json!({"role": "tool", "tool_call_id": "c1", "content": big_tool}),
+            json!({"role": "assistant", "content": "done reading"}),
+            json!({"role": "user", "content": "turn 2"}),
+            json!({"role": "tool", "tool_call_id": "c2", "content": "y".repeat(3500)}),
+            json!({"role": "assistant", "content": "turn 2 reply"}),
+            json!({"role": "user", "content": "latest question"}),
+        ];
+
+        // Prefix hash must stay identical for unchanged prefix and change if any message is edited
+        let h1 = compute_messages_prefix_hash(&msgs[..4]);
+        let h2 = compute_messages_prefix_hash(&msgs[..4]);
+        assert_eq!(h1, h2);
+        let mut edited = msgs[..4].to_vec();
+        edited[1] = json!({"role": "user", "content": "edited prompt"});
+        assert_ne!(h1, compute_messages_prefix_hash(&edited));
+
+        // Pruning trims old tool output (index 2 < len-4) while preserving system prompt & recent tool output (index 5 >= len-4)
+        let pruned = prune_old_tool_outputs(&msgs);
+        assert_eq!(pruned[0]["content"], "AGY full system prompt");
+        let old_tool = pruned[2]["content"].as_str().unwrap();
+        assert!(old_tool.contains("omitted"));
+        assert!(old_tool.len() < 1200);
+        let recent_tool = pruned[5]["content"].as_str().unwrap();
+        assert_eq!(recent_tool.len(), 3500, "recent tool outputs must stay 100% intact");
     }
 }
