@@ -1,6 +1,7 @@
 # Changelog
 
 ## v1.1.0 — Official Gemini MCP Connector, Task Mode (Remy) & Live Progress Timeline
+- **Portable Desktop Release**: Standalone Windows x64 `OmniSwarm.exe` published on [GitHub Releases v1.1.0](https://github.com/iqsanazhr/omniswarm/releases/tag/v1.1.0).
 - **Official Gemini MCP Connector (`mcp_connector`)**: Dynamic `@connector` `toolMentions` discovery directly from the live Gemini Relay store (zero hardcoded IDs, multi-account compatible), standard `SAPISIDHASH` WebChannel auth, and clean `x-goog-ext-525005358-bin` framing.
 - **Gemini Task Mode (`FEATURE_MODE_REMY`)**: Task Mode toggle in the model picker + `/task` slash command, automatically locking `THINKING_LEVEL_STANDARD` for Fast/Task models for 1:1 Gemini Web parity.
 - **Interactive Allow / Deny Confirmation Cards**: Parses `RemyConfirmationActionCardVariant` from WebChannel streams, renders interactive Allow/Deny cards with collapsible tool details in Swarm UI, and dispatches `isConfirmationResponse: true` via `POST /api/swarms/{sid}/confirm`.
