@@ -929,10 +929,9 @@ async fn chat_completions(
     let has_system_msg = messages
         .iter()
         .any(|m| matches!(m.get("role").and_then(Value::as_str), Some("system" | "developer")));
-    let use_delta_slice = explicit_session_id.is_none()
-        && existing_entry
-            .as_ref()
-            .is_some_and(|e| e.sent_msg_count > 0 && messages.len() > e.sent_msg_count);
+    let use_delta_slice = existing_entry
+        .as_ref()
+        .is_some_and(|e| e.sent_msg_count > 0 && messages.len() > e.sent_msg_count);
     // When caller uses explicit x-omni-session-id and already sliced follow-up messages (no system
     // role), reuse the saved tool nonce & skip re-injecting the 25 KB tool schema preamble!
     let explicit_delta_followup =
@@ -970,6 +969,26 @@ async fn chat_completions(
             nonce_opt,
         )
     };
+    // On delta follow-up turns (e.g. after casual chitchat like "hy"), remind Gemini in 1 compact
+    // line that the local tool harness & nonce tags are still active so it never reverts to a
+    // canned "I don't have access to your local files/terminal" refusal.
+    if skip_tool_preamble
+        && tools_present
+        && !matches!(tool_choice, Some(ToolChoice::None))
+        && let Some(n) = nonce_opt
+    {
+        let tool_names: String = tools
+            .as_deref()
+            .unwrap_or(&[])
+            .iter()
+            .map(|t| t.name.as_str())
+            .take(24)
+            .collect::<Vec<_>>()
+            .join(", ");
+        prompt = format!(
+            "[Local Tool Harness ACTIVE — available tools: {tool_names}. Invoke tools directly with <omni_call_{n}>{{\"name\":\"tool_name\",\"arguments\":{{...}}}}</omni_call_{n}>; NEVER claim you lack local filesystem/terminal access.]\n\n{prompt}"
+        );
+    }
     let rf_inst = response_format_instruction(response_format);
     if !rf_inst.is_empty() {
         prompt.push_str(&rf_inst);

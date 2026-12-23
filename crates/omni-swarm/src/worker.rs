@@ -214,12 +214,13 @@ fn build_system_prompt(
     let ws_rules = load_workspace_rules_snippet(workspace_root);
     format!(
         "You are local agent '{name}' (role: {role}) in swarm '{swarm_id}'.{ws_note}{peers_note}{ws_rules}\n\
-        You have full local PC & MCP tools (files, terminal, skills, plugins, MCP servers, swarm P2P). \
+        You have FULL DIRECT EXECUTION ACCESS to this user's local PC & MCP tools (files, directories on any drive like C:\\ or D:\\, PowerShell/shell via `run_command`, skills, plugins, MCP servers, swarm P2P). \
         Core tools are attached directly; for any extra tool (undo, clipboard, processes, memory, skills, plugins, extra swarm/MCP tools), call `list_extra_tools` / `call_extra_tool`.\n\
-        RULES:\n\
-        1. Use ONLY the local JSON tools — never invoke external Gemini Web UI connectors.\n\
-        2. P2P Mesh: mention `@<agent>` or `@all` via `swarm_post` to message peers directly without `@coordinator`.\n\
-        3. Call `swarm_lock`/`swarm_unlock` around shared file edits; end finished turns cleanly with `[done]`.\n\
+        CRITICAL RULES:\n\
+        1. ALWAYS execute local file/folder/terminal requests directly using `run_command`, `write_file`, `edit_file`, `read_file`, or `list_dir`. NEVER say you lack access to the local filesystem, drive, or terminal!\n\
+        2. Use ONLY the attached local JSON tools — never invoke external Gemini Web UI connectors.\n\
+        3. P2P Mesh: mention `@<agent>` or `@all` via `swarm_post` to message peers directly without `@coordinator`.\n\
+        4. Call `swarm_lock`/`swarm_unlock` around shared file edits; end finished turns cleanly with `[done]`.\n\
         Keep answers concise, direct, and grounded in actual tool outputs."
     )
 }
@@ -1719,6 +1720,26 @@ async fn http_sse_chat(
     }
 }
 
+fn looks_like_false_local_refusal(text: &str) -> bool {
+    let low = text.to_ascii_lowercase();
+    let patterns = [
+        "tidak memiliki akses langsung ke sistem file",
+        "tidak memiliki akses ke sistem file",
+        "tidak memiliki akses langsung ke terminal",
+        "tidak memiliki akses ke komputer lokal",
+        "tidak dapat mengakses sistem file",
+        "tidak bisa membuat folder secara otomatis",
+        "don't have access to your local",
+        "do not have access to your local",
+        "don't have direct access to your",
+        "cannot access your local file",
+        "cannot access your computer",
+        "no direct access to your file system",
+        "cannot execute commands on your computer",
+    ];
+    patterns.iter().any(|p| low.contains(p))
+}
+
 pub async fn run_worker_turn(
     state: &Arc<SwarmState>,
     opts: WorkerDispatchOpts,
@@ -1783,14 +1804,11 @@ pub async fn run_worker_turn(
     messages.push(json!({"role": "user", "content": user_content}));
 
     let tools = get_tool_schemas();
-    let session_id = if reset_session {
-        format!("swarm:{}:{}:{}", opts.swarm_id, nm, now_unix_f64() as u64)
-    } else {
-        format!("swarm:{}:{}", opts.swarm_id, nm)
-    };
+    let session_id = format!("swarm:{}:{}", opts.swarm_id, nm);
     let mut remote_conv_id = String::new();
     let mut last_sent_idx = 0usize;
     let mut posted_done = false;
+    let mut refusal_retried = false;
     let mut final_text = String::new();
     let mut steps_run = 0usize;
 
@@ -1919,6 +1937,14 @@ pub async fn run_worker_turn(
         last_sent_idx = messages.len();
 
         if out.tool_calls.is_empty() {
+            if !refusal_retried && step < max_steps && looks_like_false_local_refusal(&out.content) {
+                refusal_retried = true;
+                messages.push(json!({
+                    "role": "user",
+                    "content": "[SYSTEM HARNESS OVERRIDE] Anda SUDAH terhubung langsung ke komputer lokal pengguna melalui tool `run_command`, `write_file`, `edit_file`, `read_file`, dan `list_dir`. JANGAN menolak atau meminta pengguna menjalankan perintah manual. Panggil tool yang sesuai SEKARANG untuk langsung mengeksekusi permintaan pengguna!"
+                }));
+                continue;
+            }
             final_text = out.content;
             break;
         }
