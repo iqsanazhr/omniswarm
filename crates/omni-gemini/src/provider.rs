@@ -754,7 +754,7 @@ impl GeminiWebClient {
                                 Duration::from_secs(25)
                             };
                             let wc_active_timeout = if active_resolved.task_mode || is_mcp_or_confirm {
-                                Duration::from_secs(180)
+                                Duration::from_secs(300)
                             } else if is_thinking_mode {
                                 Duration::from_secs(120)
                             } else {

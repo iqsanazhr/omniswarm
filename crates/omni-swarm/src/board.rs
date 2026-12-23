@@ -297,9 +297,22 @@ impl SwarmBoardStore {
                 .and_then(|s| s.as_str())
                 .unwrap_or("")
                 .to_ascii_lowercase();
-            let pid = m.get("worker_pid").and_then(|p| p.as_u64()).unwrap_or(0);
-            if st == "working" && pid > 0 {
-                let alive = self.is_worker_alive(pid);
+            let vpid = m
+                .get("worker_vpid")
+                .or_else(|| m.get("worker_pid"))
+                .and_then(|p| p.as_u64())
+                .unwrap_or(0);
+            let alive = vpid > 0 && self.is_worker_alive(vpid);
+            if alive && st == "blocked" {
+                // Auto-heal if an external bridge (e.g. legacy Python MCP checking OS PIDs)
+                // falsely marked an active in-process Tokio worker as blocked/stalled.
+                m.insert("status".to_owned(), json!("working"));
+                m.insert("phase".to_owned(), json!("thinking"));
+                m.insert("pid_alive".to_owned(), json!(true));
+                m.insert("worker_pid".to_owned(), json!(std::process::id() as u64));
+                m.insert("updated_at".to_owned(), json!(now_s.clone()));
+                changed = true;
+            } else if st == "working" && vpid > 0 {
                 if m.get("pid_alive").and_then(|b| b.as_bool()) != Some(alive) {
                     m.insert("pid_alive".to_owned(), json!(alive));
                 }
@@ -1316,7 +1329,10 @@ impl SwarmBoardStore {
             let Some(m) = members.get_mut(&nm).and_then(|v| v.as_object_mut()) else {
                 return Err(format!("Worker '{nm}' not found in swarm '{swarm_id}'"));
             };
-            if let Some(pid) = m.get("worker_pid").and_then(|p| p.as_u64())
+            if let Some(pid) = m
+                .get("worker_vpid")
+                .or_else(|| m.get("worker_pid"))
+                .and_then(|p| p.as_u64())
                 && pid > 0
             {
                 had_pid = true;
@@ -1328,6 +1344,7 @@ impl SwarmBoardStore {
             m.insert("phase".to_owned(), json!("done"));
             m.insert("pid_alive".to_owned(), json!(false));
             m.insert("worker_pid".to_owned(), Value::Null);
+            m.insert("worker_vpid".to_owned(), Value::Null);
             m.insert("updated_at".to_owned(), json!(now_iso()));
             atomic_write_json(&sdir.join("members.json"), &members_val)?;
         }

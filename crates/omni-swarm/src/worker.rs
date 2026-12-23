@@ -777,7 +777,11 @@ pub fn post_message_with_p2p(
                 if !matches!(wmode.as_str(), "web2api" | "omni_agent") {
                     continue;
                 }
-                let pid = mem.get("worker_pid").and_then(|v| v.as_u64()).unwrap_or(0);
+                let pid = mem
+                    .get("worker_vpid")
+                    .or_else(|| mem.get("worker_pid"))
+                    .and_then(|v| v.as_u64())
+                    .unwrap_or(0);
                 if mem.get("status").and_then(|v| v.as_str()) == Some("working")
                     && state.board.is_worker_alive(pid)
                 {
@@ -814,7 +818,8 @@ pub fn post_message_with_p2p(
                         m.insert("started_at_ts".to_owned(), json!(now_unix_f64()));
                         m.insert("pid_alive".to_owned(), json!(true));
                         if let Some(p) = new_pid {
-                            m.insert("worker_pid".to_owned(), json!(p));
+                            m.insert("worker_pid".to_owned(), json!(std::process::id() as u64));
+                            m.insert("worker_vpid".to_owned(), json!(p));
                         }
                         m.insert("current_task".to_owned(), json!(format!("Membalas @{sender}...")));
                     });
@@ -1098,7 +1103,8 @@ pub fn spawn_worker_chat(
             m.insert("account_id".to_owned(), json!(account_id));
         }
         if let Some(pid) = wres.get("pid").and_then(|v| v.as_u64()) {
-            m.insert("worker_pid".to_owned(), json!(pid));
+            m.insert("worker_pid".to_owned(), json!(std::process::id() as u64));
+            m.insert("worker_vpid".to_owned(), json!(pid));
         }
         if let Some(lf) = wres.get("log_file").and_then(|v| v.as_str()) {
             m.insert("log_file".to_owned(), json!(lf));
@@ -1246,7 +1252,8 @@ pub fn dispatch_coordinator_prompt(
             m.insert("account_id".to_owned(), json!(account_id));
         }
         if let Some(pid) = wres.get("pid").and_then(|v| v.as_u64()) {
-            m.insert("worker_pid".to_owned(), json!(pid));
+            m.insert("worker_pid".to_owned(), json!(std::process::id() as u64));
+            m.insert("worker_vpid".to_owned(), json!(pid));
         }
         if let Some(lf) = wres.get("log_file").and_then(|v| v.as_str()) {
             m.insert("log_file".to_owned(), json!(lf));
@@ -1396,7 +1403,8 @@ pub fn dispatch_confirmation_response(
     )?;
     if let Some(pid) = wres.get("pid").and_then(|v| v.as_u64()) {
         let _ = state.board.update_member_fields(swarm_id, &nm, |m| {
-            m.insert("worker_pid".to_owned(), json!(pid));
+            m.insert("worker_pid".to_owned(), json!(std::process::id() as u64));
+            m.insert("worker_vpid".to_owned(), json!(pid));
             m.insert("pid_alive".to_owned(), json!(true));
         });
     }
@@ -1872,13 +1880,15 @@ async fn http_sse_chat(
     cancel: &CancellationToken,
 ) -> SseChatOutcome {
     let url = format!("{}/v1/chat/completions", state.gateway_url().trim_end_matches('/'));
+    // Do NOT apply a short total `.timeout(...)` on SSE requests — long Gemini Task Mode / MCP
+    // runs legitimately stream live progress frames for 5–20+ minutes. Instead enforce a 90s
+    // header timeout and a 300s per-chunk idle timeout that resets on every live chunk.
     let mut req = state
         .http
         .post(&url)
         .header("Accept", "text/event-stream, application/json")
         .header("Content-Type", "application/json")
         .header("X-Omni-Session-Id", session_id)
-        .timeout(Duration::from_secs(210))
         .json(payload);
     let gw_key = state.gateway_api_key();
     if !gw_key.is_empty() {
@@ -1910,9 +1920,9 @@ async fn http_sse_chat(
                 error: Some("Dibatalkan oleh pengguna".to_owned()),
             };
         }
-        r = req.send() => match r {
-            Ok(resp) => resp,
-            Err(e) => {
+        r = tokio::time::timeout(Duration::from_secs(90), req.send()) => match r {
+            Ok(Ok(resp)) => resp,
+            Ok(Err(e)) => {
                 return SseChatOutcome {
                     status: 502,
                     content: String::new(),
@@ -1921,6 +1931,17 @@ async fn http_sse_chat(
                     conversation_id: String::new(),
                     confirmation_card: None,
                     error: Some(e.to_string()),
+                };
+            }
+            Err(_) => {
+                return SseChatOutcome {
+                    status: 504,
+                    content: String::new(),
+                    reasoning: String::new(),
+                    tool_calls: Vec::new(),
+                    conversation_id: String::new(),
+                    confirmation_card: None,
+                    error: Some("Gateway tidak merespons header SSE dalam 90 detik".to_owned()),
                 };
             }
         }
@@ -1994,7 +2015,13 @@ async fn http_sse_chat(
                     error: Some("Dibatalkan oleh pengguna".to_owned()),
                 };
             }
-            c = stream.next() => c,
+            c = tokio::time::timeout(Duration::from_secs(300), stream.next()) => match c {
+                Ok(item) => item,
+                Err(_) => {
+                    stream_error = Some("Stream SSE idle terlalu lama (300 dtk tanpa frame baru)".to_owned());
+                    break;
+                }
+            },
         };
         let Some(chunk_res) = next_chunk else {
             break;
