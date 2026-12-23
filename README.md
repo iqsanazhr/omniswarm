@@ -6,7 +6,7 @@
 
 <p align="center">
   <a href="https://github.com/iqsanazhr/omniswarm"><img src="https://img.shields.io/badge/Rust-2024_Pure_Native_(10.5_MB)-CE422B?logo=rust&logoColor=white" alt="Pure Rust 2024 Native"></a>
-  <img src="https://img.shields.io/badge/Version-v1.0.0_Unified_Swarm-0EA5E9" alt="OmniSwarm v1.0.0">
+  <img src="https://img.shields.io/badge/Version-v1.1.0_Unified_Swarm-0EA5E9" alt="OmniSwarm v1.1.0">
   <img src="https://img.shields.io/badge/Transport-GraphQL_%2B_WebChannel_%2B_Protobuf-2563EB" alt="GraphQL WebChannel Protobuf Transport">
   <img src="https://img.shields.io/badge/Engine-NativeBrowserEngine_(0_Extensions)-10B981" alt="Extensionless NativeBrowserEngine">
   <img src="https://img.shields.io/badge/Gateway-Responses_%7C_Chat_%7C_Messages_%7C_v1beta-6366F1" alt="Multi-Protocol Gateway">
@@ -20,7 +20,7 @@
 
 ---
 
-**OmniSwarm** (`v1.0.0`) unifies an entire AI engineering stack into **one single `~10.5 MB` Rust binary (`omniswarm.exe`)** and **one standalone frameless Electron desktop app (`OmniSwarm.exe`)**. Instead of stitching together fragile Playwright DOM scrapers, Chrome MV3 extensions that sleep/disconnect, and separate Python servers, OmniSwarm runs two tightly coupled native planes inside one low-RAM Tokio runtime:
+**OmniSwarm** (`v1.1.0`) unifies an entire AI engineering stack into **one single `~10.5 MB` Rust binary (`omniswarm.exe`)** and **one standalone frameless Electron desktop app (`OmniSwarm.exe`)**. Instead of stitching together fragile Playwright DOM scrapers, Chrome MV3 extensions that sleep/disconnect, and separate Python servers, OmniSwarm runs two tightly coupled native planes inside one low-RAM Tokio runtime:
 
 - **Plane 1 — High-Velocity GraphQL / WebChannel &amp; Custom Provider Gateway (`:8081`):** Speaks **Google GraphQL Subscriptions + WebChannel RPC** with **Binary Protobuf wire header encoding (`x-goog-ext-525001261-bin` &amp; JSPB)** over a built-in extensionless **`NativeBrowserEngine`** (persistent warm headless Chromium/Edge multiplexed via CDP `Runtime.addBinding`, `<1 ms` chunk emit), alongside a **Custom Provider Router** with live `/models` scanning and byte-for-byte SSE passthrough for external OpenAI-compatible upstreams.
 - **Plane 2 — Pure Rust Multi-Agent Swarm Board, Developer Harness &amp; Zero-Trust MCP (`:8765` / `:8767` / `:8768`):** Serves an embedded SPA (`rust-embed`) backed by `<2 ms` Tokio broadcast SSE, in-process async workers with `CancellationToken` instant stop, direct **P2P `@mention` agent mesh**, advisory file locks, Workspace Explorer, Git Diff/Revert, Async Terminal, Local-Timezone Automations Scheduler, and SQLite FTS5 + Trigram skill search.
@@ -47,9 +47,9 @@ Measured live on **Windows 11 `x64`** against the compiled release binary (`targ
 
 ## OmniSwarm (Pure Rust) vs. Conventional Web2API &amp; Agent Wrappers
 
-Transparent engineering comparison between **OmniSwarm v1.0.0** and typical open-source Gemini Web2API proxies, Playwright/Puppeteer DOM wrappers, Chrome MV3 extension bridges, and Python multi-agent boards:
+Transparent engineering comparison between **OmniSwarm v1.1.0** and typical open-source Gemini Web2API proxies, Playwright/Puppeteer DOM wrappers, Chrome MV3 extension bridges, and Python multi-agent boards:
 
-| Engineering Dimension | Conventional Web2API / Agent Wrappers | **OmniSwarm v1.0.0 (Pure Rust)** | Key Takeaway |
+| Engineering Dimension | Conventional Web2API / Agent Wrappers | **OmniSwarm v1.1.0 (Pure Rust)** | Key Takeaway |
 |---|---|---|---|
 | **Upstream Transport Layer** | DOM clicking/scraping (Playwright / Puppeteer / Selenium) or legacy `batchexecute` HTTP only (breaks on Google DBSC) | **Google GraphQL Subscriptions + WebChannel RPC** (`graphql_chat.rs`) + **Binary Protobuf Wire Header** (`x-goog-ext-525001261-bin` / JSPB) + legacy fallback | **Zero DOM fragility**; native wire-level model, mode, and thinking-level control |
 | **DBSC Bypass &amp; Extension Dependency** | Requires installing &amp; keeping a Chrome/Edge **MV3 Extension** awake (suffers from Service Worker suspension &amp; Sleeping Tabs throttling) | **Built-in `NativeBrowserEngine`** (`cdp_transport.rs`): persistent warm headless Chromium/Edge per profile with anti-throttling flags &amp; multiplexed CDP `Runtime.addBinding` | **Zero browser extensions** and zero cold-start latency across up to 4 pre-warmed account slots |
@@ -78,7 +78,7 @@ OmniSwarm supports native **Gemini Multi-Account Routing** alongside **Custom Op
 
 ---
 
-## Deep-Dive Engineering Layers (`v1.0.0` Pure Rust Architecture)
+## Deep-Dive Engineering Layers (`v1.1.0` Pure Rust Architecture)
 
 ### 1. Google GraphQL Subscriptions, WebChannel RPC &amp; Binary Protobuf Wire Layer (`crates/omni-gemini`)
 Instead of fragile browser UI automation, OmniSwarm constructs the exact wire payloads spoken by Gemini's first-party web client:
