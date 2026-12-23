@@ -6,7 +6,7 @@
 
 <p align="center">
   <a href="https://github.com/iqsanazhr/omniswarm"><img src="https://img.shields.io/badge/Rust-2024_Pure_Native_(10.7_MB)-CE422B?logo=rust&logoColor=white" alt="Pure Rust 2024 Native"></a>
-  <img src="https://img.shields.io/badge/Version-v1.1.0_Unified_Swarm-0EA5E9" alt="OmniSwarm v1.1.0">
+  <a href="https://github.com/iqsanazhr/omniswarm/releases/tag/v1.1.0"><img src="https://img.shields.io/badge/Version-v1.1.0_Unified_Swarm-0EA5E9" alt="OmniSwarm v1.1.0"></a>
   <img src="https://img.shields.io/badge/Transport-GraphQL_%2B_WebChannel_%2B_Protobuf-2563EB" alt="GraphQL WebChannel Protobuf Transport">
   <img src="https://img.shields.io/badge/Gemini_MCP-Task_Mode_(Remy)_%2B_Allow%2FDeny-7C3AED" alt="Gemini Task Mode & MCP Connector">
   <img src="https://img.shields.io/badge/Engine-NativeBrowserEngine_(0_Extensions)-10B981" alt="Extensionless NativeBrowserEngine">
