@@ -1879,6 +1879,90 @@ fn prompt_implies_local_tool_action(prompt: &str) -> bool {
     has_action || has_drive_with_verb
 }
 
+fn compact_messages_for_gateway(messages: &[Value]) -> Vec<Value> {
+    let total = messages.len();
+    // Keep the most recent 4 messages intact; for older completed `write_file` tool_calls,
+    // replace huge file bodies (>400 chars) with a compact marker so multi-file coding runs
+    // never blow up Gemini Web's prompt budget or trigger empty/truncated responses.
+    messages
+        .iter()
+        .enumerate()
+        .map(|(idx, m)| {
+            let is_old = idx + 4 < total;
+            if !is_old {
+                return m.clone();
+            }
+            let role = m.get("role").and_then(|v| v.as_str()).unwrap_or("");
+            if role == "assistant"
+                && let Some(tcs) = m.get("tool_calls").and_then(|v| v.as_array())
+            {
+                let mut cloned = m.clone();
+                let compacted_tcs: Vec<Value> = tcs
+                    .iter()
+                    .map(|tc| {
+                        let fn_name = tc
+                            .get("function")
+                            .and_then(|f| f.get("name"))
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("");
+                        if fn_name != "write_file" {
+                            return tc.clone();
+                        }
+                        let args_str = tc
+                            .get("function")
+                            .and_then(|f| f.get("arguments"))
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("");
+                        if args_str.len() <= 500 {
+                            return tc.clone();
+                        }
+                        if let Ok(mut args_val) = serde_json::from_str::<Value>(args_str)
+                            && let Some(obj) = args_val.as_object_mut()
+                            && let Some(c) = obj.get("content").and_then(|v| v.as_str())
+                            && c.len() > 400
+                        {
+                            let path_s = obj
+                                .get("path")
+                                .and_then(|v| v.as_str())
+                                .unwrap_or("file")
+                                .to_owned();
+                            let bytes_n = c.len();
+                            obj.insert(
+                                "content".to_owned(),
+                                json!(format!("[already written to {path_s} ({bytes_n} bytes)]")),
+                            );
+                            let mut tc_c = tc.clone();
+                            if let Some(f) = tc_c.get_mut("function").and_then(|v| v.as_object_mut()) {
+                                f.insert("arguments".to_owned(), json!(args_val.to_string()));
+                            }
+                            return tc_c;
+                        }
+                        tc.clone()
+                    })
+                    .collect();
+                if let Some(o) = cloned.as_object_mut() {
+                    o.insert("tool_calls".to_owned(), Value::Array(compacted_tcs));
+                }
+                return cloned;
+            }
+            if role == "tool"
+                && let Some(c) = m.get("content").and_then(|v| v.as_str())
+                && c.len() > 2000
+            {
+                let mut cloned = m.clone();
+                if let Some(o) = cloned.as_object_mut() {
+                    o.insert(
+                        "content".to_owned(),
+                        json!(format!("{}... [truncated {} chars]", trunc_chars(c, 1800), c.len())),
+                    );
+                }
+                return cloned;
+            }
+            m.clone()
+        })
+        .collect()
+}
+
 pub async fn run_worker_turn(
     state: &Arc<SwarmState>,
     opts: WorkerDispatchOpts,
@@ -1948,6 +2032,7 @@ pub async fn run_worker_turn(
     let mut posted_done = false;
     let mut refusal_retried = false;
     let mut canned_retried = false;
+    let mut empty_retried = false;
     let mut force_tool_choice = prompt_implies_local_tool_action(&opts.prompt);
     let mut final_text = String::new();
     let mut steps_run = 0usize;
@@ -1987,9 +2072,10 @@ pub async fn run_worker_turn(
         }
         steps_run = step;
 
-        // Always send full compact conversation (auto-trimmed if very long) so stateless
-        // NativeBrowserEngine WebChannel stays ~2s/turn with 100% tool-schema & history fidelity.
-        let send_messages: &[Value] = &messages[..];
+        // Compact older write_file bodies & oversized tool outputs so multi-file coding runs
+        // stay lean (~2-4 KB) on stateless WebChannel without hitting prompt truncation.
+        let compact_msgs = compact_messages_for_gateway(&messages);
+        let send_messages: &[Value] = &compact_msgs[..];
 
         // Always allow 1 transient retry on the same model (e.g. brief 502/503/504 hiccup on long
         // multi-step swarm runs), plus fallback to gemini-helium if a heavier model failed.
@@ -2005,7 +2091,7 @@ pub async fn run_worker_turn(
                 chosen_model = try_model.clone();
                 remote_conv_id.clear();
             }
-            let msgs_slice = if idx > 0 { &messages[..] } else { send_messages };
+            let msgs_slice = send_messages;
             let tc_mode = if force_tool_choice { "required" } else { "auto" };
             let mut payload = json!({
                 "model": try_model,
@@ -2076,6 +2162,27 @@ pub async fn run_worker_turn(
         messages.push(asst);
 
         if out.tool_calls.is_empty() {
+            if !empty_retried && step < max_steps && out.content.trim().is_empty() {
+                empty_retried = true;
+                messages.pop();
+                session_id = format!("swarm:{}:{}:e{}", opts.swarm_id, nm, now_unix_f64() as u64);
+                remote_conv_id.clear();
+                tokio::time::sleep(Duration::from_millis(600)).await;
+                state.board.push_worker_activity(
+                    &opts.swarm_id,
+                    &nm,
+                    ActivityUpdate {
+                        kind: "waiting_upstream".to_owned(),
+                        phase: "waiting_upstream".to_owned(),
+                        label: "Mengulang permintaan kosong...".to_owned(),
+                        status: "running".to_owned(),
+                        step_id: format!("empty-retry-{step}"),
+                        streaming_text: Some(String::new()),
+                        ..Default::default()
+                    },
+                );
+                continue;
+            }
             if !canned_retried && step < max_steps && looks_like_canned_gemini_error(&out.content) {
                 canned_retried = true;
                 messages.pop();
