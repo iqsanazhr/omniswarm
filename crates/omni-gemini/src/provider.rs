@@ -731,10 +731,16 @@ impl GeminiWebClient {
                             let mut hb_iv = tokio::time::interval(Duration::from_secs(2));
                             hb_iv.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
                             let mut last_activity = Instant::now();
-                            let wc_stall_timeout = if matches!(active_resolved.think_mode, 2 | 3) {
-                                Duration::from_secs(60)
+                            let is_thinking_mode = matches!(active_resolved.think_mode, 2 | 3);
+                            let wc_initial_timeout = if is_thinking_mode {
+                                Duration::from_secs(90)
                             } else {
-                                Duration::from_secs(20)
+                                Duration::from_secs(40)
+                            };
+                            let wc_midstream_timeout = if is_thinking_mode {
+                                Duration::from_secs(120)
+                            } else {
+                                Duration::from_secs(75)
                             };
                             let mut fallback_to_streamgen = false;
 
@@ -758,8 +764,13 @@ impl GeminiWebClient {
                             };
 
                             loop {
+                                let active_timeout = if emitted_any {
+                                    wc_midstream_timeout
+                                } else {
+                                    wc_initial_timeout
+                                };
                                 let stall_deadline = tokio::time::Instant::from_std(
-                                    last_activity + wc_stall_timeout,
+                                    last_activity + active_timeout,
                                 );
                                 tokio::select! {
                                     _ = tokio::time::sleep_until(stall_deadline) => {
@@ -769,7 +780,7 @@ impl GeminiWebClient {
                                         }
                                         let err = GeminiError::Transport(format!(
                                             "native webchannel stall watchdog triggered after {}s",
-                                            wc_stall_timeout.as_secs()
+                                            active_timeout.as_secs()
                                         ));
                                         native.record_failure(&active_resolved.name, err.to_string());
                                         let _ = tx.send(Err(err)).await;
@@ -783,11 +794,11 @@ impl GeminiWebClient {
                                     ev = chunk_rx.recv() => {
                                         match ev {
                                             Some(RelayChunkEvent::Chunk(payload_json)) => {
+                                                // Any live WebChannel frame from Google proves the stream is active
+                                                // (including thought progress / AST updates before next text delta).
+                                                last_activity = Instant::now();
                                                 match wc_parser.push_payload_json(&payload_json) {
                                                     Ok(batch) => {
-                                                        if !batch.thought_deltas.is_empty() || !batch.text_deltas.is_empty() {
-                                                            last_activity = Instant::now();
-                                                        }
                                                         for th in batch.thought_deltas {
                                                             if ttft_ms.is_none() {
                                                                 ttft_ms = Some(t0.elapsed().as_millis() as u64);

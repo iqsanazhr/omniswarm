@@ -1991,7 +1991,9 @@ pub async fn run_worker_turn(
         // NativeBrowserEngine WebChannel stays ~2s/turn with 100% tool-schema & history fidelity.
         let send_messages: &[Value] = &messages[..];
 
-        let mut attempt_models = vec![chosen_model.clone()];
+        // Always allow 1 transient retry on the same model (e.g. brief 502/503/504 hiccup on long
+        // multi-step swarm runs), plus fallback to gemini-helium if a heavier model failed.
+        let mut attempt_models = vec![chosen_model.clone(), chosen_model.clone()];
         if !chosen_model.eq_ignore_ascii_case("gemini-helium") {
             attempt_models.push("gemini-helium".to_owned());
         }
@@ -1999,7 +2001,7 @@ pub async fn run_worker_turn(
         let mut outcome: Option<SseChatOutcome> = None;
         for (idx, try_model) in attempt_models.iter().enumerate() {
             if idx > 0 {
-                tokio::time::sleep(Duration::from_millis(400)).await;
+                tokio::time::sleep(Duration::from_millis(800)).await;
                 chosen_model = try_model.clone();
                 remote_conv_id.clear();
             }
