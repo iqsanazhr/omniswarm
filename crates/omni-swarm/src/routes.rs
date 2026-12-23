@@ -468,14 +468,29 @@ async fn post_swarm_message(
             .and_then(|v| v.as_u64())
             .or_else(|| cfg.get("max_steps").and_then(|v| v.as_u64()))
             .unwrap_or(12) as usize;
+        let mut eff_task_mode = body
+            .get("task_mode")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
         let low = raw_msg.to_ascii_lowercase();
         if low.contains("/goal") {
             eff_steps = eff_steps.max(24);
+        }
+        if low.starts_with("/task") || low.contains(" /task ") {
+            eff_task_mode = true;
+            eff_steps = eff_steps.max(20);
         }
         if low.contains("/boost") {
             eff_model = "gemini-4-neon".to_owned();
             eff_think = "high".to_owned();
             eff_steps = eff_steps.max(20);
+        }
+        if eff_task_mode
+            && !eff_model.is_empty()
+            && !eff_model.to_ascii_lowercase().ends_with("-task")
+            && !eff_model.eq_ignore_ascii_case("gemini-auto")
+        {
+            eff_model = format!("{eff_model}-task");
         }
         let ch = body.get("channel").and_then(|v| v.as_str()).unwrap_or("main");
         let acc = body.get("account_id").and_then(|v| v.as_str()).unwrap_or("");
@@ -516,7 +531,15 @@ async fn spawn_swarm_worker(
         .and_then(|v| v.as_str())
         .unwrap_or("");
     let mode = body.get("mode").and_then(|v| v.as_str()).unwrap_or("web2api");
-    let model = body.get("model").and_then(|v| v.as_str()).unwrap_or("");
+    let mut model = body.get("model").and_then(|v| v.as_str()).unwrap_or("").to_owned();
+    let task_mode = body.get("task_mode").and_then(|v| v.as_bool()).unwrap_or(false);
+    if task_mode
+        && !model.is_empty()
+        && !model.to_ascii_lowercase().ends_with("-task")
+        && !model.eq_ignore_ascii_case("gemini-auto")
+    {
+        model = format!("{model}-task");
+    }
     let acc = body.get("account_id").and_then(|v| v.as_str()).unwrap_or("");
     let repo = body.get("repo_path").and_then(|v| v.as_str()).unwrap_or("");
     let steps = body.get("max_steps").and_then(|v| v.as_u64()).unwrap_or(12) as usize;
@@ -529,7 +552,7 @@ async fn spawn_swarm_worker(
         role,
         brief,
         mode,
-        model,
+        &model,
         acc,
         repo,
         steps,

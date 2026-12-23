@@ -686,7 +686,16 @@ pub fn post_message_with_p2p(
     let seq = entry.get("seq").and_then(|v| v.as_u64()).unwrap_or(0);
     let mut routed_peers = Vec::new();
 
-    if auto_route_mentions && !mentions.is_empty() {
+    let is_blocker = matches!(detect_status_tag(text), Some("blocker"));
+    let snd_is_user = matches!(
+        sender.trim().to_ascii_lowercase().as_str(),
+        "user" | "anda" | "human"
+    );
+
+    // Prevent P2P ping-pong storms:
+    // - Terminal status posts ([done] / [blocker]) from AI agents are final reports and never re-wake peers.
+    // - @all broadcasts are only routed when initiated by the human user, never by AI agents.
+    if auto_route_mentions && !mentions.is_empty() && (snd_is_user || (!is_done && !is_blocker)) {
         let settings = read_settings(&state.settings_path);
         let p2p_enabled = settings
             .get("p2p_mesh_enabled")
@@ -704,7 +713,7 @@ pub fn post_message_with_p2p(
                 .to_ascii_lowercase();
             let snd_low = sender.to_ascii_lowercase();
             let mut targets: Vec<String> = Vec::new();
-            if mentions.iter().any(|m| m == "all") {
+            if snd_is_user && mentions.iter().any(|m| m == "all") {
                 for k in members.keys() {
                     let kl = k.to_ascii_lowercase();
                     if kl != snd_low && !matches!(kl.as_str(), "user" | "anda" | "human") && !targets.contains(k) {
@@ -724,7 +733,7 @@ pub fn post_message_with_p2p(
             }
 
             for tgt in targets {
-                if is_done && tgt.eq_ignore_ascii_case(&coord_name) && snd_low != "user" {
+                if tgt.eq_ignore_ascii_case(&coord_name) && !snd_is_user {
                     continue;
                 }
                 let Some(mem) = members.get(&tgt) else {
@@ -745,7 +754,7 @@ pub fn post_message_with_p2p(
                 {
                     continue;
                 }
-                if !state.board.record_p2p_hop(swarm_id, 8) {
+                if !state.board.record_p2p_hop(swarm_id, 3) {
                     break;
                 }
                 let opts = WorkerDispatchOpts {
@@ -1008,6 +1017,21 @@ pub fn spawn_worker_chat(
         }
     }
 
+    // Cancel any stale background turn on this worker and reset timer/activity cleanly
+    // before spawning so the newly spawned worker ALWAYS starts fresh at 0.0 dtk.
+    if !dry_run {
+        let _ = state.board.cancel_workers_by_name(swarm_id, &nm);
+        let _ = state.board.update_member_fields(swarm_id, &nm, |m| {
+            m.insert("status".to_owned(), json!("working"));
+            m.insert("phase".to_owned(), json!("connecting"));
+            m.insert("started_at_ts".to_owned(), json!(now_unix_f64()));
+            m.insert("current_task".to_owned(), json!("Menghubungkan ke gateway..."));
+            m.insert("activity_log".to_owned(), json!([]));
+            m.insert("thinking_preview".to_owned(), json!(""));
+            m.insert("streaming_text".to_owned(), json!(""));
+        });
+    }
+
     let wres = if dry_run {
         json!({"ok": true, "dry_run": true, "engine": norm_mode})
     } else {
@@ -1139,6 +1163,21 @@ pub fn dispatch_coordinator_prompt(
         .and_then(|v| v.as_str())
         .unwrap_or("coordinator")
         .to_owned();
+
+    // Cancel any stale background turn on this target agent and reset timer/activity cleanly
+    // before spawning so the user's new prompt ALWAYS starts fresh at 0.0 dtk.
+    if !dry_run {
+        let _ = state.board.cancel_workers_by_name(swarm_id, &target_name);
+        let _ = state.board.update_member_fields(swarm_id, &target_name, |m| {
+            m.insert("status".to_owned(), json!("working"));
+            m.insert("phase".to_owned(), json!("connecting"));
+            m.insert("started_at_ts".to_owned(), json!(now_unix_f64()));
+            m.insert("current_task".to_owned(), json!("Menghubungkan ke gateway..."));
+            m.insert("activity_log".to_owned(), json!([]));
+            m.insert("thinking_preview".to_owned(), json!(""));
+            m.insert("streaming_text".to_owned(), json!(""));
+        });
+    }
 
     let wres = if dry_run {
         json!({"ok": true, "dry_run": true, "engine": norm_mode})
@@ -1940,6 +1979,9 @@ pub(crate) fn should_suppress_streaming_preview(text: &str) -> bool {
         "saya tidak bisa mengakses",
         "saya tidak bisa membuat",
         "saya tidak dapat membuat",
+        "saya tidak terhubung ke",
+        "saya tidak mengeksekusi",
+        "di lingkungan obrolan ini, saya tidak",
         "i don't have access",
         "i do not have access",
         "i don't have direct",
@@ -1982,6 +2024,11 @@ fn looks_like_false_local_refusal(text: &str) -> bool {
         "tidak bisa membuat folder",
         "tidak dapat membuat folder",
         "tidak dapat membuat file",
+        "tidak terhubung ke",
+        "tidak mengeksekusi panggilan tool",
+        "tidak dapat menjalankan tool",
+        "tidak memiliki koneksi",
+        "bukan agen yang terhubung",
         "don't have access",
         "do not have access",
         "don't have direct access",

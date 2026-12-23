@@ -2134,6 +2134,56 @@
   .mp-item.active .mp-name { font-weight: 600; }
   .mp-tag { font-size: 11px; color: var(--text-tertiary); flex-shrink: 0; }
   .mp-divider { height: 1px; background: var(--hairline); margin: 8px 2px; }
+  .mp-task-toggle-row {
+    width: 100%;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    padding: 7px 10px;
+    border: none;
+    border-radius: 10px;
+    background: transparent;
+    cursor: pointer;
+    text-align: left;
+    transition: background-color 140ms cubic-bezier(0.23, 1, 0.32, 1);
+  }
+  @media (hover: hover) and (pointer: fine) {
+    .mp-task-toggle-row:hover { background: var(--bg-hover); }
+  }
+  .mp-switch-track {
+    position: relative;
+    width: 34px;
+    height: 20px;
+    border-radius: 999px;
+    background: rgba(128, 128, 128, 0.28);
+    flex-shrink: 0;
+    transition: background-color 160ms cubic-bezier(0.23, 1, 0.32, 1);
+  }
+  .mp-switch-thumb {
+    position: absolute;
+    top: 2px;
+    left: 2px;
+    width: 16px;
+    height: 16px;
+    border-radius: 50%;
+    background: #ffffff;
+    box-shadow: 0 1px 3px rgba(0, 0, 0, 0.22);
+    transition: transform 160ms cubic-bezier(0.23, 1, 0.32, 1);
+  }
+  .mp-task-toggle-row[aria-checked="true"] .mp-switch-track {
+    background: #7C3AED;
+  }
+  .mp-task-toggle-row[aria-checked="true"] .mp-switch-thumb {
+    transform: translateX(14px);
+  }
+  .mp-task-toggle-row.is-disabled {
+    opacity: 0.48;
+    cursor: not-allowed;
+  }
+  @media (prefers-reduced-motion: reduce) {
+    .mp-task-toggle-row, .mp-switch-track, .mp-switch-thumb { transition: none; }
+  }
 
   /* === 1:1 Spacedive Cosmic Plasma & Liquid-Chrome Thinking Level Bar === */
   .thinking-bar-block {
@@ -3279,6 +3329,17 @@
     </div>
     <div class="thinking-stops-row" id="thinkingStopsRow"></div>
   </div>
+  <div class="mp-divider"></div>
+  <button type="button" class="mp-task-toggle-row" id="taskModeToggleBtn" role="switch" aria-checked="false">
+    <div style="display:flex;flex-direction:column;align-items:flex-start;gap:1px;">
+      <span style="font-size:12.5px;font-weight:600;color:var(--text-primary);display:flex;align-items:center;gap:6px;">
+        Mode Task
+        <span style="font-size:9.5px;font-weight:600;padding:1px 5px;border-radius:99px;background:rgba(124,58,237,0.12);color:#7C3AED;">REMY</span>
+      </span>
+      <span style="font-size:11px;color:var(--text-tertiary);">Agentic Task Mode resmi Gemini Web</span>
+    </div>
+    <span class="mp-switch-track" id="taskModeSwitchTrack" aria-hidden="true"><span class="mp-switch-thumb"></span></span>
+  </button>
 </div>
 
 <!-- PORTAL: NATIVE MACOS CONVERSATION CONTEXT MENU -->
@@ -4037,6 +4098,7 @@
     browserMounted: false,
     selectedModel: localStorage.getItem('swarm_model') || 'gemini-helium',
     thinkingLevel: localStorage.getItem('swarm_think') || 'high',
+    taskMode: localStorage.getItem('swarm_task_mode') === '1',
     availableModels: ['gemini-helium', 'gemini-4-neon', 'gemini-auto'],
     accountTier: 'pro',
     stepsDetail: localStorage.getItem('gsb_steps_detail') || 'default',
@@ -4073,9 +4135,16 @@
       localStorage.setItem('swarm_model', state.selectedModel);
     }
     const curMeta = metaForModel(state.selectedModel);
-    $('modelTriggerLabel').textContent = curMeta.name;
-    $('modelTriggerDot').style.background = curMeta.dot;
-    $('modelTriggerDot').style.color = curMeta.dot;
+    const taskActive = Boolean(state.taskMode && !curMeta.smart);
+    $('modelTriggerLabel').textContent = taskActive ? `${curMeta.name} · Task` : curMeta.name;
+    $('modelTriggerDot').style.background = taskActive ? '#7C3AED' : curMeta.dot;
+    $('modelTriggerDot').style.color = taskActive ? '#7C3AED' : curMeta.dot;
+    const taskBtn = $('taskModeToggleBtn');
+    if (taskBtn) {
+      taskBtn.setAttribute('aria-checked', taskActive ? 'true' : 'false');
+      taskBtn.classList.toggle('is-disabled', Boolean(curMeta.smart));
+      taskBtn.disabled = Boolean(curMeta.smart);
+    }
 
     const tierTxt = (state.accountTier || 'pro').toUpperCase();
     $('mpPlanHead').textContent = `GEMINI · ${tierTxt} PLAN`;
@@ -4211,6 +4280,17 @@
       }
     });
   })();
+
+  if ($('taskModeToggleBtn')) {
+    $('taskModeToggleBtn').onclick = (e) => {
+      e.stopPropagation();
+      if (metaForModel(state.selectedModel).smart) return;
+      state.taskMode = !state.taskMode;
+      localStorage.setItem('swarm_task_mode', state.taskMode ? '1' : '0');
+      renderModelPicker();
+      showToast(state.taskMode ? 'Mode Task (Gemini REMY) diaktifkan' : 'Mode Task dinonaktifkan');
+    };
+  }
 
   function positionModelPopover() {
     const btn = $('modelTriggerBtn');
@@ -5188,6 +5268,7 @@
 
   /* ==================== COMPOSER, ALL AGY SLASH COMMANDS & @MENTION ==================== */
   const AGY_SLASH_COMMANDS = [
+    { name: 'task', desc: 'Jalankan dengan Mode Task resmi Gemini Web (FEATURE_MODE_REMY)', kind: 'prompt' },
     { name: 'goal', desc: 'Mode otonom menyeluruh (24 langkah, audit & verifikasi sampai tuntas)', kind: 'prompt' },
     { name: 'plugin', desc: 'Buka & kelola Plugins & Skills', kind: 'ui' },
     { name: 'plan', desc: 'Susun rencana langkah-demi-langkah sebelum eksekusi', kind: 'prompt' },
@@ -5424,6 +5505,16 @@
       openModal('Undo File (/undo)', `<pre>${esc(JSON.stringify(data || {}, null, 2))}</pre>`);
       return { handled: true };
     }
+    if (cmd === 'task') {
+      state.taskMode = true;
+      localStorage.setItem('swarm_task_mode', '1');
+      renderModelPicker();
+      return {
+        handled: false,
+        text: `/task ${rest || 'Lanjutkan dan selesaikan tugas aktif dengan Mode Task.'}`,
+        forceTaskMode: true,
+      };
+    }
     if (cmd === 'goal') {
       return {
         handled: false,
@@ -5492,6 +5583,7 @@
         auto_dispatch: true,
         model: state.selectedModel,
         thinking_level: state.thinkingLevel,
+        task_mode: Boolean(sc.forceTaskMode || (state.taskMode && !metaForModel(state.selectedModel).smart)),
       }),
     });
     if (!res.ok) {
@@ -7899,6 +7991,7 @@
         role: $('spawnRole').value.trim() || 'worker',
         mode: 'web2api',
         model: state.selectedModel,
+        task_mode: Boolean(state.taskMode && !metaForModel(state.selectedModel).smart),
       }),
     });
     $('spawnName').value = '';

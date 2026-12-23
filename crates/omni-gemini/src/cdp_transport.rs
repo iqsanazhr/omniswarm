@@ -1378,6 +1378,18 @@ const HELPER_BOOTSTRAP_JS: &str = r#"(() => {
         if (cfg.taskMode) {
           reqObj.isAgentChat = true;
           reqObj.userSelectedFeatureMode = 'FEATURE_MODE_REMY';
+          reqObj.clientCapabilities = [
+            'AST',
+            'SIMPLIFIED_CONVERSATION_TURN_CONTRACT',
+            'MULTI_MODE_PICKER',
+            'IN_CHAT_PROMO_INLINE',
+            'IN_CHAT_PROMO_OVERLAY',
+            'IN_CHAT_PROMO_MODAL',
+            'REMY_CONFIRMATION_BOOKING_CARD'
+          ];
+          reqObj.deviceContext = {
+            supportedClientCapabilities: ['CAPABILITY_REMY_PASSWORD_SHARING']
+          };
         }
         const clientMeta = { locale: 'id', requestSource: 1, turnId };
         if (cfg.modeId) clientMeta.modeId = cfg.modeId;

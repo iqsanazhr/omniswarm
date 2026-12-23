@@ -991,16 +991,86 @@ pub fn strip_builtin_code_exec_tail(text: &str) -> String {
     out
 }
 
+/// Unwrap Gemini Web's auto-markdown-linkified URLs inside tool arguments (e.g.
+/// `[http://www.w3.org/2000/svg](http://www.w3.org/2000/svg)` or nested manglings like
+/// `[http://www.w3.org/20](http://www.w3.org/20)00/svg](http://www.w3.org/2000/svg)` or
+/// `http[http://www.w3.org/2000/svg](http://www.w3.org/2000/svg)`) back to the clean raw URL.
+/// Intentional Markdown links with distinct human labels (`[Google](https://google.com)`) are preserved.
+pub fn delinkify_markdown_urls(input: &str) -> String {
+    if !input.contains("](http") {
+        return input.to_owned();
+    }
+    let mut s = input.to_owned();
+    let re_exact = regex::Regex::new(
+        r"(?i)(?:https?:?/?/?)?\[((?:https?://)[^\]]+)\]\((https?://[^)\s]+)\)",
+    )
+    .expect("delinkify exact regex");
+    let re_nested_tail =
+        regex::Regex::new(r"(?i)\[?(https?://[^\]\s]+)\]\((https?://[^)\s]+)\)")
+            .expect("delinkify tail");
+
+    for _ in 0..4 {
+        let prev = s.clone();
+        // Pass 1: unwrap exact or prefix-mangled `[http...](http...)` where label & href are URLs
+        s = re_exact
+            .replace_all(&s, |caps: &regex::Captures| {
+                let lbl = &caps[1];
+                let href = &caps[2];
+                if lbl.eq_ignore_ascii_case(href)
+                    || href.starts_with(lbl)
+                    || lbl.starts_with(href)
+                {
+                    href.to_owned()
+                } else {
+                    caps[0].to_owned()
+                }
+            })
+            .into_owned();
+        // Pass 2: unwrap broken nested tail like `http://www.w3.org/2000/svg](http://www.w3.org/2000/svg)`
+        s = re_nested_tail
+            .replace_all(&s, |caps: &regex::Captures| {
+                let lbl = &caps[1];
+                let href = &caps[2];
+                if lbl.eq_ignore_ascii_case(href)
+                    || href.ends_with(lbl.trim_start_matches("http://").trim_start_matches("https://"))
+                {
+                    href.to_owned()
+                } else {
+                    caps[0].to_owned()
+                }
+            })
+            .into_owned();
+        if s == prev {
+            break;
+        }
+    }
+    s
+}
+
+fn sanitize_tool_value(val: serde_json::Value) -> serde_json::Value {
+    match val {
+        serde_json::Value::String(s) => serde_json::Value::String(delinkify_markdown_urls(&s)),
+        serde_json::Value::Array(arr) => {
+            serde_json::Value::Array(arr.into_iter().map(sanitize_tool_value).collect())
+        }
+        serde_json::Value::Object(map) => serde_json::Value::Object(
+            map.into_iter()
+                .map(|(k, v)| (k, sanitize_tool_value(v)))
+                .collect(),
+        ),
+        other => other,
+    }
+}
+
 fn normalize_tool_args(raw: serde_json::Value) -> serde_json::Value {
-    match raw {
+    let normalized = match raw {
         serde_json::Value::String(s) => {
             let trimmed = s.trim();
             let looks_json = (trimmed.starts_with('{') && trimmed.ends_with('}'))
                 || (trimmed.starts_with('[') && trimmed.ends_with(']'));
             if looks_json && let Ok(parsed) = serde_json::from_str::<serde_json::Value>(trimmed) {
-                return parsed;
-            }
-            if trimmed.is_empty() {
+                parsed
+            } else if trimmed.is_empty() {
                 serde_json::json!({})
             } else {
                 serde_json::json!({ "input": s })
@@ -1008,7 +1078,8 @@ fn normalize_tool_args(raw: serde_json::Value) -> serde_json::Value {
         }
         serde_json::Value::Null => serde_json::json!({}),
         other => other,
-    }
+    };
+    sanitize_tool_value(normalized)
 }
 
 fn parse_single_tool_json(raw_json: &str, prefer_args_key: bool) -> Option<ToolCall> {
@@ -1649,6 +1720,33 @@ mod tests {
         assert_eq!(
             unwrap_json_response("```json\n{\"ok\":true,\"n\":3}\n```"),
             "{\"ok\":true,\"n\":3}"
+        );
+    }
+
+    #[test]
+    fn test_delinkify_markdown_urls_in_tool_args() {
+        assert_eq!(
+            delinkify_markdown_urls(
+                r#"<svg xmlns="[http://www.w3.org/2000/svg](http://www.w3.org/2000/svg)">"#
+            ),
+            r#"<svg xmlns="http://www.w3.org/2000/svg">"#
+        );
+        assert_eq!(
+            delinkify_markdown_urls(
+                r#"<svg xmlns="http[http://www.w3.org/2000/svg](http://www.w3.org/2000/svg)">"#
+            ),
+            r#"<svg xmlns="http://www.w3.org/2000/svg">"#
+        );
+        assert_eq!(
+            delinkify_markdown_urls(
+                r#"<svg xmlns="[http://www.w3.org/20](http://www.w3.org/20)00/svg](http://www.w3.org/2000/svg)">"#
+            ),
+            r#"<svg xmlns="http://www.w3.org/2000/svg">"#
+        );
+        // Intentional human markdown links must remain untouched
+        assert_eq!(
+            delinkify_markdown_urls("See [Google Docs](https://google.com) for info"),
+            "See [Google Docs](https://google.com) for info"
         );
     }
 }

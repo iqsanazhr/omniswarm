@@ -732,12 +732,16 @@ impl GeminiWebClient {
                             hb_iv.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
                             let mut last_activity = Instant::now();
                             let is_thinking_mode = matches!(active_resolved.think_mode, 2 | 3);
-                            let wc_initial_timeout = if is_thinking_mode {
+                            let wc_initial_timeout = if active_resolved.task_mode {
+                                Duration::from_secs(120)
+                            } else if is_thinking_mode {
                                 Duration::from_secs(90)
                             } else {
                                 Duration::from_secs(40)
                             };
-                            let wc_midstream_timeout = if is_thinking_mode {
+                            let wc_midstream_timeout = if active_resolved.task_mode {
+                                Duration::from_secs(180)
+                            } else if is_thinking_mode {
                                 Duration::from_secs(120)
                             } else {
                                 Duration::from_secs(75)

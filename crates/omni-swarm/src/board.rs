@@ -747,6 +747,7 @@ impl SwarmBoardStore {
                         m.insert("status".to_owned(), json!("done"));
                         m.insert("phase".to_owned(), json!("done"));
                         m.insert("pid_alive".to_owned(), json!(false));
+                        m.insert("started_at_ts".to_owned(), json!(0.0));
                         if let Some(tasks) = m.get_mut("tasks").and_then(|t| t.as_array_mut()) {
                             for t in tasks.iter_mut() {
                                 if let Some(to) = t.as_object_mut() {
@@ -776,6 +777,7 @@ impl SwarmBoardStore {
                         m.insert("status".to_owned(), json!("blocked"));
                         m.insert("phase".to_owned(), json!("stalled"));
                         m.insert("pid_alive".to_owned(), json!(false));
+                        m.insert("started_at_ts".to_owned(), json!(0.0));
                         let re = Regex::new(r"(?i)^(?:@[a-zA-Z0-9_-]+\s+)*\[blocker\]\s*").expect("re");
                         let clean = re.replace(msg_text, "");
                         let short: String = if clean.is_empty() { msg_text } else { clean.as_ref() }
@@ -788,6 +790,9 @@ impl SwarmBoardStore {
                         m.insert("streaming_text".to_owned(), json!(""));
                     } else {
                         m.insert("status".to_owned(), json!("working"));
+                        if m.get("started_at_ts").and_then(|v| v.as_f64()).unwrap_or(0.0) <= 0.0 {
+                            m.insert("started_at_ts".to_owned(), json!(now_unix_f64()));
+                        }
                     }
                 }
                 let _ = atomic_write_json(&sdir.join("members.json"), &members_val);
