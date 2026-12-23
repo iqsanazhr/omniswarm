@@ -1375,12 +1375,6 @@ const HELPER_BOOTSTRAP_JS: &str = r#"(() => {
           clientTurnId: turnId
         };
         if (cfg.modeId) reqObj.requestedModeId = cfg.modeId;
-        if (cfg.conversationId) {
-          const ids = { conversationId: cfg.conversationId };
-          if (cfg.parentRequestId) ids.parentRequestId = cfg.parentRequestId;
-          if (cfg.parentResponseId) ids.parentResponseId = cfg.parentResponseId;
-          reqObj.identifiers = ids;
-        }
         if (cfg.taskMode) {
           reqObj.isAgentChat = true;
           reqObj.userSelectedFeatureMode = 'FEATURE_MODE_REMY';
@@ -1410,6 +1404,12 @@ const HELPER_BOOTSTRAP_JS: &str = r#"(() => {
 
         // Step 4: POST subscription start (ofs=1)
         const reqPrompt = Object.assign({}, reqObj, { query: { text: String(cfg.prompt || ''), isZeroStatePrompt: false } });
+        if (cfg.conversationId) {
+          const ids = { conversationId: cfg.conversationId };
+          if (cfg.parentRequestId) ids.parentRequestId = cfg.parentRequestId;
+          if (cfg.parentResponseId) ids.parentResponseId = cfg.parentResponseId;
+          reqPrompt.identifiers = ids;
+        }
         const subStart = {
           start: {
             subscriptionId: '1',

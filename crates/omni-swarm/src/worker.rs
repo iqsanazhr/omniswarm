@@ -1720,18 +1720,31 @@ async fn http_sse_chat(
     }
 }
 
+fn looks_like_canned_gemini_error(text: &str) -> bool {
+    let t = text.trim();
+    if t.is_empty() || t.len() >= 220 {
+        return false;
+    }
+    let low = t.to_ascii_lowercase();
+    low.contains("i seem to be encountering an error")
+        || low.contains("i'm having a hard time fulfilling your request")
+        || low.contains("i encountered an error doing what you asked")
+        || low.starts_with("something went wrong")
+}
+
 fn looks_like_false_local_refusal(text: &str) -> bool {
     let low = text.to_ascii_lowercase();
     let patterns = [
-        "tidak memiliki akses langsung ke sistem file",
+        "tidak memiliki akses langsung ke",
         "tidak memiliki akses ke sistem file",
-        "tidak memiliki akses langsung ke terminal",
         "tidak memiliki akses ke komputer lokal",
         "tidak dapat mengakses sistem file",
+        "tidak dapat mengeksekusi perintah",
         "tidak bisa membuat folder secara otomatis",
         "don't have access to your local",
         "do not have access to your local",
         "don't have direct access to your",
+        "don't have local filesystem",
         "cannot access your local file",
         "cannot access your computer",
         "no direct access to your file system",
@@ -1804,11 +1817,12 @@ pub async fn run_worker_turn(
     messages.push(json!({"role": "user", "content": user_content}));
 
     let tools = get_tool_schemas();
-    let session_id = format!("swarm:{}:{}", opts.swarm_id, nm);
+    let mut session_id = format!("swarm:{}:{}", opts.swarm_id, nm);
     let mut remote_conv_id = String::new();
     let mut last_sent_idx = 0usize;
     let mut posted_done = false;
     let mut refusal_retried = false;
+    let mut canned_retried = false;
     let mut final_text = String::new();
     let mut steps_run = 0usize;
 
@@ -1937,11 +1951,28 @@ pub async fn run_worker_turn(
         last_sent_idx = messages.len();
 
         if out.tool_calls.is_empty() {
+            if !canned_retried && step < max_steps && looks_like_canned_gemini_error(&out.content) {
+                canned_retried = true;
+                // Remove the bogus canned error assistant turn and retry cleanly on a fresh upstream session
+                messages.pop();
+                session_id = format!("swarm:{}:{}:r{}", opts.swarm_id, nm, now_unix_f64() as u64);
+                remote_conv_id.clear();
+                last_sent_idx = 0;
+                continue;
+            }
             if !refusal_retried && step < max_steps && looks_like_false_local_refusal(&out.content) {
                 refusal_retried = true;
+                // Replace the refusal with a fresh full-context retry that restates the user's task
+                messages.pop();
+                session_id = format!("swarm:{}:{}:t{}", opts.swarm_id, nm, now_unix_f64() as u64);
+                remote_conv_id.clear();
+                last_sent_idx = 0;
                 messages.push(json!({
                     "role": "user",
-                    "content": "[SYSTEM HARNESS OVERRIDE] Anda SUDAH terhubung langsung ke komputer lokal pengguna melalui tool `run_command`, `write_file`, `edit_file`, `read_file`, dan `list_dir`. JANGAN menolak atau meminta pengguna menjalankan perintah manual. Panggil tool yang sesuai SEKARANG untuk langsung mengeksekusi permintaan pengguna!"
+                    "content": format!(
+                        "[SYSTEM HARNESS OVERRIDE] Anda SUDAH terhubung langsung ke komputer lokal pengguna melalui tool `run_command`, `write_file`, `edit_file`, `read_file`, dan `list_dir`. JANGAN menolak atau menyuruh pengguna menjalankan perintah manual. Langsung panggil tool yang sesuai SEKARANG untuk menyelesaikan permintaan pengguna berikut:\n{}",
+                        opts.prompt
+                    )
                 }));
                 continue;
             }

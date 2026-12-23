@@ -726,6 +726,7 @@ impl GeminiWebClient {
                             let mut wc_parser = WebChannelStreamParser::new();
                             let mut chars_out: usize = 0;
                             let mut emitted_any = false;
+                            let mut canned_hold_buf = String::new();
                             let mut ttft_ms: Option<u64> = None;
                             let mut hb_iv = tokio::time::interval(Duration::from_secs(2));
                             hb_iv.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
@@ -733,9 +734,28 @@ impl GeminiWebClient {
                             let wc_stall_timeout = if matches!(active_resolved.think_mode, 2 | 3) {
                                 Duration::from_secs(60)
                             } else {
-                                Duration::from_secs(35)
+                                Duration::from_secs(20)
                             };
                             let mut fallback_to_streamgen = false;
+
+                            const CANNED_PREFIXES: &[&str] = &[
+                                "i seem to be encountering an error",
+                                "i'm having a hard time fulfilling your request",
+                                "i encountered an error doing what you asked",
+                                "something went wrong",
+                            ];
+                            let might_be_canned = |s: &str| -> bool {
+                                let low = s.trim_start().to_ascii_lowercase();
+                                if low.is_empty() {
+                                    return true;
+                                }
+                                if low.len() > 64 {
+                                    return false;
+                                }
+                                CANNED_PREFIXES
+                                    .iter()
+                                    .any(|p| p.starts_with(&low) || low.starts_with(p))
+                            };
 
                             loop {
                                 let stall_deadline = tokio::time::Instant::from_std(
@@ -777,21 +797,50 @@ impl GeminiWebClient {
                                                             }
                                                         }
                                                         for d in batch.text_deltas {
-                                                            if !emitted_any && is_canned_gemini_error(wc_parser.full_text()) {
-                                                                fallback_to_streamgen = true;
-                                                                break;
-                                                            }
-                                                            if ttft_ms.is_none() {
-                                                                ttft_ms = Some(t0.elapsed().as_millis() as u64);
-                                                            }
-                                                            emitted_any = true;
-                                                            chars_out += d.chars().count();
-                                                            if tx.send(Ok(StreamEvent::Delta(d))).await.is_err() {
-                                                                return;
+                                                            if !emitted_any {
+                                                                canned_hold_buf.push_str(&d);
+                                                                if is_canned_gemini_error(&canned_hold_buf)
+                                                                    || is_canned_gemini_error(wc_parser.full_text())
+                                                                {
+                                                                    fallback_to_streamgen = true;
+                                                                    break;
+                                                                }
+                                                                if !batch.is_final && might_be_canned(&canned_hold_buf) {
+                                                                    continue;
+                                                                }
+                                                                let to_emit = std::mem::take(&mut canned_hold_buf);
+                                                                if ttft_ms.is_none() {
+                                                                    ttft_ms = Some(t0.elapsed().as_millis() as u64);
+                                                                }
+                                                                emitted_any = true;
+                                                                chars_out += to_emit.chars().count();
+                                                                if tx.send(Ok(StreamEvent::Delta(to_emit))).await.is_err() {
+                                                                    return;
+                                                                }
+                                                            } else {
+                                                                chars_out += d.chars().count();
+                                                                if tx.send(Ok(StreamEvent::Delta(d))).await.is_err() {
+                                                                    return;
+                                                                }
                                                             }
                                                         }
                                                         if fallback_to_streamgen {
                                                             break;
+                                                        }
+                                                        if batch.is_final && !emitted_any && !canned_hold_buf.is_empty() {
+                                                            if is_canned_gemini_error(&canned_hold_buf) {
+                                                                fallback_to_streamgen = true;
+                                                                break;
+                                                            }
+                                                            let to_emit = std::mem::take(&mut canned_hold_buf);
+                                                            if ttft_ms.is_none() {
+                                                                ttft_ms = Some(t0.elapsed().as_millis() as u64);
+                                                            }
+                                                            emitted_any = true;
+                                                            chars_out += to_emit.chars().count();
+                                                            if tx.send(Ok(StreamEvent::Delta(to_emit))).await.is_err() {
+                                                                return;
+                                                            }
                                                         }
                                                         if batch.is_final && emitted_any {
                                                             let ms = t0.elapsed().as_millis() as u64;
