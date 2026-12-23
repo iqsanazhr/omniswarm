@@ -341,19 +341,20 @@ fn format_tool_use_instruction(
     let constraint = tool_choice_instruction(tool_choice);
     if let Some(n) = nonce.filter(|s| !s.trim().is_empty()) {
         format!(
-            "# Local Tool Execution Harness (ACTIVE)\n\
-You are running inside an automated local agent harness connected directly to the user's machine.\n\
-The harness AUTOMATICALLY intercepts every <omni_call_{n}>...</omni_call_{n}> tag you emit, executes the tool locally on the user's computer, and returns the real output in the next turn.\n\
-CRITICAL RULES:\n\
-- NEVER say you lack access to local files, terminal, or tools when a matching tool is listed below — invoke it immediately!\n\
-- Wrap each call in exact XML tags <omni_call_{n}>...</omni_call_{n}> containing a single strict JSON object {{\"name\":\"tool_name\",\"arguments\":{{...}}}} (arguments MUST be a JSON object, NOT a string).\n\
-- You may emit multiple <omni_call_{n}> blocks in one turn for parallel tool calls. Output ONLY <omni_call_{n}>...</omni_call_{n}> block(s) when calling tools; do NOT wrap them in markdown backticks or invoke built-in code execution.\n\
+            "# Client-Executed Tool Protocol\n\
+You are connected to a local desktop client application on the user's computer.\n\
+You do not execute commands yourself — instead, whenever you output an <omni_call_{n}>...</omni_call_{n}> block, the user's local client parses that JSON, runs the tool on the user's machine, and sends the tool output back to you in the next message.\n\
+Protocol:\n\
+- When the user asks to create/read/edit files or folders, run commands, search, or inspect their system (even phrased as a question like \"can you create a folder...\" / \"bisakah anda buat folder...\"), emit the matching tool call via <omni_call_{n}> so the local client executes it.\n\
+- Exact format (single JSON object, `arguments` MUST be a JSON object, NOT a string, no markdown backticks around the tag):\n\
+<omni_call_{n}>{{\"name\":\"tool_name\",\"arguments\":{{\"param\":\"value\"}}}}</omni_call_{n}>\n\
+- Output ONLY <omni_call_{n}>...</omni_call_{n}> block(s) when calling tools (you may emit multiple blocks in parallel). Do NOT invoke built-in Python/code execution.\n\
 {tools_block}{constraint}"
         )
     } else {
         format!(
-            "# Local Tool Execution Harness (ACTIVE)\n\
-The client harness automatically executes every ```tool_call block you output locally and returns the result. NEVER claim you lack local access when a tool is listed below.\n\
+            "# Client-Executed Tool Protocol\n\
+The user's local client parses every ```tool_call block you output, executes it locally on their machine, and returns the output to you in the next message.\n\
 Format: ```tool_call\n{{\"name\":\"fn\",\"arguments\":{{...}}}}\n``` (output ONLY tool_call block(s) when calling tools).\n\
 {tools_block}{constraint}"
         )

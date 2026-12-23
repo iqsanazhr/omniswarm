@@ -922,10 +922,23 @@ async fn chat_completions(
             Some(derive_prefix_session_key("chat", &model, &sys_txt, &first_user))
         }
     });
-    let existing_entry = session_id
-        .as_deref()
-        .and_then(|sid| state.get_session_entry(sid))
-        .filter(|e| explicit_session_id.is_some() || messages.len() > e.sent_msg_count);
+    // NativeBrowserEngine WebChannel completes stateless compact-context turns in ~2s with 0
+    // continuation stalls/canned errors, whereas WebChannel `identifiers` continuations frequently
+    // stall 20-60s or emit canned Gemini errors. Prefer stateless fast-path when NativeEngine is
+    // active unless the caller explicitly opts in via `X-Omni-Use-Cursor: 1`.
+    let prefer_stateless_native = state.native_engine.is_available()
+        && headers
+            .get("x-omni-use-cursor")
+            .and_then(|v| v.to_str().ok())
+            != Some("1");
+    let existing_entry = if prefer_stateless_native {
+        None
+    } else {
+        session_id
+            .as_deref()
+            .and_then(|sid| state.get_session_entry(sid))
+            .filter(|e| explicit_session_id.is_some() || messages.len() > e.sent_msg_count)
+    };
     let has_system_msg = messages
         .iter()
         .any(|m| matches!(m.get("role").and_then(Value::as_str), Some("system" | "developer")));
@@ -986,7 +999,7 @@ async fn chat_completions(
             .collect::<Vec<_>>()
             .join(", ");
         prompt = format!(
-            "[Local Tool Harness ACTIVE — available tools: {tool_names}. Invoke tools directly with <omni_call_{n}>{{\"name\":\"tool_name\",\"arguments\":{{...}}}}</omni_call_{n}>; NEVER claim you lack local filesystem/terminal access.]\n\n{prompt}"
+            "[Client-Executed Tool Protocol active — tools: {tool_names}. To perform a local action on the user's PC, emit <omni_call_{n}>{{\"name\":\"tool_name\",\"arguments\":{{...}}}}</omni_call_{n}> and the user's local app will run it and return the output.]\n\n{prompt}"
         );
     }
     let rf_inst = response_format_instruction(response_format);

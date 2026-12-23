@@ -194,6 +194,7 @@ pub fn clean_text(text: &str, strip: bool) -> String {
     static STEP_OPEN_RE: OnceLock<Regex> = OnceLock::new();
     static STEPS_WRAP_RE: OnceLock<Regex> = OnceLock::new();
     static CITE_RE: OnceLock<Regex> = OnceLock::new();
+    static FOLLOWUP_RE: OnceLock<Regex> = OnceLock::new();
     static MULTI_NL_RE: OnceLock<Regex> = OnceLock::new();
 
     let code_re = CODE_REF_RE.get_or_init(|| {
@@ -224,6 +225,10 @@ pub fn clean_text(text: &str, strip: bool) -> String {
         Regex::new(r"\s*\[cite:\s*[\d.,\s]+\]")
             .expect("valid cite regex")
     });
+    let followup_re = FOLLOWUP_RE.get_or_init(|| {
+        Regex::new(r"(?is)\s*<FollowUp\b[^>]*/?>")
+            .expect("valid followup regex")
+    });
     let multi_nl_re = MULTI_NL_RE.get_or_init(|| {
         Regex::new(r"\n{3,}")
             .expect("valid multi newline regex")
@@ -236,11 +241,12 @@ pub fn clean_text(text: &str, strip: bool) -> String {
     let step5 = step_open_re.replace_all(&step4, "\n#### $1\n");
     let step6 = steps_wrap_re.replace_all(&step5, "");
     let step7 = cite_re.replace_all(&step6, "");
+    let step7b = followup_re.replace_all(&step7, "");
     if strip {
-        let step8 = multi_nl_re.replace_all(&step7, "\n\n");
+        let step8 = multi_nl_re.replace_all(&step7b, "\n\n");
         step8.trim().to_owned()
     } else {
-        step7.into_owned()
+        step7b.into_owned()
     }
 }
 
