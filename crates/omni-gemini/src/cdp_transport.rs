@@ -68,6 +68,8 @@ pub struct NativeWebChannelRequest {
     pub thinking_level: String,
     pub temporary_chat: bool,
     pub conversation_id: Option<String>,
+    pub parent_request_id: Option<String>,
+    pub parent_response_id: Option<String>,
     pub task_mode: bool,
     pub persisted_query_id: String,
     pub model: String,
@@ -482,6 +484,8 @@ impl NativeBrowserEngine {
             "thinkingLevel": req.thinking_level,
             "temporaryChat": req.temporary_chat,
             "conversationId": req.conversation_id,
+            "parentRequestId": req.parent_request_id,
+            "parentResponseId": req.parent_response_id,
             "taskMode": req.task_mode,
             "persistedQueryId": req.persisted_query_id,
         });
@@ -1372,7 +1376,10 @@ const HELPER_BOOTSTRAP_JS: &str = r#"(() => {
         };
         if (cfg.modeId) reqObj.requestedModeId = cfg.modeId;
         if (cfg.conversationId) {
-          reqObj.conversationContinuationIdentifiers = { conversationId: cfg.conversationId };
+          const ids = { conversationId: cfg.conversationId };
+          if (cfg.parentRequestId) ids.parentRequestId = cfg.parentRequestId;
+          if (cfg.parentResponseId) ids.parentResponseId = cfg.parentResponseId;
+          reqObj.identifiers = ids;
         }
         if (cfg.taskMode) {
           reqObj.isAgentChat = true;

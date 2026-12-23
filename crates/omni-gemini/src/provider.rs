@@ -713,6 +713,8 @@ impl GeminiWebClient {
                             thinking_level: active_resolved.thinking_level_name.clone(),
                             temporary_chat: req.temporary_chats,
                             conversation_id: req.cursor.as_ref().map(|c| c.conversation_id.clone()),
+                            parent_request_id: req.cursor.as_ref().map(|c| c.response_id.clone()),
+                            parent_response_id: req.cursor.as_ref().map(|c| c.choice_id.clone()),
                             task_mode: active_resolved.task_mode,
                             persisted_query_id: cached_sub_sig.clone(),
                             model: active_resolved.name.clone(),
