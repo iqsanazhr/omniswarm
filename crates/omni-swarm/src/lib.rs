@@ -448,4 +448,15 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(&tmp);
     }
+
+    #[test]
+    fn dual_tool_engine_system_prompts_differ() {
+        let local_p = worker::build_system_prompt("s1", "coordinator", "coordinator", "D:\\proj", &[], "local");
+        let mcp_p = worker::build_system_prompt("s1", "coordinator", "coordinator", "D:\\proj", &[], "mcp_connector");
+        assert!(local_p.contains("swarm_task"));
+        assert!(local_p.contains("do not invoke external web UI connectors"));
+        assert!(mcp_p.contains("Official Gemini MCP Connector"));
+        assert!(mcp_p.contains("agy_run_command"));
+        assert!(mcp_p.contains("NEVER output raw `<omni_call_...>`"));
+    }
 }

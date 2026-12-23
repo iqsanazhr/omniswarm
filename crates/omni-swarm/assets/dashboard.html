@@ -3615,6 +3615,43 @@
           <div class="sm-card-group">
             <div class="sm-row">
               <div>
+                <div class="sm-row-title">Tool Execution Mode</div>
+                <div class="sm-row-sub" id="cfgToolEngineHint">Tools Lokal mengeksekusi langsung di PC tanpa pop-up konfirmasi & tanpa ngrok.</div>
+              </div>
+              <select class="field-input" id="cfgToolEngineMode" style="width:225px;">
+                <option value="local">Tools Lokal (&lt;omni_call&gt;)</option>
+                <option value="mcp_connector">MCP Konektor Resmi Gemini (agy_*)</option>
+              </select>
+            </div>
+            <div class="sm-row hidden" id="cfgMcpNgrokPanel" style="flex-direction:column;align-items:stretch;gap:10px;background:var(--bg-subtle, rgba(128,128,128,0.05));">
+              <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;">
+                <div>
+                  <div class="sm-row-title" style="display:flex;align-items:center;gap:8px;">
+                    Gateway Ngrok MCP
+                    <span class="sys-badge" id="cfgNgrokStatusBadge">Belum aktif</span>
+                  </div>
+                  <div class="sm-row-sub">Tempel link HTTPS di bawah ke konektor MCP resmi di akun Gemini Web.</div>
+                </div>
+                <div style="display:flex;gap:6px;">
+                  <button type="button" class="pill-btn primary" id="cfgNgrokStartBtn">Aktifkan</button>
+                  <button type="button" class="pill-btn hidden" id="cfgNgrokStopBtn">Stop</button>
+                </div>
+              </div>
+              <div style="display:flex;gap:6px;align-items:center;">
+                <input class="field-input mono" id="cfgNgrokUrlOutput" type="text" readonly placeholder="Menunggu link ngrok (https://....ngrok-free.dev/mcp)..." style="flex:1;font-size:11.5px;" />
+                <button type="button" class="pill-btn" id="cfgNgrokCopyBtn">Salin</button>
+              </div>
+              <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;">
+                <input class="field-input" id="cfgNgrokPassword" type="password" autocomplete="new-password" placeholder="Sandi / Password (opsional — kosongkan untuk tanpa sandi)" style="flex:1;min-width:220px;font-size:12px;" />
+                <button type="button" class="pill-btn" id="cfgNgrokApplyPwBtn">Terapkan Sandi</button>
+              </div>
+              <div class="sm-row-sub hidden" id="cfgNgrokErrorRow" style="color:var(--red, #ff3b30);display:flex;align-items:center;justify-content:space-between;gap:8px;">
+                <span id="cfgNgrokErrorText"></span>
+                <button type="button" class="pill-btn hidden" id="cfgNgrokSwitchPortBtn">Alihkan Ngrok ke Port 8767</button>
+              </div>
+            </div>
+            <div class="sm-row" id="cfgPermModeRow">
+              <div>
                 <div class="sm-row-title">Local Tool Policy</div>
                 <div class="sm-row-sub">Auto Allow runs local tools directly; Ask Confirm prompts before mutating actions.</div>
               </div>
@@ -6353,6 +6390,16 @@
       if ($('cfgThinkingLevel') && s.thinking_level) $('cfgThinkingLevel').value = s.thinking_level;
       if ($('cfgMaxSteps') && s.max_steps) $('cfgMaxSteps').value = s.max_steps;
       if ($('cfgMaxConcurrency') && s.max_concurrent_workers) $('cfgMaxConcurrency').value = s.max_concurrent_workers;
+      if ($('cfgNgrokPassword') && typeof s.mcp_ngrok_password === 'string') {
+        $('cfgNgrokPassword').value = s.mcp_ngrok_password;
+      }
+      if ($('cfgToolEngineMode') && s.tool_engine_mode) {
+        $('cfgToolEngineMode').value = s.tool_engine_mode;
+        syncToolEngineHint(s.tool_engine_mode);
+        if (s.tool_engine_mode === 'mcp_connector') {
+          refreshNgrokGatewayStatus();
+        }
+      }
       if ($('cfgPermMode') && s.tool_permission_mode) $('cfgPermMode').value = s.tool_permission_mode;
       setSwitchUi('cfgNotifToggle', s.notifications_enabled !== false);
       setSwitchUi('cfgSoundToggle', Boolean(s.sounds_enabled));
@@ -6481,6 +6528,132 @@
   if ($('cfgThinkingLevel')) $('cfgThinkingLevel').onchange = () => persistSettingsPatch({ thinking_level: $('cfgThinkingLevel').value }, 'Thinking level disimpan');
   if ($('cfgMaxSteps')) $('cfgMaxSteps').onchange = () => persistSettingsPatch({ max_steps: Math.max(2, Math.min(40, Number($('cfgMaxSteps').value || 12))) }, 'Max steps disimpan');
   if ($('cfgMaxConcurrency')) $('cfgMaxConcurrency').onchange = () => persistSettingsPatch({ max_concurrent_workers: Math.max(1, Math.min(8, Number($('cfgMaxConcurrency').value || 2))) }, 'Max concurrent workers disimpan');
+  function renderNgrokGatewayUi(st) {
+    const badge = $('cfgNgrokStatusBadge');
+    const urlEl = $('cfgNgrokUrlOutput');
+    const errRow = $('cfgNgrokErrorRow');
+    const errTxt = $('cfgNgrokErrorText');
+    const switchBtn = $('cfgNgrokSwitchPortBtn');
+    const stopBtn = $('cfgNgrokStopBtn');
+    const startBtn = $('cfgNgrokStartBtn');
+    if (!badge || !urlEl) return;
+    const active = Boolean(st && st.active && st.mode === 'ngrok' && st.mcp_url);
+    if (active) {
+      badge.textContent = st.auth_required ? 'Aktif · Pakai Sandi' : 'Aktif · Tanpa Sandi';
+      badge.classList.add('accent');
+      urlEl.value = st.mcp_url;
+      if (stopBtn) stopBtn.classList.remove('hidden');
+      if (startBtn) startBtn.textContent = 'Mulai Ulang';
+    } else {
+      badge.textContent = 'Belum aktif';
+      badge.classList.remove('accent');
+      urlEl.value = '';
+      if (stopBtn) stopBtn.classList.add('hidden');
+      if (startBtn) startBtn.textContent = 'Aktifkan';
+    }
+    if (errRow && errTxt) {
+      const err = (st && st.error) ? String(st.error) : '';
+      if (err) {
+        errTxt.textContent = err;
+        errRow.classList.remove('hidden');
+        if (switchBtn) {
+          switchBtn.classList.toggle('hidden', !err.toLowerCase().includes('alihkan ngrok'));
+        }
+      } else {
+        errRow.classList.add('hidden');
+        if (switchBtn) switchBtn.classList.add('hidden');
+      }
+    }
+  }
+
+  async function refreshNgrokGatewayStatus() {
+    const r = await api('/api/omni/raw/tunnel/status');
+    if (r.ok && r.data) renderNgrokGatewayUi(r.data);
+  }
+
+  async function startNgrokMcpGateway(restartExisting = false) {
+    const badge = $('cfgNgrokStatusBadge');
+    if (badge) badge.textContent = 'Menghubungkan ngrok...';
+    const pw = ($('cfgNgrokPassword') ? $('cfgNgrokPassword').value : '').trim();
+    await persistSettingsPatch({ mcp_ngrok_password: pw }, '');
+    const r = await api('/api/omni/raw/tunnel/start', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        mode: 'ngrok',
+        expose: 'public',
+        password: pw,
+        restart_existing_ngrok: Boolean(restartExisting),
+      }),
+    });
+    if (r.ok && r.data) {
+      renderNgrokGatewayUi(r.data);
+      if (r.data.active && r.data.mcp_url) {
+        showToast(r.data.auth_required ? 'Gateway Ngrok MCP aktif (pakai sandi)' : 'Gateway Ngrok MCP aktif (tanpa sandi)');
+      } else if (r.data.error) {
+        showToast(r.data.error, true);
+      }
+    } else {
+      showToast((r.data && r.data.error) || 'Gagal menyalakan gateway ngrok', true);
+    }
+  }
+
+  function syncToolEngineHint(mode) {
+    const isMcp = mode === 'mcp_connector';
+    const hint = $('cfgToolEngineHint');
+    if (hint) {
+      hint.textContent = isMcp
+        ? 'Menggunakan native MCP konektor resmi Gemini (agy_*) dengan system prompt khusus tanpa wrapper <omni_call>. Disarankan padukan dengan Mode Task (REMY).'
+        : 'Tools Lokal mengeksekusi langsung di PC tanpa pop-up konfirmasi & tanpa ngrok, lengkap dengan live diff dan auto-checklist per agent.';
+    }
+    const permRow = $('cfgPermModeRow');
+    if (permRow) permRow.style.opacity = isMcp ? '0.48' : '1';
+    if ($('cfgPermMode')) $('cfgPermMode').disabled = isMcp;
+    if ($('cfgMcpNgrokPanel')) $('cfgMcpNgrokPanel').classList.toggle('hidden', !isMcp);
+  }
+  if ($('cfgToolEngineMode')) {
+    $('cfgToolEngineMode').onchange = async () => {
+      const m = $('cfgToolEngineMode').value;
+      syncToolEngineHint(m);
+      await persistSettingsPatch(
+        { tool_engine_mode: m },
+        m === 'mcp_connector'
+          ? 'Mode Tools MCP Konektor Resmi Gemini aktif — menyalakan gateway ngrok...'
+          : 'Mode Tools Lokal aktif'
+      );
+      if (m === 'mcp_connector') {
+        await startNgrokMcpGateway(false);
+      }
+    };
+  }
+  if ($('cfgNgrokStartBtn')) $('cfgNgrokStartBtn').onclick = () => startNgrokMcpGateway(false);
+  if ($('cfgNgrokApplyPwBtn')) $('cfgNgrokApplyPwBtn').onclick = () => startNgrokMcpGateway(false);
+  if ($('cfgNgrokSwitchPortBtn')) $('cfgNgrokSwitchPortBtn').onclick = () => startNgrokMcpGateway(true);
+  if ($('cfgNgrokStopBtn')) {
+    $('cfgNgrokStopBtn').onclick = async () => {
+      const r = await api('/api/omni/raw/tunnel/stop', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ teardown_tailscale: false }),
+      });
+      if (r.ok && r.data) renderNgrokGatewayUi(r.data);
+      showToast('Gateway Ngrok MCP dihentikan');
+    };
+  }
+  if ($('cfgNgrokCopyBtn')) {
+    $('cfgNgrokCopyBtn').onclick = async () => {
+      const url = ($('cfgNgrokUrlOutput') && $('cfgNgrokUrlOutput').value) || '';
+      if (!url) return showToast('Link ngrok belum tersedia', true);
+      try {
+        await navigator.clipboard.writeText(url);
+        showToast('Link Ngrok MCP disalin');
+      } catch (_) {
+        $('cfgNgrokUrlOutput').select();
+        document.execCommand('copy');
+        showToast('Link Ngrok MCP disalin');
+      }
+    };
+  }
   if ($('cfgPermMode')) $('cfgPermMode').onchange = () => persistSettingsPatch({ tool_permission_mode: $('cfgPermMode').value }, 'Policy tool diperbarui');
   if ($('settingsOpenSystemBtn')) {
     $('settingsOpenSystemBtn').onclick = () => { closeSettingsModal(); openSystemModal('overview'); };
@@ -7978,6 +8151,7 @@
     $('locksList').innerHTML = locks.length ? locks.map(([p, info]) => `
       <div class="item-row"><div class="item-main"><div class="item-title mono" style="font-size:11px;">🔒 ${esc(p)}</div><div class="item-sub">${esc(info.owner || '')}</div></div></div>
     `).join('') : '<div class="empty-state" style="padding:10px;">No locks held</div>';
+    if (state.wbTab === 'tasks') loadTasks();
   }
   $('spawnWorkerToggleBtn').onclick = () => $('spawnWorkerForm').classList.toggle('hidden');
   $('spawnWorkerForm').onsubmit = async (e) => {

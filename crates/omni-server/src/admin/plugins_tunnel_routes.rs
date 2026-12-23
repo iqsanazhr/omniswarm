@@ -33,6 +33,8 @@ pub(super) async fn api_tunnel_start(
         return r;
     }
     let mut cfg = state.config_snapshot();
+    let mut ngrok_password: Option<String> = None;
+    let mut restart_existing_ngrok = false;
     if let Some(Json(v)) = body {
         if let Some(m) = v.get("mode").and_then(Value::as_str) {
             cfg.tunnel.mode = m.to_owned();
@@ -45,6 +47,12 @@ pub(super) async fn api_tunnel_start(
         }
         if let Some(f) = v.get("force_overwrite").and_then(Value::as_bool) {
             cfg.tunnel.force_overwrite = f;
+        }
+        if let Some(pw) = v.get("password").and_then(Value::as_str) {
+            ngrok_password = Some(pw.to_owned());
+        }
+        if let Some(r) = v.get("restart_existing_ngrok").and_then(Value::as_bool) {
+            restart_existing_ngrok = r;
         }
     }
     cfg.tunnel.target_port = cfg.server.port;
@@ -69,11 +77,26 @@ pub(super) async fn api_tunnel_start(
     );
     *state.config_write() = cfg.clone();
 
-    let mcp_tok = state.mcp_token_value();
-    let st = state
-        .tunnel
-        .start(&cfg.tunnel, cfg.server.port, &mcp_tok, &state.base_dir)
-        .await;
+    let st = if cfg.tunnel.mode.eq_ignore_ascii_case("ngrok") {
+        state
+            .tunnel
+            .start_ngrok(
+                &cfg.tunnel.expose,
+                cfg.tunnel.https_port,
+                cfg.server.port,
+                &state.base_dir,
+                ngrok_password.as_deref(),
+                true,
+                restart_existing_ngrok,
+            )
+            .await
+    } else {
+        let mcp_tok = state.mcp_token_value();
+        state
+            .tunnel
+            .start(&cfg.tunnel, cfg.server.port, &mcp_tok, &state.base_dir)
+            .await
+    };
     Json(st).into_response()
 }
 

@@ -183,19 +183,20 @@ fn load_workspace_rules_snippet(workspace_root: &str) -> String {
     format!("\n\nWORKSPACE RULES (AUTO-LOADED):\n{}", trunc_chars(&joined, 3800))
 }
 
-fn build_system_prompt(
+pub(crate) fn build_system_prompt(
     swarm_id: &str,
     name: &str,
     role: &str,
     workspace_root: &str,
     peers: &[String],
+    tool_engine_mode: &str,
 ) -> String {
     let ws_note = if !workspace_root.trim().is_empty() {
         format!(
             "\nWorkspace root (isolated): {workspace_root}\nAlways keep file operations and commands scoped to this directory."
         )
     } else {
-        "\nNo workspace restriction is active; you can inspect local paths using the provided local tools."
+        "\nNo workspace restriction is active; you can inspect local paths using the provided tools."
             .to_owned()
     };
     let peer_list: Vec<String> = peers
@@ -213,6 +214,24 @@ fn build_system_prompt(
     };
     let ws_rules = load_workspace_rules_snippet(workspace_root);
     let is_coord = role.eq_ignore_ascii_case("coordinator") || name.eq_ignore_ascii_case("coordinator");
+
+    if tool_engine_mode.eq_ignore_ascii_case("mcp_connector") {
+        let role_note = if is_coord {
+            "As coordinator, break complex work into clear steps, verify outputs with real MCP tools, and delegate via `agy_swarm_*` when parallel specialists help."
+        } else {
+            "As a specialist worker, execute your assigned deliverable end-to-end using your native MCP connector tools and verify the actual result before reporting back."
+        };
+        return format!(
+            "You are agent '{name}' (role: {role}) operating inside OmniSwarm (swarm '{swarm_id}') in Official Gemini MCP Connector Mode.{ws_note}{peers_note}{ws_rules}\n\
+            Tool Execution Protocol (Official Gemini MCP Connector):\n\
+            1. Use ONLY your native attached Gemini MCP connector tools (`agy_run_command`, `agy_read_file`, `agy_write_file`, `agy_edit_file`, `agy_list_dir`, `agy_grep_search`, `agy_mcp_call_tool`, `agy_swarm_post`, `agy_swarm_create`, `agy_swarm_status`, etc.) via Gemini's native function-calling interface.\n\
+            2. NEVER output raw `<omni_call_...>` XML tags or ` ```tool_call ` markdown blocks — invoke the native MCP tools directly.\n\
+            3. When the user asks to create/edit/inspect files, folders, screenshots, or run commands on their PC, call the corresponding native `agy_*` MCP tool immediately.\n\
+            4. {role_note}\n\
+            5. Keep final responses concise, accurate, and grounded in real tool outputs."
+        );
+    }
+
     let task_guideline = if is_coord {
         "4. Task Checklists (Per-Agent): maintain YOUR OWN checklist via `swarm_task`, AND whenever you delegate work with `swarm_spawn`, pass a concrete `tasks` list (2-5 items) for that sub-agent so every worker has its own visible task progress."
     } else {
@@ -2244,16 +2263,40 @@ pub async fn run_worker_turn(
         .map(|m| m.keys().cloned().collect())
         .unwrap_or_default();
 
+    let settings = read_settings(&state.settings_path);
+    let tool_engine_mode = settings
+        .get("tool_engine_mode")
+        .and_then(|v| v.as_str())
+        .unwrap_or("local")
+        .trim()
+        .to_ascii_lowercase();
+    let use_mcp_connector = tool_engine_mode == "mcp_connector";
+
     let mut messages = if reset_session {
         Vec::new()
     } else {
         load_session(&state.board, &opts.swarm_id, &nm)
     };
+    let sys_prompt = build_system_prompt(
+        &opts.swarm_id,
+        &nm,
+        &opts.role,
+        &opts.workspace_root,
+        &peers,
+        &tool_engine_mode,
+    );
     if messages.is_empty() {
         messages.push(json!({
             "role": "system",
-            "content": build_system_prompt(&opts.swarm_id, &nm, &opts.role, &opts.workspace_root, &peers),
+            "content": sys_prompt,
         }));
+    } else if messages[0].get("role").and_then(|v| v.as_str()) == Some("system") {
+        // Keep system prompt synced immediately whenever the user switches between
+        // Local Tools (<omni_call>) and Official Gemini MCP Connector in Settings.
+        messages[0] = json!({
+            "role": "system",
+            "content": sys_prompt,
+        });
     }
 
     // Attach pending pasted images if present
@@ -2289,7 +2332,7 @@ pub async fn run_worker_turn(
     let mut canned_retried = false;
     let mut empty_retried = false;
     let mut manual_tasks_updated = false;
-    let mut force_tool_choice = prompt_implies_local_tool_action(&opts.prompt);
+    let mut force_tool_choice = !use_mcp_connector && prompt_implies_local_tool_action(&opts.prompt);
     let mut final_text = String::new();
     let mut steps_run = 0usize;
 
@@ -2308,7 +2351,6 @@ pub async fn run_worker_turn(
         },
     );
 
-    let settings = read_settings(&state.settings_path);
     let step_delay = settings
         .get("step_delay_sec")
         .and_then(|v| v.as_f64())
@@ -2348,14 +2390,24 @@ pub async fn run_worker_turn(
                 remote_conv_id.clear();
             }
             let msgs_slice = send_messages;
-            let tc_mode = if force_tool_choice { "required" } else { "auto" };
-            let mut payload = json!({
-                "model": try_model,
-                "messages": msgs_slice,
-                "tools": tools,
-                "tool_choice": tc_mode,
-                "stream": true,
-            });
+            let mut payload = if use_mcp_connector {
+                // Official Gemini MCP Connector mode: send clean conversation without <omni_call>
+                // XML tool schema wrapper so Gemini invokes its native attached MCP connector directly.
+                json!({
+                    "model": try_model,
+                    "messages": msgs_slice,
+                    "stream": true,
+                })
+            } else {
+                let tc_mode = if force_tool_choice { "required" } else { "auto" };
+                json!({
+                    "model": try_model,
+                    "messages": msgs_slice,
+                    "tools": tools,
+                    "tool_choice": tc_mode,
+                    "stream": true,
+                })
+            };
             if !opts.thinking_level.is_empty()
                 && let Some(o) = payload.as_object_mut()
             {
@@ -2459,7 +2511,11 @@ pub async fn run_worker_turn(
                 );
                 continue;
             }
-            if !refusal_retried && step < max_steps && looks_like_false_local_refusal(&out.content) {
+            if !use_mcp_connector
+                && !refusal_retried
+                && step < max_steps
+                && looks_like_false_local_refusal(&out.content)
+            {
                 refusal_retried = true;
                 force_tool_choice = true;
                 messages.pop();

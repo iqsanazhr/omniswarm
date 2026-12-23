@@ -1,7 +1,7 @@
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::{OnceLock, RwLock};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use omni_core::config::TunnelConfig;
@@ -28,6 +28,8 @@ pub struct TunnelStatus {
     pub error: Option<String>,
     pub tailscale_available: bool,
     pub cloudflared_available: bool,
+    pub ngrok_available: bool,
+    pub auth_required: bool,
     pub tailscale_dns: Option<String>,
 }
 
@@ -35,6 +37,8 @@ pub struct TunnelManager {
     status: RwLock<TunnelStatus>,
     cf_child: Mutex<Option<Child>>,
     last_activity_epoch: AtomicU64,
+    mcp_open_no_auth: AtomicBool,
+    mcp_custom_password: RwLock<Option<String>>,
 }
 
 fn unix_now_u64() -> u64 {
@@ -69,6 +73,30 @@ pub fn find_cloudflared_bin() -> Option<PathBuf> {
         for raw in &[
             r"C:\Program Files (x86)\cloudflared\cloudflared.exe",
             r"C:\Program Files\cloudflared\cloudflared.exe",
+        ] {
+            let p = PathBuf::from(raw);
+            if p.is_file() {
+                return Some(p);
+            }
+        }
+        None
+    })
+}
+
+pub fn find_ngrok_bin() -> Option<PathBuf> {
+    find_in_path(&["ngrok.exe", "ngrok"]).or_else(|| {
+        if let Ok(local_app) = std::env::var("LOCALAPPDATA") {
+            let p = PathBuf::from(local_app)
+                .join("Microsoft")
+                .join("WindowsApps")
+                .join("ngrok.exe");
+            if p.is_file() {
+                return Some(p);
+            }
+        }
+        for raw in &[
+            r"C:\Program Files\ngrok\ngrok.exe",
+            r"C:\ngrok\ngrok.exe",
         ] {
             let p = PathBuf::from(raw);
             if p.is_file() {
@@ -165,11 +193,39 @@ impl TunnelManager {
                 error: None,
                 tailscale_available: find_tailscale_bin().is_some(),
                 cloudflared_available: find_cloudflared_bin().is_some(),
+                ngrok_available: find_ngrok_bin().is_some(),
+                auth_required: true,
                 tailscale_dns: None,
             }),
             cf_child: Mutex::new(None),
             last_activity_epoch: AtomicU64::new(unix_now_u64()),
+            mcp_open_no_auth: AtomicBool::new(false),
+            mcp_custom_password: RwLock::new(None),
         }
+    }
+
+    pub fn set_mcp_connector_auth(&self, password: Option<String>, open_no_auth: bool) {
+        let clean = password
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty());
+        let no_auth = open_no_auth && clean.is_none();
+        self.mcp_open_no_auth.store(no_auth, Ordering::Relaxed);
+        if let Ok(mut g) = self.mcp_custom_password.write() {
+            *g = clean;
+        }
+        let mut st = self.write_status();
+        st.auth_required = !no_auth;
+    }
+
+    pub fn is_mcp_open_no_auth(&self) -> bool {
+        self.mcp_open_no_auth.load(Ordering::Relaxed)
+    }
+
+    pub fn custom_mcp_password(&self) -> Option<String> {
+        self.mcp_custom_password
+            .read()
+            .ok()
+            .and_then(|g| g.clone())
     }
 
     pub fn touch_activity(&self) {
@@ -190,6 +246,8 @@ impl TunnelManager {
         let mut s = self.read_status().clone();
         s.tailscale_available = find_tailscale_bin().is_some();
         s.cloudflared_available = find_cloudflared_bin().is_some();
+        s.ngrok_available = find_ngrok_bin().is_some();
+        s.auth_required = !self.is_mcp_open_no_auth();
         s
     }
 
@@ -236,6 +294,7 @@ impl TunnelManager {
         let https_port = tunnel_cfg.https_port;
 
         if mode == "none" {
+            self.set_mcp_connector_auth(None, false);
             let st = TunnelStatus {
                 mode,
                 expose,
@@ -249,6 +308,8 @@ impl TunnelManager {
                 error: None,
                 tailscale_available: find_tailscale_bin().is_some(),
                 cloudflared_available: find_cloudflared_bin().is_some(),
+                ngrok_available: find_ngrok_bin().is_some(),
+                auth_required: true,
                 tailscale_dns: None,
             };
             *self.write_status() = st.clone();
@@ -256,14 +317,22 @@ impl TunnelManager {
         }
 
         if mode == "tailscale" {
+            self.set_mcp_connector_auth(None, false);
             return self
                 .start_tailscale(&expose, https_port, mcp_port, tunnel_cfg.force_overwrite, mcp_token, data_dir)
                 .await;
         }
 
         if mode == "cloudflare" {
+            self.set_mcp_connector_auth(None, false);
             return self
                 .start_cloudflare(&expose, https_port, mcp_port, mcp_token, data_dir)
+                .await;
+        }
+
+        if mode == "ngrok" {
+            return self
+                .start_ngrok(&expose, https_port, mcp_port, data_dir, None, true, false)
                 .await;
         }
 
@@ -277,9 +346,11 @@ impl TunnelManager {
             mcp_url: None,
             sse_url: None,
             health_url: None,
-            error: Some("Unsupported tunnel.mode (use 'tailscale', 'cloudflare', or 'none')".to_owned()),
+            error: Some("Unsupported tunnel.mode (use 'tailscale', 'cloudflare', 'ngrok', or 'none')".to_owned()),
             tailscale_available: find_tailscale_bin().is_some(),
             cloudflared_available: find_cloudflared_bin().is_some(),
+            ngrok_available: find_ngrok_bin().is_some(),
+            auth_required: true,
             tailscale_dns: None,
         };
         *self.write_status() = st.clone();
@@ -308,6 +379,8 @@ impl TunnelManager {
             error: None,
             tailscale_available: false,
             cloudflared_available: find_cloudflared_bin().is_some(),
+            ngrok_available: find_ngrok_bin().is_some(),
+            auth_required: true,
             tailscale_dns: None,
         };
 
@@ -436,6 +509,8 @@ impl TunnelManager {
             error: None,
             tailscale_available: find_tailscale_bin().is_some(),
             cloudflared_available: false,
+            ngrok_available: find_ngrok_bin().is_some(),
+            auth_required: true,
             tailscale_dns: None,
         };
 
@@ -530,12 +605,221 @@ impl TunnelManager {
         st
     }
 
-    pub async fn stop(&self, teardown_tailscale: bool) -> TunnelStatus {
+    pub async fn start_ngrok(
+        &self,
+        expose: &str,
+        https_port: u16,
+        mcp_port: u16,
+        data_dir: &Path,
+        password: Option<&str>,
+        allow_no_auth: bool,
+        restart_existing_ngrok: bool,
+    ) -> TunnelStatus {
+        self.touch_activity();
         {
             let mut cg = self.cf_child.lock().await;
             if let Some(mut ch) = cg.take() {
                 let _ = ch.kill().await;
             }
+        }
+
+        let clean_pw = password
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty());
+        let open_no_auth = allow_no_auth && clean_pw.is_none();
+        self.set_mcp_connector_auth(clean_pw.clone(), open_no_auth);
+
+        let mut st = TunnelStatus {
+            mode: "ngrok".to_owned(),
+            expose: expose.to_owned(),
+            https_port,
+            target_port: mcp_port,
+            active: false,
+            public_url: None,
+            mcp_url: None,
+            sse_url: None,
+            health_url: None,
+            error: None,
+            tailscale_available: find_tailscale_bin().is_some(),
+            cloudflared_available: find_cloudflared_bin().is_some(),
+            ngrok_available: find_ngrok_bin().is_some(),
+            auth_required: !open_no_auth,
+            tailscale_dns: None,
+        };
+
+        let http = reqwest::Client::builder()
+            .timeout(Duration::from_secs(3))
+            .build()
+            .unwrap_or_default();
+
+        let extract_ngrok_url_for_port = |tunnels_json: &Value, port: u16| -> Option<String> {
+            let arr = tunnels_json.get("tunnels").and_then(|v| v.as_array())?;
+            let port_suffix = format!(":{port}");
+            for t in arr {
+                let proto = t.get("proto").and_then(|v| v.as_str()).unwrap_or("");
+                let addr = t
+                    .pointer("/config/addr")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("");
+                let pub_u = t.get("public_url").and_then(|v| v.as_str()).unwrap_or("");
+                if proto == "https"
+                    && pub_u.starts_with("https://")
+                    && (addr.ends_with(&port_suffix) || addr == port.to_string())
+                {
+                    return Some(pub_u.to_owned());
+                }
+            }
+            None
+        };
+
+        if restart_existing_ngrok {
+            #[cfg(windows)]
+            {
+                let mut kill_cmd = Command::new("taskkill");
+                kill_cmd
+                    .args(["/IM", "ngrok.exe", "/F"])
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null());
+                kill_cmd.creation_flags(0x0800_0000);
+                let _ = kill_cmd.status().await;
+                tokio::time::sleep(Duration::from_millis(600)).await;
+            }
+        }
+
+        // 1. Check if ngrok agent API (:4040) is already running
+        let mut found_url: Option<String> = None;
+        let mut other_ngrok_addr: Option<String> = None;
+        if let Ok(resp) = http.get("http://127.0.0.1:4040/api/tunnels").send().await
+            && resp.status().is_success()
+            && let Ok(val) = resp.json::<Value>().await
+        {
+            if let Some(u) = extract_ngrok_url_for_port(&val, mcp_port) {
+                found_url = Some(u);
+            } else {
+                other_ngrok_addr = val
+                    .get("tunnels")
+                    .and_then(|v| v.as_array())
+                    .and_then(|a| a.first())
+                    .and_then(|t| t.pointer("/config/addr").and_then(|v| v.as_str()))
+                    .map(|s| s.to_owned());
+                let create_body = serde_json::json!({
+                    "name": "omniswarm-mcp",
+                    "proto": "http",
+                    "addr": format!("http://127.0.0.1:{mcp_port}")
+                });
+                if let Ok(cr) = http
+                    .post("http://127.0.0.1:4040/api/tunnels")
+                    .json(&create_body)
+                    .send()
+                    .await
+                    && cr.status().is_success()
+                    && let Ok(cv) = cr.json::<Value>().await
+                    && let Some(pu) = cv.get("public_url").and_then(|v| v.as_str())
+                    && pu.starts_with("https://")
+                {
+                    found_url = Some(pu.to_owned());
+                }
+            }
+        }
+
+        // 2. If no tunnel found yet and no conflicting agent, spawn ngrok http 127.0.0.1:<mcp_port>
+        if found_url.is_none() && other_ngrok_addr.is_none() {
+            let Some(ngrok_bin) = find_ngrok_bin() else {
+                st.error = Some(
+                    "ngrok CLI tidak ditemukan. Install ngrok (winget install ngrok.ngrok) lalu jalankan `ngrok config add-authtoken <token>`."
+                        .to_owned(),
+                );
+                *self.write_status() = st.clone();
+                return st;
+            };
+            let target = format!("http://127.0.0.1:{mcp_port}");
+            let mut cmd = Command::new(&ngrok_bin);
+            cmd.args(["http", &target, "--log=stdout"])
+                .stdin(Stdio::null())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped());
+            #[cfg(windows)]
+            cmd.creation_flags(0x0800_0000);
+
+            match cmd.spawn() {
+                Ok(mut child) => {
+                    let mut spawned_err: Option<String> = None;
+                    for _ in 0..30 {
+                        tokio::time::sleep(Duration::from_millis(500)).await;
+                        if let Ok(resp) = http.get("http://127.0.0.1:4040/api/tunnels").send().await
+                            && resp.status().is_success()
+                            && let Ok(val) = resp.json::<Value>().await
+                            && let Some(u) = extract_ngrok_url_for_port(&val, mcp_port)
+                        {
+                            found_url = Some(u);
+                            break;
+                        }
+                        if let Ok(Some(exit)) = child.try_wait() {
+                            spawned_err = Some(format!(
+                                "ngrok berhenti lebih awal (exit {}). Pastikan authtoken ngrok sudah terpasang dan tidak ada sesi ngrok lain aktif.",
+                                exit.code().unwrap_or(-1)
+                            ));
+                            break;
+                        }
+                    }
+                    if found_url.is_some() {
+                        *self.cf_child.lock().await = Some(child);
+                    } else {
+                        let _ = child.kill().await;
+                        st.error = spawned_err.or_else(|| {
+                            Some("Timeout menunggu link HTTPS ngrok (15 dtk).".to_owned())
+                        });
+                    }
+                }
+                Err(e) => {
+                    st.error = Some(format!("Gagal menjalankan ngrok: {e}"));
+                }
+            }
+        } else if found_url.is_none()
+            && let Some(existing_addr) = other_ngrok_addr
+        {
+            st.error = Some(format!(
+                "Sesi ngrok lain sedang aktif meneruskan {existing_addr} (batas 1 tunnel pada paket free). Klik 'Alihkan Ngrok ke Port {mcp_port}' untuk memindahkan tunnel ke MCP OmniSwarm."
+            ));
+        }
+
+        if let Some(pub_url) = found_url {
+            let base = pub_url.trim_end_matches('/');
+            let mcp_url = format!("{base}/mcp");
+            let sse_url = format!("{base}/sse");
+            let health_url = format!("{base}/health");
+            write_public_url_file(data_dir, &mcp_url);
+            st.active = true;
+            st.public_url = Some(pub_url);
+            st.mcp_url = Some(mcp_url);
+            st.sse_url = Some(sse_url);
+            st.health_url = Some(health_url);
+            st.error = None;
+        }
+
+        *self.write_status() = st.clone();
+        st
+    }
+
+    pub async fn stop(&self, teardown_tailscale: bool) -> TunnelStatus {
+        self.set_mcp_connector_auth(None, false);
+        {
+            let mut cg = self.cf_child.lock().await;
+            if let Some(mut ch) = cg.take() {
+                let _ = ch.kill().await;
+            }
+        }
+        let cur_mode = self.read_status().mode.clone();
+        if cur_mode == "ngrok" {
+            let http = reqwest::Client::builder()
+                .timeout(Duration::from_secs(2))
+                .build()
+                .unwrap_or_default();
+            let _ = http
+                .delete("http://127.0.0.1:4040/api/tunnels/omniswarm-mcp")
+                .send()
+                .await;
         }
 
         let cur = self.read_status().clone();

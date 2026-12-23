@@ -359,7 +359,7 @@ fn guard_and_authenticate(
     };
 
     let expected = state.mcp_token_value();
-    if expected.is_empty() {
+    if state.tunnel.is_mcp_open_no_auth() || expected.is_empty() {
         state.tunnel.touch_activity();
         return AuthDecision::Allowed {
             scope: McpTokenScope::Full,
@@ -367,47 +367,92 @@ fn guard_and_authenticate(
         };
     }
 
+    let custom_pw = state.tunnel.custom_mcp_password();
+    let check_custom = |cand: &str| -> bool {
+        custom_pw
+            .as_deref()
+            .is_some_and(|pw| !pw.is_empty() && constant_time_eq(pw, cand.trim()))
+    };
+
     let allow_legacy_query_master = state
         .config_snapshot()
         .server
         .mcp_allow_legacy_query_master_token;
 
     // 1. Path token (/{token}/mcp, /{token}/sse)
-    if let Some(pt) = path_tok
-        && let Some(scope) = verify_candidate_token(&expected, pt, true, &client_ip)
-    {
-        state.tunnel.touch_activity();
-        return AuthDecision::Allowed { scope, origin };
+    if let Some(pt) = path_tok {
+        if check_custom(pt) {
+            state.tunnel.touch_activity();
+            return AuthDecision::Allowed {
+                scope: McpTokenScope::Full,
+                origin,
+            };
+        }
+        if let Some(scope) = verify_candidate_token(&expected, pt, true, &client_ip) {
+            state.tunnel.touch_activity();
+            return AuthDecision::Allowed { scope, origin };
+        }
     }
     // 2. Authorization: Bearer <token>
     if let Some(auth) = headers.get("authorization").and_then(|v| v.to_str().ok())
         && let Some(tok) = auth.strip_prefix("Bearer ")
-        && let Some(scope) = verify_candidate_token(&expected, tok, true, &client_ip)
     {
-        state.tunnel.touch_activity();
-        return AuthDecision::Allowed { scope, origin };
+        if check_custom(tok) {
+            state.tunnel.touch_activity();
+            return AuthDecision::Allowed {
+                scope: McpTokenScope::Full,
+                origin,
+            };
+        }
+        if let Some(scope) = verify_candidate_token(&expected, tok, true, &client_ip) {
+            state.tunnel.touch_activity();
+            return AuthDecision::Allowed { scope, origin };
+        }
     }
     // 3. X-Api-Key: <token>
-    if let Some(x) = headers.get("x-api-key").and_then(|v| v.to_str().ok())
-        && let Some(scope) = verify_candidate_token(&expected, x, true, &client_ip)
-    {
-        state.tunnel.touch_activity();
-        return AuthDecision::Allowed { scope, origin };
+    if let Some(x) = headers.get("x-api-key").and_then(|v| v.to_str().ok()) {
+        if check_custom(x) {
+            state.tunnel.touch_activity();
+            return AuthDecision::Allowed {
+                scope: McpTokenScope::Full,
+                origin,
+            };
+        }
+        if let Some(scope) = verify_candidate_token(&expected, x, true, &client_ip) {
+            state.tunnel.touch_activity();
+            return AuthDecision::Allowed { scope, origin };
+        }
     }
-    // 4. Query string (?token= / ?access_token=): omni1. TTL tokens only by default (FR-4.2)
-    if let Some(ref qt) = q.token
-        && let Some(scope) =
+    // 4. Query string (?token= / ?access_token=): custom password or omni1. TTL tokens (FR-4.2)
+    if let Some(ref qt) = q.token {
+        if check_custom(qt) {
+            state.tunnel.touch_activity();
+            return AuthDecision::Allowed {
+                scope: McpTokenScope::Full,
+                origin,
+            };
+        }
+        if let Some(scope) =
             verify_candidate_token(&expected, qt, allow_legacy_query_master, &client_ip)
-    {
-        state.tunnel.touch_activity();
-        return AuthDecision::Allowed { scope, origin };
+        {
+            state.tunnel.touch_activity();
+            return AuthDecision::Allowed { scope, origin };
+        }
     }
-    if let Some(ref at) = q.access_token
-        && let Some(scope) =
+    if let Some(ref at) = q.access_token {
+        if check_custom(at) {
+            state.tunnel.touch_activity();
+            return AuthDecision::Allowed {
+                scope: McpTokenScope::Full,
+                origin,
+            };
+        }
+        if let Some(scope) =
             verify_candidate_token(&expected, at, allow_legacy_query_master, &client_ip)
-    {
-        state.tunnel.touch_activity();
-        return AuthDecision::Allowed { scope, origin };
+        {
+            state.tunnel.touch_activity();
+            return AuthDecision::Allowed { scope, origin };
+        }
     }
 
     state.fail2ban.record_failure(&client_ip);
@@ -416,17 +461,23 @@ fn guard_and_authenticate(
 
 fn has_valid_health_auth(state: &AppState, headers: &HeaderMap, client_ip: &str) -> bool {
     let expected = state.mcp_token_value();
-    if expected.is_empty() {
+    if state.tunnel.is_mcp_open_no_auth() || expected.is_empty() {
         return true;
     }
+    let custom_pw = state.tunnel.custom_mcp_password();
+    let check_custom = |cand: &str| -> bool {
+        custom_pw
+            .as_deref()
+            .is_some_and(|pw| !pw.is_empty() && constant_time_eq(pw, cand.trim()))
+    };
     if let Some(auth) = headers.get("authorization").and_then(|v| v.to_str().ok())
         && let Some(tok) = auth.strip_prefix("Bearer ")
-        && verify_candidate_token(&expected, tok, true, client_ip).is_some()
+        && (check_custom(tok) || verify_candidate_token(&expected, tok, true, client_ip).is_some())
     {
         return true;
     }
     if let Some(x) = headers.get("x-api-key").and_then(|v| v.to_str().ok())
-        && verify_candidate_token(&expected, x, true, client_ip).is_some()
+        && (check_custom(x) || verify_candidate_token(&expected, x, true, client_ip).is_some())
     {
         return true;
     }

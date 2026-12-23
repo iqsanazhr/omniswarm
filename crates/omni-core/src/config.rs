@@ -18,7 +18,7 @@ pub enum ConfigError {
     InvalidHttpsPort(u16),
     #[error("tunnel.expose must be 'private' or 'public', got '{0}'")]
     InvalidTunnelExpose(String),
-    #[error("tunnel.mode must be 'tailscale', 'cloudflare', or 'none', got '{0}'")]
+    #[error("tunnel.mode must be 'tailscale', 'cloudflare', 'ngrok', or 'none', got '{0}'")]
     InvalidTunnelMode(String),
     #[error("server.mcp_exposure_mode must be 'compact', 'curated', or 'full', got '{0}'")]
     InvalidMcpExposureMode(String),
@@ -401,7 +401,7 @@ impl OmniConfig {
         }
         if !matches!(
             self.tunnel.mode.as_str(),
-            "tailscale" | "cloudflare" | "none"
+            "tailscale" | "cloudflare" | "ngrok" | "none"
         ) {
             return Err(ConfigError::InvalidTunnelMode(self.tunnel.mode.clone()));
         }
