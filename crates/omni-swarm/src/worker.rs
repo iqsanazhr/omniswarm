@@ -1654,7 +1654,9 @@ async fn http_sse_chat(
                 && !ct.is_empty()
             {
                 content.push_str(ct);
-                if last_flush.elapsed() >= Duration::from_millis(180) {
+                if last_flush.elapsed() >= Duration::from_millis(180)
+                    && !should_suppress_streaming_preview(&content)
+                {
                     last_flush = Instant::now();
                     state.board.push_worker_activity(
                         swarm_id,
@@ -1716,6 +1718,49 @@ async fn http_sse_chat(
         conversation_id: conv_id,
         error: stream_error,
     }
+}
+
+pub(crate) fn should_suppress_streaming_preview(text: &str) -> bool {
+    let trimmed = text.trim_start();
+    if trimmed.is_empty() {
+        return true;
+    }
+    if looks_like_canned_gemini_error(trimmed) || looks_like_false_local_refusal(trimmed) {
+        return true;
+    }
+    let low = trimmed.to_ascii_lowercase();
+    // Hold only while the opening prefix (< 96 chars) could still turn into a false local-access
+    // refusal or canned Gemini error; normal prose streams immediately with 0ms delay.
+    if low.len() > 96 {
+        return false;
+    }
+    const GUARD_PREFIXES: &[&str] = &[
+        "maaf, saya tidak",
+        "maaf saya tidak",
+        "mohon maaf, saya tidak",
+        "mohon maaf saya tidak",
+        "saya tidak memiliki akses",
+        "saya tidak punya akses",
+        "saya tidak dapat mengakses",
+        "saya tidak bisa mengakses",
+        "saya tidak bisa membuat",
+        "saya tidak dapat membuat",
+        "i don't have access",
+        "i do not have access",
+        "i don't have direct",
+        "i don't have local",
+        "i cannot access",
+        "i can't access",
+        "i'm sorry, i don't",
+        "i'm sorry, i cannot",
+        "i seem to be encountering an error",
+        "i'm having a hard time fulfilling",
+        "i encountered an error",
+        "something went wrong",
+    ];
+    GUARD_PREFIXES
+        .iter()
+        .any(|p| p.starts_with(&low) || low.starts_with(p))
 }
 
 fn looks_like_canned_gemini_error(text: &str) -> bool {
@@ -2034,6 +2079,19 @@ pub async fn run_worker_turn(
                 messages.pop();
                 session_id = format!("swarm:{}:{}:r{}", opts.swarm_id, nm, now_unix_f64() as u64);
                 remote_conv_id.clear();
+                state.board.push_worker_activity(
+                    &opts.swarm_id,
+                    &nm,
+                    ActivityUpdate {
+                        kind: "waiting_upstream".to_owned(),
+                        phase: "waiting_upstream".to_owned(),
+                        label: "Menghubungkan ulang sesi...".to_owned(),
+                        status: "running".to_owned(),
+                        step_id: format!("retry-{step}"),
+                        streaming_text: Some(String::new()),
+                        ..Default::default()
+                    },
+                );
                 continue;
             }
             if !refusal_retried && step < max_steps && looks_like_false_local_refusal(&out.content) {
@@ -2042,6 +2100,19 @@ pub async fn run_worker_turn(
                 messages.pop();
                 session_id = format!("swarm:{}:{}:t{}", opts.swarm_id, nm, now_unix_f64() as u64);
                 remote_conv_id.clear();
+                state.board.push_worker_activity(
+                    &opts.swarm_id,
+                    &nm,
+                    ActivityUpdate {
+                        kind: "thinking".to_owned(),
+                        phase: "thinking".to_owned(),
+                        label: "Menyiapkan eksekusi tool lokal...".to_owned(),
+                        status: "running".to_owned(),
+                        step_id: format!("tool-prep-{step}"),
+                        streaming_text: Some(String::new()),
+                        ..Default::default()
+                    },
+                );
                 messages.push(json!({
                     "role": "user",
                     "content": format!(

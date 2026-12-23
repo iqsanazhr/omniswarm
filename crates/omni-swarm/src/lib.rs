@@ -381,4 +381,24 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(&tmp);
     }
+
+    #[test]
+    fn streaming_preview_suppresses_refusal_and_passes_normal_prose() {
+        assert!(worker::should_suppress_streaming_preview("Maaf, saya tidak"));
+        assert!(worker::should_suppress_streaming_preview(
+            "Saya tidak memiliki akses langsung ke sistem file lokal Anda."
+        ));
+        assert!(worker::should_suppress_streaming_preview(
+            "I don't have access to a local desktop client"
+        ));
+        assert!(worker::should_suppress_streaming_preview(
+            "I seem to be encountering an error."
+        ));
+        assert!(!worker::should_suppress_streaming_preview(
+            "Halo! Ada yang bisa saya bantu hari ini?"
+        ));
+        assert!(!worker::should_suppress_streaming_preview(
+            "Folder `D:\\testwarm` berhasil dibuat."
+        ));
+    }
 }
