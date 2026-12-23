@@ -1132,6 +1132,34 @@ fn find_omni_call_open_tag(s: &str) -> Option<(usize, usize, String)> {
     None
 }
 
+fn strip_dangling_omni_call_tags(s: &str) -> String {
+    let mut out = s.to_owned();
+    // Strip any dangling/truncated `<omni_call_...` without a closing `>` (e.g. `<omni_call_4c3e1` at EOF)
+    while let Some(pos) = out.find("<omni_call_") {
+        if let Some(gt_rel) = out[pos..].find('>') {
+            let after_gt = pos + gt_rel + 1;
+            if out[after_gt..].trim().is_empty() {
+                out.truncate(pos);
+                break;
+            }
+            out.replace_range(pos..after_gt, "");
+        } else {
+            out.truncate(pos);
+            break;
+        }
+    }
+    // Strip any orphan `</omni_call_...>` closing tags
+    while let Some(pos) = out.find("</omni_call_") {
+        if let Some(gt_rel) = out[pos..].find('>') {
+            out.replace_range(pos..pos + gt_rel + 1, "");
+        } else {
+            out.truncate(pos);
+            break;
+        }
+    }
+    out
+}
+
 pub fn parse_nonce_tool_calls(text: &str, nonce: &str) -> (String, Vec<ToolCall>) {
     let stripped = strip_builtin_code_exec_tail(text);
     if nonce.trim().is_empty() && !stripped.contains("<omni_call_") {
@@ -1187,6 +1215,7 @@ pub fn parse_nonce_tool_calls(text: &str, nonce: &str) -> (String, Vec<ToolCall>
     }
 
     clean.push_str(&stripped[cursor..]);
+    let clean = strip_dangling_omni_call_tags(&clean);
     let trimmed_clean = clean.trim().to_owned();
     if calls.is_empty() {
         // Fallback if upstream emitted legacy fenced tool_call despite nonce instruction
@@ -1747,6 +1776,23 @@ mod tests {
         assert_eq!(
             delinkify_markdown_urls("See [Google Docs](https://google.com) for info"),
             "See [Google Docs](https://google.com) for info"
+        );
+    }
+
+    #[test]
+    fn test_truncated_omni_call_tag_never_leaks_on_finish() {
+        let mut parser = NonceStreamingToolParser::new("deadbeef");
+        let (p1, c1) = parser.push("Halo dunia\n<omni_call_4c3e1");
+        let (p2, c2) = parser.finish();
+        assert_eq!(format!("{p1}{p2}").trim(), "Halo dunia");
+        assert!(c1.is_empty() && c2.is_empty());
+
+        let mut parser2 = NonceStreamingToolParser::new("4c3e1a");
+        let (q1, _) = parser2.push("<omni_call_4c3e1");
+        let (q2, _) = parser2.finish();
+        assert!(
+            format!("{q1}{q2}").trim().is_empty(),
+            "truncated <omni_call_ tag must never leak into chat UI"
         );
     }
 }

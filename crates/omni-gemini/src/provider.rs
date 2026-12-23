@@ -714,6 +714,7 @@ impl GeminiWebClient {
                         .map(|v| !matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "false" | "off"))
                         .unwrap_or(true);
                     let mut wc_attempted = false;
+                    let mut wc_hit_canned = false;
                     if wc_enabled
                         && req.file_refs.is_empty()
                         && let Some(ref acc) = native_acc
@@ -895,6 +896,7 @@ impl GeminiWebClient {
                                                                 if is_canned_gemini_error(&canned_hold_buf)
                                                                     || is_canned_gemini_error(wc_parser.full_text())
                                                                 {
+                                                                    wc_hit_canned = true;
                                                                     fallback_to_streamgen = true;
                                                                     break;
                                                                 }
@@ -922,6 +924,7 @@ impl GeminiWebClient {
                                                         }
                                                         if batch.is_final && !emitted_any && !canned_hold_buf.is_empty() {
                                                             if is_canned_gemini_error(&canned_hold_buf) {
+                                                                wc_hit_canned = true;
                                                                 fallback_to_streamgen = true;
                                                                 break;
                                                             }
@@ -1037,6 +1040,30 @@ impl GeminiWebClient {
                                 }
                             }
                         }
+                    }
+
+                    // Do NOT fall back into slow 30-75s legacy StreamGenerate after a WebChannel failure/canned error
+                    // unless explicitly opted in via GEMINI_OMNI_ALLOW_STREAMGEN_FALLBACK=1.
+                    // Returning a clean transport error lets the caller/AGY retry or use fallbackModels immediately
+                    // without leaking canned refusal text or hanging on legacy StreamGenerate.
+                    let allow_streamgen_fallback = std::env::var("GEMINI_OMNI_ALLOW_STREAMGEN_FALLBACK")
+                        .map(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "on"))
+                        .unwrap_or(false);
+                    if wc_attempted && !allow_streamgen_fallback {
+                        let msg = if wc_hit_canned {
+                            format!(
+                                "Gemini WebChannel returned a canned refusal/error on '{}' (legacy StreamGenerate fallback disabled)",
+                                active_resolved.name
+                            )
+                        } else {
+                            format!(
+                                "Gemini WebChannel failed before emitting output on '{}' (legacy StreamGenerate fallback disabled)",
+                                active_resolved.name
+                            )
+                        };
+                        native.record_failure(&active_resolved.name, msg.clone());
+                        let _ = tx.send(Err(GeminiError::Transport(msg))).await;
+                        return;
                     }
 
                     let stall_timeout = if matches!(active_resolved.think_mode, 2 | 3 | 4) {
