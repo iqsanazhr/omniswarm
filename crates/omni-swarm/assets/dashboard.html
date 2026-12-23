@@ -3626,28 +3626,35 @@
             <div class="sm-row hidden" id="cfgMcpNgrokPanel" style="flex-direction:column;align-items:stretch;gap:10px;background:var(--bg-subtle, rgba(128,128,128,0.05));">
               <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;">
                 <div>
-                  <div class="sm-row-title" style="display:flex;align-items:center;gap:8px;">
-                    Gateway Ngrok MCP
-                    <span class="sys-badge" id="cfgNgrokStatusBadge">Belum aktif</span>
-                  </div>
+                  <div class="sm-row-title">Gateway Ngrok MCP</div>
                   <div class="sm-row-sub">Tempel link HTTPS di bawah ke konektor MCP resmi di akun Gemini Web.</div>
                 </div>
-                <div style="display:flex;gap:6px;">
-                  <button type="button" class="pill-btn primary" id="cfgNgrokStartBtn">Aktifkan</button>
-                  <button type="button" class="pill-btn hidden" id="cfgNgrokStopBtn">Stop</button>
+                <div style="display:flex;gap:6px;align-items:center;">
+                  <button type="button" class="icon-act-btn" id="cfgNgrokStartBtn" style="width:32px;height:32px;border-radius:8px;" title="Aktifkan Gateway Ngrok MCP" aria-label="Aktifkan Gateway Ngrok MCP">
+                    <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polygon points="6 4 20 12 6 20 6 4"/></svg>
+                  </button>
+                  <button type="button" class="icon-act-btn danger hidden" id="cfgNgrokStopBtn" style="width:32px;height:32px;border-radius:8px;" title="Hentikan Gateway Ngrok MCP" aria-label="Hentikan Gateway Ngrok MCP">
+                    <svg width="12" height="12" viewBox="0 0 24 24" fill="currentColor"><rect x="5" y="5" width="14" height="14" rx="2.5"/></svg>
+                  </button>
                 </div>
               </div>
               <div style="display:flex;gap:6px;align-items:center;">
                 <input class="field-input mono" id="cfgNgrokUrlOutput" type="text" readonly placeholder="Menunggu link ngrok (https://....ngrok-free.dev/mcp)..." style="flex:1;font-size:11.5px;" />
-                <button type="button" class="pill-btn" id="cfgNgrokCopyBtn">Salin</button>
+                <button type="button" class="icon-act-btn" id="cfgNgrokCopyBtn" style="width:32px;height:32px;border-radius:8px;flex-shrink:0;" title="Salin link Ngrok MCP" aria-label="Salin link Ngrok MCP">
+                  <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="9" y="9" width="13" height="13" rx="2" ry="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></svg>
+                </button>
               </div>
-              <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;">
-                <input class="field-input" id="cfgNgrokPassword" type="password" autocomplete="new-password" placeholder="Sandi / Password (opsional — kosongkan untuk tanpa sandi)" style="flex:1;min-width:220px;font-size:12px;" />
-                <button type="button" class="pill-btn" id="cfgNgrokApplyPwBtn">Terapkan Sandi</button>
+              <div style="display:flex;gap:6px;align-items:center;">
+                <input class="field-input" id="cfgNgrokPassword" type="password" autocomplete="new-password" placeholder="Sandi / Password (opsional — kosongkan untuk tanpa sandi)" style="flex:1;min-width:200px;font-size:12px;" />
+                <button type="button" class="icon-act-btn" id="cfgNgrokApplyPwBtn" style="width:32px;height:32px;border-radius:8px;flex-shrink:0;" title="Terapkan sandi" aria-label="Terapkan sandi">
+                  <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><polyline points="20 6 9 17 4 12"/></svg>
+                </button>
               </div>
               <div class="sm-row-sub hidden" id="cfgNgrokErrorRow" style="color:var(--red, #ff3b30);display:flex;align-items:center;justify-content:space-between;gap:8px;">
                 <span id="cfgNgrokErrorText"></span>
-                <button type="button" class="pill-btn hidden" id="cfgNgrokSwitchPortBtn">Alihkan Ngrok ke Port 8767</button>
+                <button type="button" class="icon-act-btn hidden" id="cfgNgrokSwitchPortBtn" style="width:30px;height:30px;border-radius:8px;flex-shrink:0;" title="Alihkan Ngrok ke Port 8767" aria-label="Alihkan Ngrok ke Port 8767">
+                  <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="17 1 21 5 17 9"/><path d="M3 11V9a4 4 0 0 1 4-4h14"/><polyline points="7 23 3 19 7 15"/><path d="M21 13v2a4 4 0 0 1-4 4H3"/></svg>
+                </button>
               </div>
             </div>
             <div class="sm-row" id="cfgPermModeRow">
@@ -6528,28 +6535,36 @@
   if ($('cfgThinkingLevel')) $('cfgThinkingLevel').onchange = () => persistSettingsPatch({ thinking_level: $('cfgThinkingLevel').value }, 'Thinking level disimpan');
   if ($('cfgMaxSteps')) $('cfgMaxSteps').onchange = () => persistSettingsPatch({ max_steps: Math.max(2, Math.min(40, Number($('cfgMaxSteps').value || 12))) }, 'Max steps disimpan');
   if ($('cfgMaxConcurrency')) $('cfgMaxConcurrency').onchange = () => persistSettingsPatch({ max_concurrent_workers: Math.max(1, Math.min(8, Number($('cfgMaxConcurrency').value || 2))) }, 'Max concurrent workers disimpan');
+  const NGROK_ICON_PLAY = '<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polygon points="6 4 20 12 6 20 6 4"/></svg>';
+  const NGROK_ICON_REFRESH = '<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 12a9 9 0 1 1-2.64-6.36"/><polyline points="21 3 21 9 15 9"/></svg>';
+  const NGROK_ICON_COPY = '<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="9" y="9" width="13" height="13" rx="2" ry="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></svg>';
+  const NGROK_ICON_CHECK = '<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="#34c759" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><polyline points="20 6 9 17 4 12"/></svg>';
+
   function renderNgrokGatewayUi(st) {
-    const badge = $('cfgNgrokStatusBadge');
     const urlEl = $('cfgNgrokUrlOutput');
     const errRow = $('cfgNgrokErrorRow');
     const errTxt = $('cfgNgrokErrorText');
     const switchBtn = $('cfgNgrokSwitchPortBtn');
     const stopBtn = $('cfgNgrokStopBtn');
     const startBtn = $('cfgNgrokStartBtn');
-    if (!badge || !urlEl) return;
+    if (!urlEl) return;
     const active = Boolean(st && st.active && st.mode === 'ngrok' && st.mcp_url);
     if (active) {
-      badge.textContent = st.auth_required ? 'Aktif · Pakai Sandi' : 'Aktif · Tanpa Sandi';
-      badge.classList.add('accent');
       urlEl.value = st.mcp_url;
       if (stopBtn) stopBtn.classList.remove('hidden');
-      if (startBtn) startBtn.textContent = 'Mulai Ulang';
+      if (startBtn) {
+        startBtn.innerHTML = NGROK_ICON_REFRESH;
+        startBtn.title = 'Mulai ulang Gateway Ngrok MCP';
+        startBtn.setAttribute('aria-label', 'Mulai ulang Gateway Ngrok MCP');
+      }
     } else {
-      badge.textContent = 'Belum aktif';
-      badge.classList.remove('accent');
       urlEl.value = '';
       if (stopBtn) stopBtn.classList.add('hidden');
-      if (startBtn) startBtn.textContent = 'Aktifkan';
+      if (startBtn) {
+        startBtn.innerHTML = NGROK_ICON_PLAY;
+        startBtn.title = 'Aktifkan Gateway Ngrok MCP';
+        startBtn.setAttribute('aria-label', 'Aktifkan Gateway Ngrok MCP');
+      }
     }
     if (errRow && errTxt) {
       const err = (st && st.error) ? String(st.error) : '';
@@ -6572,8 +6587,8 @@
   }
 
   async function startNgrokMcpGateway(restartExisting = false) {
-    const badge = $('cfgNgrokStatusBadge');
-    if (badge) badge.textContent = 'Menghubungkan ngrok...';
+    const startBtn = $('cfgNgrokStartBtn');
+    if (startBtn) startBtn.disabled = true;
     const pw = ($('cfgNgrokPassword') ? $('cfgNgrokPassword').value : '').trim();
     await persistSettingsPatch({ mcp_ngrok_password: pw }, '');
     const r = await api('/api/omni/raw/tunnel/start', {
@@ -6586,6 +6601,7 @@
         restart_existing_ngrok: Boolean(restartExisting),
       }),
     });
+    if (startBtn) startBtn.disabled = false;
     if (r.ok && r.data) {
       renderNgrokGatewayUi(r.data);
       if (r.data.active && r.data.mcp_url) {
@@ -6646,12 +6662,14 @@
       if (!url) return showToast('Link ngrok belum tersedia', true);
       try {
         await navigator.clipboard.writeText(url);
-        showToast('Link Ngrok MCP disalin');
       } catch (_) {
         $('cfgNgrokUrlOutput').select();
         document.execCommand('copy');
-        showToast('Link Ngrok MCP disalin');
       }
+      const btn = $('cfgNgrokCopyBtn');
+      btn.innerHTML = NGROK_ICON_CHECK;
+      setTimeout(() => { btn.innerHTML = NGROK_ICON_COPY; }, 1400);
+      showToast('Link Ngrok MCP disalin');
     };
   }
   if ($('cfgPermMode')) $('cfgPermMode').onchange = () => persistSettingsPatch({ tool_permission_mode: $('cfgPermMode').value }, 'Policy tool diperbarui');
