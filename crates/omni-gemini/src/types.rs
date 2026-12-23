@@ -94,6 +94,20 @@ fn default_true() -> bool {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ConfirmationCard {
+    pub header_text: String,
+    pub body_text: String,
+    pub details_text: String,
+    pub allow_label: String,
+    pub allow_query: String,
+    pub deny_label: String,
+    pub deny_query: String,
+    pub conversation_id: String,
+    pub request_id: String,
+    pub response_id: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AccountCatalog {
     pub tier: String,
     pub authenticated: bool,

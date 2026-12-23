@@ -642,6 +642,15 @@ fn gemini_web_chat_url(conv_id: &str) -> String {
     format!("https://gemini.google.com/app/{clean}")
 }
 
+#[derive(Clone, Debug)]
+pub struct ConfirmationReply {
+    pub conversation_id: String,
+    pub request_id: String,
+    pub response_id: String,
+    pub query_text: String,
+    pub decision: String,
+}
+
 #[derive(Clone)]
 pub struct WorkerDispatchOpts {
     pub swarm_id: String,
@@ -655,6 +664,7 @@ pub struct WorkerDispatchOpts {
     pub account_id: String,
     pub workspace_root: String,
     pub max_steps: usize,
+    pub confirmation_reply: Option<ConfirmationReply>,
 }
 
 pub fn spawn_background_worker(state: &Arc<SwarmState>, opts: WorkerDispatchOpts) -> Result<Value, String> {
@@ -792,6 +802,7 @@ pub fn post_message_with_p2p(
                     account_id: mem.get("account_id").and_then(|v| v.as_str()).unwrap_or("").to_owned(),
                     workspace_root: mem.get("worktree").and_then(|v| v.as_str()).unwrap_or("").to_owned(),
                     max_steps: 12,
+                    confirmation_reply: None,
                 };
                 if let Ok(wres) = spawn_background_worker(state, opts)
                     && wres.get("ok").and_then(|v| v.as_bool()).unwrap_or(false)
@@ -1068,6 +1079,7 @@ pub fn spawn_worker_chat(
                 account_id: account_id.to_owned(),
                 workspace_root: workspace_root.to_owned(),
                 max_steps: max_steps.max(1),
+                confirmation_reply: None,
             },
         )?
     };
@@ -1215,6 +1227,7 @@ pub fn dispatch_coordinator_prompt(
                 account_id: account_id.to_owned(),
                 workspace_root: ws_dir,
                 max_steps: max_steps.max(1),
+                confirmation_reply: None,
             },
         )?
     };
@@ -1254,6 +1267,147 @@ pub fn dispatch_coordinator_prompt(
         "worker_pid": wres.get("pid"),
         "log_file": wres.get("log_file"),
         "web2api_result": wres,
+    }))
+}
+
+pub fn dispatch_confirmation_response(
+    state: &Arc<SwarmState>,
+    swarm_id: &str,
+    worker_name: &str,
+    decision: &str,
+) -> Result<Value, String> {
+    let nm = validate_member_name(worker_name)?;
+    let snap = state.board.get_snapshot(swarm_id)?;
+    let mem = snap
+        .get("members")
+        .and_then(|m| m.get(&nm))
+        .ok_or_else(|| format!("NOT_FOUND:Worker '{nm}' tidak ditemukan"))?;
+    let card = mem
+        .get("pending_confirmation")
+        .filter(|v| v.is_object())
+        .cloned()
+        .ok_or_else(|| "Tidak ada kartu konfirmasi yang menunggu persetujuan".to_owned())?;
+
+    let is_allow = !decision.trim().eq_ignore_ascii_case("deny")
+        && !decision.trim().eq_ignore_ascii_case("tolak");
+    let query_text = if is_allow {
+        card.get("allow_query")
+            .or_else(|| card.get("allow_label"))
+            .and_then(|v| v.as_str())
+            .unwrap_or("Izinkan")
+            .to_owned()
+    } else {
+        card.get("deny_query")
+            .or_else(|| card.get("deny_label"))
+            .and_then(|v| v.as_str())
+            .unwrap_or("Tolak")
+            .to_owned()
+    };
+    let conversation_id = card
+        .get("conversation_id")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .to_owned();
+    let request_id = card
+        .get("request_id")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .to_owned();
+    let response_id = card
+        .get("response_id")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .to_owned();
+    if conversation_id.is_empty() {
+        return Err("conversation_id konfirmasi tidak tersedia".to_owned());
+    }
+
+    let model = card
+        .get("model")
+        .and_then(|v| v.as_str())
+        .or_else(|| mem.get("model").and_then(|v| v.as_str()))
+        .unwrap_or("gemini-helium")
+        .to_owned();
+    let thinking_level = card
+        .get("thinking_level")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .to_owned();
+    let account_id = card
+        .get("account_id")
+        .and_then(|v| v.as_str())
+        .or_else(|| mem.get("account_id").and_then(|v| v.as_str()))
+        .unwrap_or("")
+        .to_owned();
+    let role = mem
+        .get("role")
+        .and_then(|v| v.as_str())
+        .unwrap_or("coordinator")
+        .to_owned();
+    let ws_dir = snap
+        .get("swarm")
+        .and_then(|s| s.get("workspace_dir"))
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .to_owned();
+
+    let _ = state.board.cancel_workers_by_name(swarm_id, &nm);
+    let _ = state.board.update_member_fields(swarm_id, &nm, |m| {
+        m.remove("pending_confirmation");
+        m.insert("status".to_owned(), json!("working"));
+        m.insert("phase".to_owned(), json!("connecting"));
+        m.insert("started_at_ts".to_owned(), json!(now_unix_f64()));
+        m.insert(
+            "current_task".to_owned(),
+            json!(if is_allow {
+                "Mengirim persetujuan Allow ke Gemini..."
+            } else {
+                "Mengirim penolakan Deny ke Gemini..."
+            }),
+        );
+        m.insert("activity_log".to_owned(), json!([]));
+        m.insert("thinking_preview".to_owned(), json!(""));
+        m.insert("streaming_text".to_owned(), json!(""));
+    });
+
+    let reply = ConfirmationReply {
+        conversation_id,
+        request_id,
+        response_id,
+        query_text: query_text.clone(),
+        decision: if is_allow { "allow" } else { "deny" }.to_owned(),
+    };
+    let wres = spawn_background_worker(
+        state,
+        WorkerDispatchOpts {
+            swarm_id: swarm_id.to_owned(),
+            name: nm.clone(),
+            role,
+            prompt: query_text.clone(),
+            action: "followup".to_owned(),
+            engine: "web2api".to_owned(),
+            model: model.clone(),
+            thinking_level,
+            account_id,
+            workspace_root: ws_dir,
+            max_steps: 4,
+            confirmation_reply: Some(reply),
+        },
+    )?;
+    if let Some(pid) = wres.get("pid").and_then(|v| v.as_u64()) {
+        let _ = state.board.update_member_fields(swarm_id, &nm, |m| {
+            m.insert("worker_pid".to_owned(), json!(pid));
+            m.insert("pid_alive".to_owned(), json!(true));
+        });
+    }
+    Ok(json!({
+        "ok": true,
+        "swarm_id": swarm_id,
+        "worker": nm,
+        "decision": if is_allow { "allow" } else { "deny" },
+        "query_text": query_text,
+        "model": model,
+        "worker_pid": wres.get("pid"),
     }))
 }
 
@@ -1699,9 +1853,11 @@ struct SseChatOutcome {
     reasoning: String,
     tool_calls: Vec<Value>,
     conversation_id: String,
+    confirmation_card: Option<Value>,
     error: Option<String>,
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn http_sse_chat(
     state: &Arc<SwarmState>,
     swarm_id: &str,
@@ -1711,6 +1867,8 @@ async fn http_sse_chat(
     account_id: &str,
     session_id: &str,
     model_display: &str,
+    mcp_connector: Option<&str>,
+    confirm_reply: Option<&ConfirmationReply>,
     cancel: &CancellationToken,
 ) -> SseChatOutcome {
     let url = format!("{}/v1/chat/completions", state.gateway_url().trim_end_matches('/'));
@@ -1720,7 +1878,7 @@ async fn http_sse_chat(
         .header("Accept", "text/event-stream, application/json")
         .header("Content-Type", "application/json")
         .header("X-Omni-Session-Id", session_id)
-        .timeout(Duration::from_secs(180))
+        .timeout(Duration::from_secs(210))
         .json(payload);
     let gw_key = state.gateway_api_key();
     if !gw_key.is_empty() {
@@ -1728,6 +1886,16 @@ async fn http_sse_chat(
     }
     if !account_id.is_empty() {
         req = req.header("X-Omni-Account-Id", account_id);
+    }
+    if let Some(conn) = mcp_connector.map(str::trim).filter(|s| !s.is_empty()) {
+        req = req.header("X-Omni-Mcp-Connector", conn);
+    }
+    if let Some(cr) = confirm_reply {
+        req = req
+            .header("X-Omni-Confirmation-Response", "1")
+            .header("X-Omni-Parent-Conversation-Id", cr.conversation_id.as_str())
+            .header("X-Omni-Parent-Request-Id", cr.request_id.as_str())
+            .header("X-Omni-Parent-Response-Id", cr.response_id.as_str());
     }
 
     let resp = tokio::select! {
@@ -1738,6 +1906,7 @@ async fn http_sse_chat(
                 reasoning: String::new(),
                 tool_calls: Vec::new(),
                 conversation_id: String::new(),
+                confirmation_card: None,
                 error: Some("Dibatalkan oleh pengguna".to_owned()),
             };
         }
@@ -1750,6 +1919,7 @@ async fn http_sse_chat(
                     reasoning: String::new(),
                     tool_calls: Vec::new(),
                     conversation_id: String::new(),
+                    confirmation_card: None,
                     error: Some(e.to_string()),
                 };
             }
@@ -1781,6 +1951,7 @@ async fn http_sse_chat(
             reasoning: String::new(),
             tool_calls: Vec::new(),
             conversation_id: conv_id,
+            confirmation_card: None,
             error: Some(trunc_chars(&err_txt, 600)),
         };
     }
@@ -1802,9 +1973,12 @@ async fn http_sse_chat(
     let mut content = String::new();
     let mut reasoning = String::new();
     let mut tc_map: HashMap<usize, Value> = HashMap::new();
+    let mut confirmation_card: Option<Value> = None;
     let mut stream_error: Option<String> = None;
     let mut buf = String::new();
     let mut last_flush = Instant::now();
+    let mut prog_seq: usize = 0;
+    let mut last_mcp_step_id: Option<(String, String)> = None;
     let mut stream = resp.bytes_stream();
 
     loop {
@@ -1816,6 +1990,7 @@ async fn http_sse_chat(
                     reasoning,
                     tool_calls: Vec::new(),
                     conversation_id: conv_id,
+                    confirmation_card,
                     error: Some("Dibatalkan oleh pengguna".to_owned()),
                 };
             }
@@ -1851,7 +2026,10 @@ async fn http_sse_chat(
                 stream_error = Some(err_msg.to_owned());
                 continue;
             }
-            if let Some(cid) = chunk.get("conversation_id").and_then(|v| v.as_str())
+            if let Some(cid) = chunk
+                .get("conversation_id")
+                .or_else(|| chunk.get("omni_conversation_id"))
+                .and_then(|v| v.as_str())
                 && !cid.trim().is_empty()
                 && conv_id != cid.trim()
             {
@@ -1862,6 +2040,12 @@ async fn http_sse_chat(
                     m.insert("chat_url".to_owned(), json!(cu));
                     m.insert("conversation_id".to_owned(), json!(cid_c));
                 });
+            }
+            if let Some(card) = chunk.get("omni_confirmation_card")
+                && card.is_object()
+            {
+                confirmation_card = Some(card.clone());
+                continue;
             }
             let Some(delta) = chunk
                 .get("choices")
@@ -1877,27 +2061,108 @@ async fn http_sse_chat(
                 .and_then(|v| v.as_str())
                 && !rc.is_empty()
             {
-                if !reasoning.is_empty() {
-                    reasoning.push('\n');
+                let mut normal_thought_lines = Vec::new();
+                for raw_ln in rc.lines() {
+                    let ln = raw_ln.trim();
+                    if ln.is_empty() {
+                        continue;
+                    }
+                    if let Some(msg) = ln.strip_prefix("[progress] ") {
+                        prog_seq += 1;
+                        state.board.push_worker_activity(
+                            swarm_id,
+                            name,
+                            ActivityUpdate {
+                                kind: "progress".to_owned(),
+                                phase: "thinking".to_owned(),
+                                label: trunc_chars(msg.trim(), 120),
+                                status: "running".to_owned(),
+                                step_id: format!("prog-{step}-{prog_seq}"),
+                                ..Default::default()
+                            },
+                        );
+                    } else if let Some(rest) = ln.strip_prefix("[mcp_tool] ") {
+                        let (lbl, det) = match rest.split_once(" | ") {
+                            Some((a, b)) => (a.trim().to_owned(), b.trim().to_owned()),
+                            None => (rest.trim().to_owned(), String::new()),
+                        };
+                        prog_seq += 1;
+                        let sid = format!("mcp-{step}-{prog_seq}");
+                        last_mcp_step_id = Some((sid.clone(), lbl.clone()));
+                        state.board.push_worker_activity(
+                            swarm_id,
+                            name,
+                            ActivityUpdate {
+                                kind: "mcp".to_owned(),
+                                phase: "running_tool".to_owned(),
+                                label: trunc_chars(&lbl, 100),
+                                detail: trunc_chars(&det, 100),
+                                status: "running".to_owned(),
+                                step_id: sid,
+                                ..Default::default()
+                            },
+                        );
+                    } else if let Some(disp) = ln.strip_prefix("[mcp_done] ") {
+                        let (sid, lbl) = last_mcp_step_id
+                            .take()
+                            .unwrap_or_else(|| {
+                                prog_seq += 1;
+                                (format!("mcp-{step}-{prog_seq}"), disp.trim().to_owned())
+                            });
+                        state.board.push_worker_activity(
+                            swarm_id,
+                            name,
+                            ActivityUpdate {
+                                kind: "mcp".to_owned(),
+                                phase: "thinking".to_owned(),
+                                label: trunc_chars(&lbl, 100),
+                                status: "done".to_owned(),
+                                step_id: sid,
+                                ..Default::default()
+                            },
+                        );
+                    } else if let Some(done_lbl) = ln.strip_prefix("[progress_done] ") {
+                        prog_seq += 1;
+                        state.board.push_worker_activity(
+                            swarm_id,
+                            name,
+                            ActivityUpdate {
+                                kind: "done".to_owned(),
+                                phase: "thinking".to_owned(),
+                                label: trunc_chars(done_lbl.trim(), 60),
+                                status: "done".to_owned(),
+                                step_id: format!("done-{step}-{prog_seq}"),
+                                ..Default::default()
+                            },
+                        );
+                    } else {
+                        normal_thought_lines.push(ln);
+                    }
                 }
-                reasoning.push_str(rc);
-                if last_flush.elapsed() >= Duration::from_millis(250) {
-                    last_flush = Instant::now();
-                    let detail = reasoning.lines().last().unwrap_or("").to_owned();
-                    state.board.push_worker_activity(
-                        swarm_id,
-                        name,
-                        ActivityUpdate {
-                            kind: "thinking".to_owned(),
-                            phase: "thinking".to_owned(),
-                            label: "Sedang berpikir...".to_owned(),
-                            detail: trunc_chars(&detail, 100),
-                            status: "running".to_owned(),
-                            step_id: format!("think-{step}"),
-                            thinking_preview: Some(reasoning.clone()),
-                            ..Default::default()
-                        },
-                    );
+                if !normal_thought_lines.is_empty() {
+                    let joined = normal_thought_lines.join("\n");
+                    if !reasoning.is_empty() {
+                        reasoning.push('\n');
+                    }
+                    reasoning.push_str(&joined);
+                    if last_flush.elapsed() >= Duration::from_millis(250) {
+                        last_flush = Instant::now();
+                        let detail = reasoning.lines().last().unwrap_or("").to_owned();
+                        state.board.push_worker_activity(
+                            swarm_id,
+                            name,
+                            ActivityUpdate {
+                                kind: "thinking".to_owned(),
+                                phase: "thinking".to_owned(),
+                                label: "Sedang berpikir...".to_owned(),
+                                detail: trunc_chars(&detail, 100),
+                                status: "running".to_owned(),
+                                step_id: format!("think-{step}"),
+                                thinking_preview: Some(reasoning.clone()),
+                                ..Default::default()
+                            },
+                        );
+                    }
                 }
             }
             if let Some(ct) = delta.get("content").and_then(|v| v.as_str())
@@ -1966,6 +2231,7 @@ async fn http_sse_chat(
         reasoning,
         tool_calls,
         conversation_id: conv_id,
+        confirmation_card,
         error: stream_error,
     }
 }
@@ -2271,6 +2537,13 @@ pub async fn run_worker_turn(
         .trim()
         .to_ascii_lowercase();
     let use_mcp_connector = tool_engine_mode == "mcp_connector";
+    let mcp_connector_name = settings
+        .get("mcp_connector_name")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("Antigravity Omni Bridge MCP")
+        .to_owned();
 
     let mut messages = if reset_session {
         Vec::new()
@@ -2391,11 +2664,35 @@ pub async fn run_worker_turn(
             }
             let msgs_slice = send_messages;
             let mut payload = if use_mcp_connector {
-                // Official Gemini MCP Connector mode: send clean conversation without <omni_call>
-                // XML tool schema wrapper so Gemini invokes its native attached MCP connector directly.
+                // Official Gemini MCP Connector mode: keep user prompt crisp without verbose
+                // [System instruction] preamble so Gemini's @connector router invokes the native
+                // MCP connector immediately (just like selecting @connector + Enter on Gemini Web).
+                let clean_mcp_msgs: Vec<Value> = if opts.confirmation_reply.is_some() {
+                    vec![json!({"role": "user", "content": opts.prompt})]
+                } else {
+                    let ws_hint = if !opts.workspace_root.trim().is_empty() {
+                        format!(" (workspace: {})", opts.workspace_root.trim())
+                    } else {
+                        String::new()
+                    };
+                    let mut out_m: Vec<Value> = msgs_slice
+                        .iter()
+                        .filter(|m| m.get("role").and_then(|r| r.as_str()) != Some("system"))
+                        .cloned()
+                        .collect();
+                    if let Some(last) = out_m.last_mut()
+                        && last.get("role").and_then(|r| r.as_str()) == Some("user")
+                        && let Some(t) = last.get("content").and_then(|c| c.as_str())
+                        && !ws_hint.is_empty()
+                        && !t.contains(opts.workspace_root.trim())
+                    {
+                        last["content"] = json!(format!("{t}{ws_hint}"));
+                    }
+                    out_m
+                };
                 json!({
                     "model": try_model,
-                    "messages": msgs_slice,
+                    "messages": clean_mcp_msgs,
                     "stream": true,
                 })
             } else {
@@ -2422,6 +2719,12 @@ pub async fn run_worker_turn(
                 &opts.account_id,
                 &session_id,
                 try_model,
+                if use_mcp_connector && opts.confirmation_reply.is_none() {
+                    Some(mcp_connector_name.as_str())
+                } else {
+                    None
+                },
+                opts.confirmation_reply.as_ref(),
                 &cancel,
             )
             .await;
@@ -2454,6 +2757,43 @@ pub async fn run_worker_turn(
         }
         if !out.conversation_id.is_empty() {
             remote_conv_id = out.conversation_id;
+        }
+
+        if let Some(mut card) = out.confirmation_card {
+            if let Some(obj) = card.as_object_mut() {
+                obj.insert("worker".to_owned(), json!(nm.clone()));
+                obj.insert("model".to_owned(), json!(chosen_model.clone()));
+                obj.insert("thinking_level".to_owned(), json!(opts.thinking_level.clone()));
+                obj.insert("account_id".to_owned(), json!(opts.account_id.clone()));
+            }
+            let header = card
+                .get("header_text")
+                .and_then(|v| v.as_str())
+                .unwrap_or("MCP Connector")
+                .to_owned();
+            let card_clone = card.clone();
+            let _ = state.board.update_member_fields(&opts.swarm_id, &nm, |m| {
+                m.insert("status".to_owned(), json!("waiting_approval"));
+                m.insert("phase".to_owned(), json!("waiting_approval"));
+                m.insert("pid_alive".to_owned(), json!(false));
+                m.insert("started_at_ts".to_owned(), json!(0.0));
+                m.insert("current_task".to_owned(), json!(format!("Menunggu izin: {header}")));
+                m.insert("pending_confirmation".to_owned(), card_clone);
+            });
+            let _ = save_session(
+                &state.board,
+                &opts.swarm_id,
+                &nm,
+                &messages,
+                Some(json!({"engine": opts.engine, "model": chosen_model, "waiting_approval": true})),
+            );
+            return json!({
+                "ok": true,
+                "waiting_approval": true,
+                "confirmation_card": card,
+                "model": chosen_model,
+                "steps": steps_run,
+            });
         }
 
         let mut asst = json!({"role": "assistant", "content": out.content});

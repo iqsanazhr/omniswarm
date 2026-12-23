@@ -687,22 +687,67 @@ impl TunnelManager {
             }
         }
 
-        // 1. Check if ngrok agent API (:4040) is already running
+        // 1. Check if ngrok agent API (:4040) is already running.
+        // Guard against ngrok free-tier domain collision: never attach a second tunnel
+        // (`omniswarm-mcp`) onto an existing ngrok static domain already owned by another
+        // local port (e.g. an external MCP bridge on :8085), which would cause 50/50
+        // round-robin routing and "Unknown tool" errors across MCP servers.
         let mut found_url: Option<String> = None;
         let mut other_ngrok_addr: Option<String> = None;
         if let Ok(resp) = http.get("http://127.0.0.1:4040/api/tunnels").send().await
             && resp.status().is_success()
             && let Ok(val) = resp.json::<Value>().await
         {
-            if let Some(u) = extract_ngrok_url_for_port(&val, mcp_port) {
-                found_url = Some(u);
-            } else {
-                other_ngrok_addr = val
-                    .get("tunnels")
-                    .and_then(|v| v.as_array())
-                    .and_then(|a| a.first())
-                    .and_then(|t| t.pointer("/config/addr").and_then(|v| v.as_str()))
+            let arr = val
+                .get("tunnels")
+                .and_then(|v| v.as_array())
+                .cloned()
+                .unwrap_or_default();
+            let port_suffix = format!(":{mcp_port}");
+            let own_tunnel = arr.iter().find(|t| {
+                let proto = t.get("proto").and_then(|v| v.as_str()).unwrap_or("");
+                let addr = t.pointer("/config/addr").and_then(|v| v.as_str()).unwrap_or("");
+                let pub_u = t.get("public_url").and_then(|v| v.as_str()).unwrap_or("");
+                proto == "https"
+                    && pub_u.starts_with("https://")
+                    && (addr.ends_with(&port_suffix) || addr == mcp_port.to_string())
+            });
+            let foreign_tunnel = arr.iter().find(|t| {
+                let proto = t.get("proto").and_then(|v| v.as_str()).unwrap_or("");
+                let addr = t.pointer("/config/addr").and_then(|v| v.as_str()).unwrap_or("");
+                let pub_u = t.get("public_url").and_then(|v| v.as_str()).unwrap_or("");
+                proto == "https"
+                    && pub_u.starts_with("https://")
+                    && !(addr.ends_with(&port_suffix) || addr == mcp_port.to_string())
+            });
+
+            if let (Some(own), Some(foreign)) = (own_tunnel, foreign_tunnel)
+                && own.get("public_url") == foreign.get("public_url")
+            {
+                // Clean up prior colliding omniswarm-mcp tunnel sharing the same static domain
+                let _ = http
+                    .delete("http://127.0.0.1:4040/api/tunnels/omniswarm-mcp")
+                    .send()
+                    .await;
+                found_url = foreign
+                    .get("public_url")
+                    .and_then(|v| v.as_str())
                     .map(|s| s.to_owned());
+            } else if let Some(u) = extract_ngrok_url_for_port(&val, mcp_port) {
+                found_url = Some(u);
+            } else if let Some(foreign) = foreign_tunnel {
+                // Another local MCP bridge already owns this ngrok static URL; reuse its URL
+                // cleanly without creating a colliding duplicate tunnel (unless restart_existing_ngrok
+                // was explicitly requested).
+                other_ngrok_addr = foreign
+                    .pointer("/config/addr")
+                    .and_then(|v| v.as_str())
+                    .map(|s| s.to_owned());
+                found_url = foreign
+                    .get("public_url")
+                    .and_then(|v| v.as_str())
+                    .map(|s| s.to_owned());
+            } else {
                 let create_body = serde_json::json!({
                     "name": "omniswarm-mcp",
                     "proto": "http",

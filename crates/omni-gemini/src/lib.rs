@@ -56,6 +56,7 @@ pub use multimodal::{
 pub use protocol::{
     ConversationCursor, GeminiError, WrbStreamParser, clean_text, extract_response_text,
 };
+pub use types::ConfirmationCard;
 pub use remy_protocol::{
     REMY_DEFAULT_PERSISTED_QUERY_ID, REMY_FEATURE_MODE, REMY_INTERACTION_MODE,
     REMY_STREAM_ENDPOINT, REMY_SUBSCRIPTION_OP, REMY_WEBCHANNEL_CVER, REMY_WEBCHANNEL_VER,

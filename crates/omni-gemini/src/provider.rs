@@ -16,7 +16,7 @@ use crate::cdp_transport::{
 };
 use crate::cookies::{
     AccountPool, AccountSession, PageTokens, RoutingStrategy, make_google_auth_header,
-    make_google_auth_header_webchannel, pick_fingerprint, unix_now_secs,
+    pick_fingerprint, unix_now_secs,
 };
 use crate::extension_relay::{ExtensionRelayHub, RelayChunkEvent, RelayJobRequest};
 use crate::graphql_chat::{
@@ -38,6 +38,7 @@ const STREAM_STALL_TIMEOUT: Duration = Duration::from_secs(35);
 pub enum StreamEvent {
     Delta(String),
     Thought(String),
+    ConfirmationCard(crate::types::ConfirmationCard),
     Heartbeat,
     Cursor(ConversationCursor),
     Telemetry(ResolvedTelemetry),
@@ -73,6 +74,10 @@ pub struct GenerationRequest {
     pub account_id: Option<String>,
     #[serde(default)]
     pub session_id: Option<String>,
+    #[serde(default)]
+    pub mcp_connector_name: Option<String>,
+    #[serde(default)]
+    pub is_confirmation_response: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -695,13 +700,20 @@ impl GeminiWebClient {
                     if wc_enabled
                         && req.file_refs.is_empty()
                         && let Some(ref acc) = native_acc
-                        && let Some(auth_hdr) = make_google_auth_header_webchannel(
+                        && let Some(auth_hdr) = crate::cookies::make_google_auth_header(
                             acc.sapisid.as_deref(),
                             acc.sapisid_1p.as_deref(),
                             acc.sapisid_3p.as_deref(),
                             unix_now_secs(),
                         )
                     {
+                        let wc_thinking_level = if active_resolved.task_mode
+                            || active_resolved.mode_id == 1
+                        {
+                            "THINKING_LEVEL_STANDARD".to_owned()
+                        } else {
+                            active_resolved.thinking_level_name.clone()
+                        };
                         let wc_req = NativeWebChannelRequest {
                             job_id: uuid::Uuid::new_v4().to_string(),
                             auth_user: auth_user.clone(),
@@ -710,12 +722,14 @@ impl GeminiWebClient {
                             prompt: req.prompt.clone(),
                             mode_id: active_resolved.bard_mode_id.clone(),
                             mode_category: active_resolved.mode_category_name.clone(),
-                            thinking_level: active_resolved.thinking_level_name.clone(),
+                            thinking_level: wc_thinking_level,
                             temporary_chat: req.temporary_chats,
                             conversation_id: req.cursor.as_ref().map(|c| c.conversation_id.clone()),
                             parent_request_id: req.cursor.as_ref().map(|c| c.response_id.clone()),
                             parent_response_id: req.cursor.as_ref().map(|c| c.choice_id.clone()),
                             task_mode: active_resolved.task_mode,
+                            mcp_connector_name: req.mcp_connector_name.clone(),
+                            is_confirmation_response: req.is_confirmation_response,
                             persisted_query_id: cached_sub_sig.clone(),
                             model: active_resolved.name.clone(),
                             account_id: Some(acc.id.clone()),
@@ -726,20 +740,20 @@ impl GeminiWebClient {
                             let mut wc_parser = WebChannelStreamParser::new();
                             let mut chars_out: usize = 0;
                             let mut emitted_any = false;
+                            let mut frames_seen: usize = 0;
                             let mut canned_hold_buf = String::new();
                             let mut ttft_ms: Option<u64> = None;
                             let mut hb_iv = tokio::time::interval(Duration::from_secs(2));
                             hb_iv.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
                             let mut last_activity = Instant::now();
                             let is_thinking_mode = matches!(active_resolved.think_mode, 2 | 3);
-                            let wc_initial_timeout = if active_resolved.task_mode {
-                                Duration::from_secs(120)
-                            } else if is_thinking_mode {
-                                Duration::from_secs(90)
+                            let is_mcp_or_confirm = req.mcp_connector_name.is_some() || req.is_confirmation_response;
+                            let wc_zero_frame_timeout = if is_mcp_or_confirm {
+                                Duration::from_secs(35)
                             } else {
-                                Duration::from_secs(40)
+                                Duration::from_secs(25)
                             };
-                            let wc_midstream_timeout = if active_resolved.task_mode {
+                            let wc_active_timeout = if active_resolved.task_mode || is_mcp_or_confirm {
                                 Duration::from_secs(180)
                             } else if is_thinking_mode {
                                 Duration::from_secs(120)
@@ -768,10 +782,10 @@ impl GeminiWebClient {
                             };
 
                             loop {
-                                let active_timeout = if emitted_any {
-                                    wc_midstream_timeout
+                                let active_timeout = if frames_seen > 0 || emitted_any {
+                                    wc_active_timeout
                                 } else {
-                                    wc_initial_timeout
+                                    wc_zero_frame_timeout
                                 };
                                 let stall_deadline = tokio::time::Instant::from_std(
                                     last_activity + active_timeout,
@@ -799,7 +813,8 @@ impl GeminiWebClient {
                                         match ev {
                                             Some(RelayChunkEvent::Chunk(payload_json)) => {
                                                 // Any live WebChannel frame from Google proves the stream is active
-                                                // (including thought progress / AST updates before next text delta).
+                                                // (including thought progress / MCP tool status updates).
+                                                frames_seen += 1;
                                                 last_activity = Instant::now();
                                                 match wc_parser.push_payload_json(&payload_json) {
                                                     Ok(batch) => {
@@ -810,6 +825,19 @@ impl GeminiWebClient {
                                                             if tx.send(Ok(StreamEvent::Thought(th))).await.is_err() {
                                                                 return;
                                                             }
+                                                        }
+                                                        if let Some(card) = batch.confirmation_card {
+                                                            let ms = t0.elapsed().as_millis() as u64;
+                                                            job_guard.mark_completed();
+                                                            drop(job_guard);
+                                                            native.record_success(&active_resolved.name, ttft_ms.or(Some(ms)), ms);
+                                                            pool.record_success(&acc.id, unix_now_secs() as i64);
+                                                            if let Some(c) = wc_parser.last_cursor.take() {
+                                                                let _ = tx.send(Ok(StreamEvent::Cursor(c))).await;
+                                                            }
+                                                            let _ = tx.send(Ok(StreamEvent::ConfirmationCard(card))).await;
+                                                            let _ = tx.send(Ok(StreamEvent::Done)).await;
+                                                            return;
                                                         }
                                                         for d in batch.text_deltas {
                                                             if !emitted_any {
@@ -2321,6 +2349,21 @@ impl ProviderRouter {
         account_id: Option<String>,
         cursor: Option<ConversationCursor>,
     ) -> Result<mpsc::Receiver<Result<StreamEvent, GeminiError>>, GeminiError> {
+        self.stream_generate_with_options(model, prompt, file_refs, account_id, cursor, None, false)
+            .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn stream_generate_with_options(
+        &self,
+        model: &str,
+        prompt: &str,
+        file_refs: Vec<String>,
+        account_id: Option<String>,
+        cursor: Option<ConversationCursor>,
+        mcp_connector_name: Option<String>,
+        is_confirmation_response: bool,
+    ) -> Result<mpsc::Receiver<Result<StreamEvent, GeminiError>>, GeminiError> {
         let mut last_err = GeminiError::Transport("no providers configured".to_owned());
         for backend in &self.backends {
             if let ProviderBackend::GeminiWeb(web) = backend {
@@ -2333,6 +2376,8 @@ impl ProviderRouter {
                     emit_heartbeats: true,
                     account_id: account_id.clone(),
                     session_id: cursor.as_ref().map(|c| c.conversation_id.clone()),
+                    mcp_connector_name: mcp_connector_name.clone(),
+                    is_confirmation_response,
                 };
                 match web.stream_generate(req).await {
                     Ok(rx) => return Ok(rx),
@@ -2424,6 +2469,8 @@ impl ProviderRouter {
                         emit_heartbeats: false,
                         account_id: account_id.clone(),
                         session_id: session_id.clone(),
+                        mcp_connector_name: None,
+                        is_confirmation_response: false,
                     };
                     match web.stream_generate(req).await {
                         Ok(mut rx) => {

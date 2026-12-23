@@ -420,6 +420,7 @@ pub fn extract_response_text(raw: &str) -> Result<String, GeminiError> {
 pub struct WrbDeltaBatch {
     pub text_deltas: Vec<String>,
     pub thought_deltas: Vec<String>,
+    pub confirmation_card: Option<crate::types::ConfirmationCard>,
     pub is_final: bool,
 }
 

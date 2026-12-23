@@ -71,6 +71,8 @@ pub struct NativeWebChannelRequest {
     pub parent_request_id: Option<String>,
     pub parent_response_id: Option<String>,
     pub task_mode: bool,
+    pub mcp_connector_name: Option<String>,
+    pub is_confirmation_response: bool,
     pub persisted_query_id: String,
     pub model: String,
     pub account_id: Option<String>,
@@ -487,6 +489,8 @@ impl NativeBrowserEngine {
             "parentRequestId": req.parent_request_id,
             "parentResponseId": req.parent_response_id,
             "taskMode": req.task_mode,
+            "mcpConnectorName": req.mcp_connector_name,
+            "isConfirmationResponse": req.is_confirmation_response,
             "persistedQueryId": req.persisted_query_id,
         });
         let cfg_json = serde_json::to_string(&cfg_val).map_err(|e| e.to_string())?;
@@ -1202,8 +1206,8 @@ async fn ensure_gemini_page_target(port: u16, auth_user: &str) -> Result<(String
 }
 
 const HELPER_BOOTSTRAP_JS: &str = r#"(() => {
-  if (window.__omniNativeHelperInstalled) return true;
-  window.__omniControllers = new Map();
+  if (window.__omniNativeHelperVersion === 4) return true;
+  window.__omniControllers = window.__omniControllers || new Map();
   window.__omniAbort = (jobId) => {
     const ctrl = window.__omniControllers.get(jobId);
     if (ctrl) {
@@ -1325,24 +1329,35 @@ const HELPER_BOOTSTRAP_JS: &str = r#"(() => {
           while (n >= 0x80) { out.push((n & 0x7f) | 0x80); n >>= 7; }
           out.push(n);
           for (let i = 0; i < tb.length; i++) out.push(tb[i]);
-          out.push(0x10, 0x01);
           return btoa(String.fromCharCode.apply(null, out));
         };
         let fullHdrs = baseHdrs
           + 'X-WebChannel-Content-Type:application/json\r\n'
           + 'x-goog-ext-73010989-bin:CAA=\r\n'
           + 'x-goog-ext-525005358-bin:' + encTurnHdr(turnId) + '\r\n';
-        if (cfg.bin525001261) {
+        const isMcpOrTask = Boolean(cfg.mcpConnectorName || cfg.isConfirmationResponse || cfg.taskMode);
+        if (cfg.bin525001261 && !isMcpOrTask) {
           fullHdrs += 'x-goog-ext-525001261-bin:' + cfg.bin525001261 + '\r\n';
         }
 
         // Step 1: WebChannel handshake (count=0)
-        const q1 = new URLSearchParams({ VER: '8', '$httpHeaders': baseHdrs, RID: String(rid++), CVER: '22', 'X-HTTP-Session-Id': 'gsessionid', zx: zx(), t: '1' });
-        const b1 = new URLSearchParams({ headers: fullHdrs, count: '0' });
+        // Put fullHdrs in $httpHeaders for MCP/Task/Confirmation (matches live Gemini Web 2026 capture)
+        const q1 = new URLSearchParams({
+          VER: '8',
+          '$httpHeaders': isMcpOrTask ? fullHdrs : baseHdrs,
+          RID: String(rid++),
+          CVER: '22',
+          'X-HTTP-Session-Id': 'gsessionid',
+          zx: zx(),
+          t: '1'
+        });
+        const b1Str = isMcpOrTask
+          ? 'count=0'
+          : new URLSearchParams({ headers: fullHdrs, count: '0' }).toString();
         const r1 = await fetch(endpoint + '?' + q1.toString(), {
           method: 'POST', credentials: 'include',
           headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
-          body: b1.toString(), signal: ctrl.signal
+          body: b1Str, signal: ctrl.signal
         });
         gsessionid = r1.headers.get('X-HTTP-Session-Id') || '';
         const t1 = await r1.text();
@@ -1358,13 +1373,17 @@ const HELPER_BOOTSTRAP_JS: &str = r#"(() => {
         const getPromise = fetch(endpoint + '?' + q2.toString(), { method: 'GET', credentials: 'include', signal: ctrl.signal });
 
         // Step 3: POST sessionStart (ofs=0)
+        const effModeCat = cfg.modeCategory || 'MODE_CATEGORY_FAST';
+        const effThinking = (cfg.taskMode || effModeCat === 'MODE_CATEGORY_FAST')
+          ? 'THINKING_LEVEL_STANDARD'
+          : (cfg.thinkingLevel || 'THINKING_LEVEL_STANDARD');
         const reqObj = {
           interfaceLocale: { languageCode: 'id' },
           enableTokenStreaming: true,
           disableQuiz: false,
           clientCapabilities: ['AST', 'SIMPLIFIED_CONVERSATION_TURN_CONTRACT', 'MULTI_MODE_PICKER'],
-          requestedModeCategory: cfg.modeCategory || 'MODE_CATEGORY_FAST',
-          requestedThinkingLevel: cfg.thinkingLevel || 'THINKING_LEVEL_STANDARD',
+          requestedModeCategory: effModeCat,
+          requestedThinkingLevel: effThinking,
           smartModelSelectionEnabled: true,
           memoryOptions: { retrievalMode: 'RETRIEVAL_MODE_ENABLED' },
           isPersonalContextDisabled: false,
@@ -1374,25 +1393,70 @@ const HELPER_BOOTSTRAP_JS: &str = r#"(() => {
           query: { text: '', isZeroStatePrompt: false },
           clientTurnId: turnId
         };
-        if (cfg.modeId) reqObj.requestedModeId = cfg.modeId;
+        const omitModeIdForMcp = Boolean((cfg.mcpConnectorName || cfg.isConfirmationResponse) && !cfg.taskMode);
+        if (cfg.modeId && !omitModeIdForMcp) reqObj.requestedModeId = cfg.modeId;
+        const caps = ['AST', 'SIMPLIFIED_CONVERSATION_TURN_CONTRACT', 'MULTI_MODE_PICKER'];
+        if (cfg.taskMode || cfg.mcpConnectorName || cfg.isConfirmationResponse) {
+          caps.push('REMY_CONFIRMATION_BOOKING_CARD');
+        }
         if (cfg.taskMode) {
           reqObj.isAgentChat = true;
           reqObj.userSelectedFeatureMode = 'FEATURE_MODE_REMY';
-          reqObj.clientCapabilities = [
-            'AST',
-            'SIMPLIFIED_CONVERSATION_TURN_CONTRACT',
-            'MULTI_MODE_PICKER',
-            'IN_CHAT_PROMO_INLINE',
-            'IN_CHAT_PROMO_OVERLAY',
-            'IN_CHAT_PROMO_MODAL',
-            'REMY_CONFIRMATION_BOOKING_CARD'
-          ];
+          caps.push('IN_CHAT_PROMO_INLINE', 'IN_CHAT_PROMO_OVERLAY', 'IN_CHAT_PROMO_MODAL');
           reqObj.deviceContext = {
             supportedClientCapabilities: ['CAPABILITY_REMY_PASSWORD_SHARING']
           };
         }
+        reqObj.clientCapabilities = caps;
+
+        // Dynamically discover custom MCP connector toolMention from live Gemini Relay store (zero hardcode)
+        const discoverMcpMention = (wantedName) => {
+          try {
+            let startFiber = null;
+            for (const el of document.querySelectorAll('*')) {
+              const k = Object.keys(el).find(k => k.startsWith('__reactFiber$') || k.startsWith('__reactContainer$'));
+              if (k) { startFiber = el[k]; break; }
+            }
+            if (!startFiber) return null;
+            while (startFiber.return) startFiber = startFiber.return;
+            const visited = new Set();
+            const q = [startFiber];
+            let env = null;
+            while (q.length && visited.size < 6000) {
+              const n = q.shift();
+              if (!n || visited.has(n)) continue;
+              visited.add(n);
+              const props = n.memoizedProps;
+              for (const c of [props && props.environment, props && props.value && props.value.environment, props && props.value]) {
+                if (c && typeof c.getStore === 'function') { env = c; break; }
+              }
+              if (env) break;
+              if (n.child) q.push(n.child);
+              if (n.sibling) q.push(n.sibling);
+            }
+            if (!env) return null;
+            const recs = env.getStore().getSource().toJSON();
+            const allCustom = [];
+            for (const v of Object.values(recs)) {
+              if (v && v.__typename === 'assistant_lamda_ToolMention' && String(v.toolName || '').startsWith('custom_mcp__')) {
+                allCustom.push({ toolName: String(v.toolName), appName: String(v.appName || '') });
+              }
+            }
+            if (!allCustom.length) return null;
+            const want = String(wantedName || '').trim().toLowerCase();
+            if (want && want !== '*') {
+              const exact = allCustom.find(x => x.appName.toLowerCase() === want);
+              if (exact) return exact;
+              const sub = allCustom.find(x => x.appName.toLowerCase().includes(want) || want.includes(x.appName.toLowerCase()));
+              if (sub) return sub;
+            }
+            return allCustom[0];
+          } catch (_) {
+            return null;
+          }
+        };
         const clientMeta = { locale: 'id', requestSource: 1, turnId };
-        if (cfg.modeId) clientMeta.modeId = cfg.modeId;
+        if (cfg.modeId && !omitModeIdForMcp) clientMeta.modeId = cfg.modeId;
         const sessionStart = {
           sessionRequest: {
             initialRequest: {
@@ -1415,12 +1479,32 @@ const HELPER_BOOTSTRAP_JS: &str = r#"(() => {
         }
 
         // Step 4: POST subscription start (ofs=1)
-        const reqPrompt = Object.assign({}, reqObj, { query: { text: String(cfg.prompt || ''), isZeroStatePrompt: false } });
+        let promptText = String(cfg.prompt || '');
+        const reqPrompt = Object.assign({}, reqObj, { query: { text: promptText, isZeroStatePrompt: false } });
+        if (cfg.isConfirmationResponse) {
+          reqPrompt.isConfirmationResponse = true;
+        } else if (cfg.mcpConnectorName) {
+          let mention = discoverMcpMention(cfg.mcpConnectorName);
+          for (let tries = 0; !mention && tries < 6; tries++) {
+            await new Promise(r => setTimeout(r, 350));
+            mention = discoverMcpMention(cfg.mcpConnectorName);
+          }
+          if (mention) {
+            reqPrompt.toolMentions = [{ toolName: mention.toolName, appName: mention.appName }];
+            const atTag = '@' + mention.appName;
+            if (mention.appName && !promptText.toLowerCase().includes(atTag.toLowerCase())) {
+              promptText = atTag + ' ' + promptText;
+              reqPrompt.query = { text: promptText, isZeroStatePrompt: false };
+            }
+          }
+        }
         if (cfg.conversationId) {
           const ids = { conversationId: cfg.conversationId };
           if (cfg.parentRequestId) ids.parentRequestId = cfg.parentRequestId;
           if (cfg.parentResponseId) ids.parentResponseId = cfg.parentResponseId;
           reqPrompt.identifiers = ids;
+        } else if (cfg.taskMode) {
+          reqPrompt.identifiers = {};
         }
         const subStart = {
           start: {
@@ -1500,6 +1584,7 @@ const HELPER_BOOTSTRAP_JS: &str = r#"(() => {
     return true;
   };
   window.__omniNativeHelperInstalled = true;
+  window.__omniNativeHelperVersion = 7;
   return true;
 })()"#;
 
@@ -1711,7 +1796,7 @@ async fn spawn_page_ws_worker(
                         Some(PageCmd::DispatchWebChannel { job_id, cfg_json, tx }) => {
                             pending_jobs.insert(job_id.clone(), tx);
                             let call_expr = format!(
-                                "(() => {{ if (typeof window.__omniWebChannelFetch !== 'function') {{ window.__omniNativeHelperInstalled = false; {HELPER_BOOTSTRAP_JS}; }} return window.__omniWebChannelFetch({}, {}); }})()",
+                                "(() => {{ if (window.__omniNativeHelperVersion !== 7 || typeof window.__omniWebChannelFetch !== 'function') {{ {HELPER_BOOTSTRAP_JS}; }} return window.__omniWebChannelFetch({}, {}); }})()",
                                 serde_json::to_string(&job_id).unwrap_or_else(|_| "\"\"".to_owned()),
                                 cfg_json,
                             );
@@ -2070,6 +2155,7 @@ fn resolve_webchannel_image_tags(
 pub struct WebChannelStreamParser {
     emitted_text: String,
     emitted_thoughts: Vec<String>,
+    emitted_tool_states: Vec<String>,
     resolved_images: Vec<AstImageItem>,
     pub last_cursor: Option<crate::protocol::ConversationCursor>,
     pub is_final: bool,
@@ -2191,6 +2277,218 @@ impl WebChannelStreamParser {
         let mut latest_text: Option<String> = None;
         let mut state_complete = false;
         let mut found_thoughts: Vec<String> = Vec::new();
+        let mut confirmation_card: Option<crate::types::ConfirmationCard> = None;
+
+        // 1. Extract live MCP / connector & Task Mode (Remy) processing status updates
+        if let Some(updates) = resp
+            .and_then(|r| r.get("statusUpdateResponses"))
+            .and_then(Value::as_array)
+        {
+            for upd in updates {
+                if let Some(remy) = upd.get("remyProcessingState") {
+                    if let Some(summary) = remy
+                        .get("summary")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                    {
+                        let key = format!("prog:{summary}");
+                        if !self.emitted_tool_states.iter().any(|k| k == &key) {
+                            self.emitted_tool_states.push(key);
+                            found_thoughts.push(format!("[progress] {summary}"));
+                        }
+                    }
+                    let thought_sum = remy
+                        .get("modelThoughtSummary")
+                        .and_then(Value::as_str)
+                        .or_else(|| {
+                            remy.pointer("/remyModelThoughtSummary/text")
+                                .and_then(Value::as_str)
+                        })
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty());
+                    if let Some(tsum) = thought_sum {
+                        let clean = tsum.lines().next().unwrap_or(tsum).trim();
+                        if !clean.is_empty() {
+                            let key = format!("prog:{clean}");
+                            if !self.emitted_tool_states.iter().any(|k| k == &key) {
+                                self.emitted_tool_states.push(key);
+                                found_thoughts.push(format!("[progress] {clean}"));
+                            }
+                        }
+                    }
+                    if let Some(tcalls) = remy.get("toolCalls").and_then(Value::as_array) {
+                        for tc in tcalls {
+                            let tname = tc
+                                .get("name")
+                                .and_then(Value::as_str)
+                                .map(str::trim)
+                                .unwrap_or("");
+                            let fname = tc
+                                .pointer("/permissionId/functionCallId/functionName")
+                                .and_then(Value::as_str)
+                                .map(str::trim)
+                                .unwrap_or("");
+                            if !tname.is_empty() {
+                                let key = format!("mcptool:{tname}:{fname}");
+                                if !self.emitted_tool_states.iter().any(|k| k == &key) {
+                                    self.emitted_tool_states.push(key);
+                                    if fname.is_empty() {
+                                        found_thoughts.push(format!("[mcp_tool] {tname}"));
+                                    } else {
+                                        found_thoughts.push(format!("[mcp_tool] {tname} | {fname}"));
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if remy
+                        .pointer("/goalStatusChanged/status")
+                        .and_then(Value::as_str)
+                        == Some("GOAL_STATUS_COMPLETED")
+                    {
+                        let key = "prog_done:completed".to_owned();
+                        if !self.emitted_tool_states.iter().any(|k| k == &key) {
+                            self.emitted_tool_states.push(key);
+                            found_thoughts.push("[progress_done] Selesai".to_owned());
+                        }
+                    }
+                }
+                if let Some(tps) = upd.get("toolProcessingState") {
+                    let st = tps.get("state").and_then(Value::as_str).unwrap_or("");
+                    let disp = tps
+                        .pointer("/toolData/toolDisplayName")
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .trim();
+                    if !disp.is_empty() && matches!(st, "STATE_PROCESSING" | "STATE_FINISHED") {
+                        let key = format!("{disp}:{st}");
+                        if !self.emitted_tool_states.iter().any(|k| k == &key) {
+                            self.emitted_tool_states.push(key);
+                            let label = if st == "STATE_PROCESSING" {
+                                format!("[mcp_tool] {disp}")
+                            } else {
+                                format!("[mcp_done] {disp}")
+                            };
+                            found_thoughts.push(label);
+                        }
+                    }
+                }
+            }
+        }
+
+        // 2. Detect Gemini Web RemyConfirmationActionCardVariant (Allow / Deny MCP tool permission card)
+        if let Some(children) = resp
+            .and_then(|r| r.pointer("/selectedParsedResponse/constrainedChildren"))
+            .and_then(Value::as_array)
+        {
+            for ch in children {
+                let is_confirm_variant = ch
+                    .pointer("/variant/__typename")
+                    .and_then(Value::as_str)
+                    == Some("RemyConfirmationActionCardVariant");
+                if is_confirm_variant
+                    && let Some(card_obj) =
+                        ch.pointer("/variant/actionCard/remyConfirmationCard")
+                {
+                    let header_text = card_obj
+                        .get("headerText")
+                        .and_then(Value::as_str)
+                        .unwrap_or("MCP Connector")
+                        .trim()
+                        .to_owned();
+                    let body_text = card_obj
+                        .get("bodyText")
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .trim()
+                        .to_owned();
+                    let mut details_parts = Vec::new();
+                    if let Some(details) = card_obj.get("collapsedDetails").and_then(Value::as_array) {
+                        for d in details {
+                            if let Some(bt) = d.get("bodyText").and_then(Value::as_str)
+                                && !bt.trim().is_empty()
+                            {
+                                details_parts.push(bt.trim().to_owned());
+                            }
+                        }
+                    }
+                    let primary = card_obj
+                        .get("groupedPrimaryActions")
+                        .and_then(Value::as_array)
+                        .and_then(|a| a.first())
+                        .or_else(|| {
+                            card_obj
+                                .get("primaryButtons")
+                                .and_then(Value::as_array)
+                                .and_then(|a| a.first())
+                        });
+                    let allow_label = primary
+                        .and_then(|p| p.get("labelText").and_then(Value::as_str))
+                        .unwrap_or("Allow")
+                        .trim()
+                        .to_owned();
+                    let allow_query = primary
+                        .and_then(|p| p.pointer("/action/userQuery").and_then(Value::as_str))
+                        .unwrap_or(&allow_label)
+                        .trim()
+                        .to_owned();
+
+                    let secondary = card_obj
+                        .get("secondaryNeverGroupedActions")
+                        .and_then(Value::as_array)
+                        .and_then(|a| a.first())
+                        .or_else(|| {
+                            card_obj
+                                .get("secondaryButtons")
+                                .and_then(Value::as_array)
+                                .and_then(|a| a.first())
+                        });
+                    let deny_label = secondary
+                        .and_then(|s| s.get("labelText").and_then(Value::as_str))
+                        .unwrap_or("Deny")
+                        .trim()
+                        .to_owned();
+                    let deny_query = secondary
+                        .and_then(|s| s.pointer("/action/userQuery").and_then(Value::as_str))
+                        .unwrap_or(&deny_label)
+                        .trim()
+                        .to_owned();
+
+                    let cur_cid = self
+                        .last_cursor
+                        .as_ref()
+                        .map(|c| c.conversation_id.clone())
+                        .unwrap_or_default();
+                    let cur_rid = self
+                        .last_cursor
+                        .as_ref()
+                        .map(|c| c.response_id.clone())
+                        .unwrap_or_default();
+                    let cur_rcid = self
+                        .last_cursor
+                        .as_ref()
+                        .map(|c| c.choice_id.clone())
+                        .unwrap_or_default();
+
+                    if !body_text.is_empty() || !header_text.is_empty() {
+                        confirmation_card = Some(crate::types::ConfirmationCard {
+                            header_text,
+                            body_text,
+                            details_text: details_parts.join("\n"),
+                            allow_label,
+                            allow_query,
+                            deny_label,
+                            deny_query,
+                            conversation_id: cur_cid,
+                            request_id: cur_rid,
+                            response_id: cur_rcid,
+                        });
+                        break;
+                    }
+                }
+            }
+        }
 
         if let Some(mr0) = resp
             .and_then(|r| r.get("modelResponses"))
@@ -2251,13 +2549,38 @@ impl WebChannelStreamParser {
         let will_be_final = phase_done || final_resp || state_complete;
 
         for th in found_thoughts {
+            let first_ln = th.lines().next().unwrap_or(&th).trim();
+            if !th.starts_with('[')
+                && self
+                    .emitted_tool_states
+                    .iter()
+                    .any(|k| k.strip_prefix("prog:") == Some(first_ln))
+            {
+                continue;
+            }
             if !self.emitted_thoughts.iter().any(|e| e == &th) {
                 self.emitted_thoughts.push(th.clone());
                 batch.thought_deltas.push(th);
             }
         }
 
+        if let Some(card) = confirmation_card {
+            batch.confirmation_card = Some(card);
+            self.is_final = true;
+            batch.is_final = true;
+            return Ok(batch);
+        }
+
         if let Some(raw_txt) = latest_text {
+            let raw_txt = if raw_txt.contains("googleusercontent.com/action_card_content/") {
+                raw_txt
+                    .lines()
+                    .filter(|l| !l.contains("googleusercontent.com/action_card_content/"))
+                    .collect::<Vec<_>>()
+                    .join("\n")
+            } else {
+                raw_txt
+            };
             let resolved_txt = resolve_webchannel_image_tags(
                 &raw_txt,
                 &self.resolved_images,
@@ -2441,5 +2764,129 @@ mod tests {
         assert_eq!(snap.last_model.as_deref(), Some("gemini-helium"));
 
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn test_webchannel_parses_mcp_confirmation_card() {
+        let mut p = WebChannelStreamParser::new();
+        let payload = serde_json::json!({
+            "data": {
+                "generate": {
+                    "phase": "STREAMING",
+                    "conversationId": "c_test123",
+                    "requestId": "r_req456",
+                    "turn": {
+                        "response": {
+                            "finalResponse": true,
+                            "selectedResponseId": "rc_resp789",
+                            "selectedParsedResponse": {
+                                "constrainedChildren": [{
+                                    "variant": {
+                                        "__typename": "RemyConfirmationActionCardVariant",
+                                        "actionCard": {
+                                            "remyConfirmationCard": {
+                                                "headerText": "Antigravity Omni Bridge MCP",
+                                                "bodyText": "Let Gemini use \"agy run command\" from Antigravity Omni Bridge MCP",
+                                                "groupedPrimaryActions": [{
+                                                    "labelText": "Izinkan",
+                                                    "action": {"userQuery": "Izinkan"}
+                                                }],
+                                                "secondaryNeverGroupedActions": [{
+                                                    "labelText": "Tolak",
+                                                    "action": {"userQuery": "Tolak"}
+                                                }],
+                                                "collapsedDetails": [{
+                                                    "headerText": "Details",
+                                                    "bodyText": "Tool: agy run command\n\n* command: echo hi"
+                                                }]
+                                            }
+                                        }
+                                    }
+                                }]
+                            },
+                            "modelResponses": [{
+                                "responseId": "rc_resp789",
+                                "textResponse": {
+                                    "text": " \n\nhttp://googleusercontent.com/action_card_content/abc"
+                                }
+                            }]
+                        }
+                    }
+                }
+            }
+        });
+        let batch = p.push_payload_json(&payload.to_string()).unwrap();
+        assert!(batch.is_final);
+        assert!(batch.text_deltas.is_empty());
+        let card = batch.confirmation_card.expect("confirmation card");
+        assert_eq!(card.header_text, "Antigravity Omni Bridge MCP");
+        assert_eq!(card.allow_label, "Izinkan");
+        assert_eq!(card.deny_label, "Tolak");
+        assert_eq!(card.conversation_id, "c_test123");
+        assert_eq!(card.request_id, "r_req456");
+        assert_eq!(card.response_id, "rc_resp789");
+        assert!(card.details_text.contains("agy run command"));
+    }
+
+    #[test]
+    fn test_webchannel_parses_remy_progress_steps() {
+        let mut p = WebChannelStreamParser::new();
+        let payload = serde_json::json!({
+            "data": {
+                "generate": {
+                    "phase": "STREAMING",
+                    "turn": {
+                        "response": {
+                            "statusUpdateResponses": [
+                                {
+                                    "remyProcessingState": {
+                                        "summary": "Checking Antigravity Omni Bridge connection status"
+                                    }
+                                },
+                                {
+                                    "remyProcessingState": {
+                                        "modelThoughtSummary": "Testing your custom MCP connection status\n\n"
+                                    }
+                                },
+                                {
+                                    "remyProcessingState": {
+                                        "toolCalls": [{
+                                            "name": "Antigravity Omni Bridge MCP",
+                                            "permissionId": {
+                                                "functionCallId": {
+                                                    "functionName": "agy_list_mcp_servers"
+                                                }
+                                            }
+                                        }]
+                                    }
+                                },
+                                {
+                                    "remyProcessingState": {
+                                        "goalStatusChanged": { "status": "GOAL_STATUS_COMPLETED" }
+                                    }
+                                }
+                            ],
+                            "modelResponses": [{
+                                "thoughts": {
+                                    "thoughtSteps": [{
+                                        "thoughtBody": "Testing your custom MCP connection status\n\n"
+                                    }]
+                                }
+                            }]
+                        }
+                    }
+                }
+            }
+        });
+        let batch = p.push_payload_json(&payload.to_string()).unwrap();
+        assert_eq!(
+            batch.thought_deltas,
+            vec![
+                "[progress] Checking Antigravity Omni Bridge connection status",
+                "[progress] Testing your custom MCP connection status",
+                "[mcp_tool] Antigravity Omni Bridge MCP | agy_list_mcp_servers",
+                "[progress_done] Selesai",
+            ]
+        );
     }
 }

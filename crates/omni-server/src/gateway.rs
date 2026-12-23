@@ -1014,9 +1014,55 @@ async fn chat_completions(
             .into_response();
     }
 
-    let (session_cursor, session_account) = existing_entry
-        .map(|e| (Some(e.cursor), e.account_id))
-        .unwrap_or((None, None));
+    let mcp_connector_name = headers
+        .get("x-omni-mcp-connector")
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    let is_confirmation_response = headers
+        .get("x-omni-confirmation-response")
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|s| s.trim() == "1" || s.eq_ignore_ascii_case("true"));
+    let explicit_parent_cursor = headers
+        .get("x-omni-parent-conversation-id")
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|cid| omni_gemini::ConversationCursor {
+            conversation_id: cid.to_owned(),
+            response_id: headers
+                .get("x-omni-parent-request-id")
+                .and_then(|v| v.to_str().ok())
+                .unwrap_or("")
+                .trim()
+                .to_owned(),
+            choice_id: headers
+                .get("x-omni-parent-response-id")
+                .and_then(|v| v.to_str().ok())
+                .unwrap_or("")
+                .trim()
+                .to_owned(),
+        });
+
+    if is_confirmation_response
+        && let Some(last_txt) = messages
+            .iter()
+            .rev()
+            .find_map(|m| m.get("content").and_then(Value::as_str))
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+    {
+        prompt = last_txt.to_owned();
+    }
+
+    let (session_cursor, session_account) = if explicit_parent_cursor.is_some() {
+        (explicit_parent_cursor, None)
+    } else {
+        existing_entry
+            .map(|e| (Some(e.cursor), e.account_id))
+            .unwrap_or((None, None))
+    };
     let next_sent_msg_count = messages.len() + 1;
     let saved_tool_nonce = if tools_present { Some(nonce.clone()) } else { None };
 
@@ -1049,12 +1095,14 @@ async fn chat_completions(
 
     if stream {
         let mut upstream_rx = match router
-            .stream_generate_with_cursor(
+            .stream_generate_with_options(
                 &model,
                 &prompt,
                 file_refs,
                 account_id.clone(),
                 session_cursor.clone(),
+                mcp_connector_name.clone(),
+                is_confirmation_response,
             )
             .await
         {
@@ -1105,6 +1153,23 @@ async fn chat_completions(
                             let _ = tx
                                 .send(Ok(Event::default().data(cursor_chunk.to_string())))
                                 .await;
+                        }
+                    }
+                    Ok(StreamEvent::ConfirmationCard(card)) => {
+                        let card_chunk = json!({
+                            "id": cid,
+                            "object": "chat.completion.chunk",
+                            "created": created_at,
+                            "model": model,
+                            "choices": [],
+                            "omni_confirmation_card": card,
+                        });
+                        if tx
+                            .send(Ok(Event::default().data(card_chunk.to_string())))
+                            .await
+                            .is_err()
+                        {
+                            return;
                         }
                     }
                     Ok(StreamEvent::Thought(th)) => {

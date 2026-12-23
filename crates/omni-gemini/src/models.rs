@@ -395,7 +395,11 @@ pub fn resolve_model_with_catalog(
 
     if let Some(cat) = catalog {
         if let Some(cm) = find_catalog_model(cat, base_name) {
-            let tm = think_override.unwrap_or(cm.default_think);
+            let tm = if cm.supports_thinking_level {
+                think_override.unwrap_or(cm.default_think)
+            } else {
+                cm.default_think
+            };
             let routing_variant_id = cm
                 .thinking_options
                 .iter()
@@ -423,7 +427,11 @@ pub fn resolve_model_with_catalog(
             for &(k, v) in def.extra_fields {
                 extra_fields.insert(k, v);
             }
-            let tm = think_override.unwrap_or(def.default_think);
+            let tm = if def.supports_thinking_level || def.mode_id != 1 {
+                think_override.unwrap_or(def.default_think)
+            } else {
+                def.default_think
+            };
             return Ok(ResolvedModel {
                 name: def.id.to_owned(),
                 mode_id: def.mode_id,
@@ -439,7 +447,11 @@ pub fn resolve_model_with_catalog(
         }
         let fallback_id = cat.best_default_model(default);
         if let Some(cm) = find_catalog_model(cat, &fallback_id) {
-            let tm = think_override.unwrap_or(cm.default_think);
+            let tm = if cm.supports_thinking_level {
+                think_override.unwrap_or(cm.default_think)
+            } else {
+                cm.default_think
+            };
             let routing_variant_id = cm
                 .thinking_options
                 .iter()
@@ -473,7 +485,11 @@ pub fn resolve_model_with_catalog(
         extra_fields.insert(k, v);
     }
 
-    let tm = think_override.unwrap_or(def.default_think);
+    let tm = if def.supports_thinking_level || def.mode_id != 1 {
+        think_override.unwrap_or(def.default_think)
+    } else {
+        def.default_think
+    };
     Ok(ResolvedModel {
         name: def.id.to_owned(),
         mode_id: def.mode_id,

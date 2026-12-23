@@ -45,6 +45,7 @@ pub fn default_settings() -> Value {
         "step_delay_sec": 0.15,
         "max_concurrent_workers": 2,
         "tool_engine_mode": "local",
+        "mcp_connector_name": "Antigravity Omni Bridge MCP",
         "mcp_ngrok_password": "",
         "tool_permission_mode": "auto_allow",
         "notifications_enabled": true,

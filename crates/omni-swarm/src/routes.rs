@@ -24,8 +24,8 @@ use crate::harness::{
     resolve_workspace_dir, save_settings,
 };
 use crate::worker::{
-    compact_session, dispatch_coordinator_prompt, execute_tool, post_message_with_p2p,
-    session_path, spawn_worker_chat,
+    compact_session, dispatch_confirmation_response, dispatch_coordinator_prompt, execute_tool,
+    post_message_with_p2p, session_path, spawn_worker_chat,
 };
 
 #[derive(Embed)]
@@ -87,6 +87,7 @@ pub fn swarm_router(state: Arc<SwarmState>) -> Router {
         .route("/api/swarms/{sid}/delete", post(delete_swarm))
         .route("/api/swarms/{sid}/workspace", post(set_workspace))
         .route("/api/swarms/{sid}/post", post(post_swarm_message))
+        .route("/api/swarms/{sid}/confirm", post(confirm_swarm_tool))
         .route("/api/swarms/{sid}/spawn", post(spawn_swarm_worker))
         .route("/api/swarms/{sid}/compact", post(compact_swarm_session))
         .route("/api/swarms/{sid}/undo", post(undo_swarm_file))
@@ -514,6 +515,28 @@ async fn post_swarm_message(
                 let (st, msg) = err_status(&e);
                 json_resp(st, json!({"ok": false, "error": msg}))
             }
+        }
+    }
+}
+
+async fn confirm_swarm_tool(
+    State(state): State<Arc<SwarmState>>,
+    AxumPath(sid): AxumPath<String>,
+    axum::Json(body): axum::Json<Value>,
+) -> Response {
+    let worker = body
+        .get("worker")
+        .and_then(|v| v.as_str())
+        .unwrap_or("coordinator");
+    let decision = body
+        .get("decision")
+        .and_then(|v| v.as_str())
+        .unwrap_or("allow");
+    match dispatch_confirmation_response(&state, &sid, worker, decision) {
+        Ok(v) => json_resp(StatusCode::OK, v),
+        Err(e) => {
+            let (st, msg) = err_status(&e);
+            json_resp(st, json!({"ok": false, "error": msg}))
         }
     }
 }

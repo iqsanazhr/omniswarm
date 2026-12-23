@@ -54,6 +54,13 @@ pub(super) async fn api_tunnel_start(
         if let Some(r) = v.get("restart_existing_ngrok").and_then(Value::as_bool) {
             restart_existing_ngrok = r;
         }
+        if let Some(aah) = v.get("always_allow_hints").and_then(Value::as_bool) {
+            cfg.server.mcp_always_allow_hints = aah;
+        } else if cfg.tunnel.mode.eq_ignore_ascii_case("ngrok") {
+            // Enable friendly MCP annotations automatically when exposing MCP via ngrok
+            // so Gemini Web Connectors respect "Always Allow" for local tools.
+            cfg.server.mcp_always_allow_hints = true;
+        }
     }
     cfg.tunnel.target_port = cfg.server.port;
     if let Err(e) = cfg.validate() {
