@@ -1562,6 +1562,48 @@ fn run_serve(args: ServeArgs) -> i32 {
                     for h in handles {
                         let _ = h.await;
                     }
+                    // Immediately populate live 5-hour & weekly usage quotas via warm same-origin
+                    // Chromium pages (zero 401 DBSC risk), then refresh periodically every 60s.
+                    let sync_all_native_quotas = |st: Arc<AppState>| async move {
+                        let now_s = crate::auth::unix_now();
+                        let acc_ids: Vec<String> = st
+                            .account_pool
+                            .list_sessions()
+                            .into_iter()
+                            .filter(|a| {
+                                a.enabled
+                                    && a.status != "disabled"
+                                    && st
+                                        .native_engine
+                                        .resolve_profile_for_account(Some(&a.id))
+                                        .is_some()
+                                    && st
+                                        .account_pool
+                                        .get_realtime_quota(&a.id)
+                                        .is_none_or(|rq| rq.is_stale(now_s))
+                            })
+                            .map(|a| a.id)
+                            .collect();
+                        let mut qh = Vec::with_capacity(acc_ids.len());
+                        for aid in acc_ids {
+                            let st_one = Arc::clone(&st);
+                            qh.push(tokio::spawn(async move {
+                                let _ = tokio::time::timeout(
+                                    std::time::Duration::from_secs(12),
+                                    st_one.web_client.sync_account_usage_quota_native_only(&aid),
+                                )
+                                .await;
+                            }));
+                        }
+                        for h in qh {
+                            let _ = h.await;
+                        }
+                    };
+                    sync_all_native_quotas(Arc::clone(&st_warm)).await;
+                    loop {
+                        tokio::time::sleep(std::time::Duration::from_secs(60)).await;
+                        sync_all_native_quotas(Arc::clone(&st_warm)).await;
+                    }
                 });
             }
             let _ = st_bg.sync_models_now().await;

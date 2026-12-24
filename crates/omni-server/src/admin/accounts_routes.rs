@@ -438,7 +438,14 @@ pub(super) async fn api_usage_get(
         .list_sessions()
         .into_iter()
         .filter(|a| {
-            if !a.enabled || a.status == "disabled" || a.cookie_str.trim().is_empty() {
+            if !a.enabled || a.status == "disabled" {
+                return false;
+            }
+            let has_native = state
+                .native_engine
+                .resolve_profile_for_account(Some(&a.id))
+                .is_some();
+            if !has_native && a.cookie_str.trim().is_empty() {
                 return false;
             }
             if let Some(ref af) = q.account_id
@@ -457,8 +464,21 @@ pub(super) async fn api_usage_get(
         })
         .map(|a| a.id)
         .collect();
-    for aid in stale_ids {
-        let _ = state.web_client.sync_account_usage_quota_for(&aid).await;
+    if !stale_ids.is_empty() {
+        let mut handles = Vec::with_capacity(stale_ids.len());
+        for aid in stale_ids {
+            let st = Arc::clone(&state);
+            handles.push(tokio::spawn(async move {
+                let _ = tokio::time::timeout(
+                    std::time::Duration::from_secs(12),
+                    st.web_client.sync_account_usage_quota_for(&aid),
+                )
+                .await;
+            }));
+        }
+        for h in handles {
+            let _ = h.await;
+        }
     }
     let report = match state.db.lock() {
         Ok(g) => build_usage_report(

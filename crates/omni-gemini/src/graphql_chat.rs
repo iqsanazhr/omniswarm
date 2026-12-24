@@ -99,6 +99,10 @@ pub fn is_canned_gemini_error(text: &str) -> bool {
         || low.starts_with("something went wrong")
         || low.contains("sepertinya ada masalah")
         || low.starts_with("terjadi kesalahan")
+        || low.contains("saya adalah model bahasa, dan saya tidak dirancang untuk itu")
+        || low.contains("saya tidak bisa membantu karena saya hanya model bahasa")
+        || low.contains("i'm just a language model, so i can't help")
+        || low.contains("i am a language model and i'm not designed")
         || (has_error_cue && has_deflection_tail)
 }
 
@@ -535,7 +539,7 @@ pub fn parse_graphql_chat_frames_detailed(
     };
 
     Ok(GraphqlChatParsed {
-        text: best_text,
+        text: crate::protocol::clean_text(&best_text, true),
         thought,
         cursor,
         telemetry,
@@ -884,5 +888,25 @@ mod tests {
         let cur = parsed.cursor.unwrap();
         assert_eq!(cur.response_id, "r_t1");
         assert_eq!(cur.choice_id, "rc_t1");
+    }
+
+    #[test]
+    fn test_is_canned_gemini_error_detects_en_and_id_nudge_refusals() {
+        assert!(is_canned_gemini_error(
+            "I'm having a hard time fulfilling your request. Can I help you with something else instead?"
+        ));
+        assert!(is_canned_gemini_error(
+            "I encountered an error doing what you asked. Could you try again?"
+        ));
+        assert!(is_canned_gemini_error(
+            "Saya adalah model bahasa, dan saya tidak dirancang untuk itu."
+        ));
+        assert!(is_canned_gemini_error(
+            "Saya tidak bisa membantu karena saya hanya model bahasa."
+        ));
+        // Normal informative answers mentioning language models must not trigger false positives
+        assert!(!is_canned_gemini_error(
+            "Model bahasa besar (LLM) seperti Gemini memproses token secara autoregresif untuk membantu pemrograman, analisis data, dan penulisan dokumen teknis secara akurat."
+        ));
     }
 }

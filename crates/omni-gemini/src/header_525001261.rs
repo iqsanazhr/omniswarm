@@ -43,22 +43,24 @@ fn push_pb_str(buf: &mut Vec<u8>, field: u32, s: &str) {
 
 impl BardAppMetadata {
     /// Encodes `BardApplicationMetadata` into base64 protobuf wire format
-    /// for the `x-goog-ext-525001261-bin` header.
+    /// for the `x-goog-ext-525001261-bin` header (aligned with Gemini Web 2026).
     pub fn encode_525001261_bin(&self) -> String {
-        let mut buf = Vec::with_capacity(96);
+        let mut buf = Vec::with_capacity(160);
         push_pb_varint(&mut buf, 1, 1); // requestSource = 1 (Web)
         if let Some(ref mid) = self.mode_id
             && !mid.trim().is_empty()
         {
             push_pb_str(&mut buf, 5, mid.trim());
         }
-        push_pb_str(&mut buf, 7, "en-US");
+        push_pb_str(&mut buf, 7, "id");
         push_pb_varint(&mut buf, 8, u64::from(self.is_temporary_chat));
 
-        let mut caps = Vec::with_capacity(4);
-        push_varint(&mut caps, 4);
-        push_varint(&mut caps, 33);
+        let mut caps = Vec::with_capacity(16);
+        for cap in [4u64, 33, 22, 5, 6, 8, 16, 19, 20, 38, 41] {
+            push_varint(&mut caps, cap);
+        }
         push_pb_bytes(&mut buf, 9, &caps);
+        push_pb_varint(&mut buf, 12, 2);
 
         if let Some(mc) = self.mode_category
             && mc > 0
@@ -70,11 +72,14 @@ impl BardAppMetadata {
         {
             push_pb_varint(&mut buf, 16, tl as u64);
         }
+        let req_uuid = uuid::Uuid::new_v4().to_string().to_ascii_uppercase();
+        push_pb_str(&mut buf, 17, &req_uuid);
         if let Some(ref bl) = self.gemini_bl
             && !bl.trim().is_empty()
         {
-            let mut sub = Vec::with_capacity(bl.len() + 4);
+            let mut sub = Vec::with_capacity(bl.len() + 8);
             push_pb_str(&mut sub, 1, bl.trim());
+            sub.extend_from_slice(&[0x2a, 0x02, 0x08, 0x03]);
             push_pb_bytes(&mut buf, 18, &sub);
         }
         if let Some(ref mv) = self.mode_variant_id
@@ -87,6 +92,8 @@ impl BardAppMetadata {
         {
             push_pb_str(&mut buf, 26, rv.trim());
         }
+        push_pb_str(&mut buf, 28, "Asia/Jakarta");
+        push_pb_bytes(&mut buf, 29, &[0x08, 0x01, 0x28, 0x01]);
 
         B64.encode(&buf)
     }

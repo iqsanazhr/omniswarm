@@ -1030,7 +1030,7 @@ async fn get_omni_accounts(State(state): State<Arc<SwarmState>>) -> Response {
         .or_else(|| data.as_array().cloned())
         .unwrap_or_default();
 
-    let (u_code, u_data) = state.admin_json("GET", "/api/usage?range=24h", None, 8).await;
+    let (u_code, u_data) = state.admin_json("GET", "/api/usage?range=24h", None, 12).await;
     if (200..300).contains(&u_code)
         && let Some(u_accs) = u_data.get("accounts").and_then(|v| v.as_array())
     {

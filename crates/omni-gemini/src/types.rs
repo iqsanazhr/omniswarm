@@ -4,7 +4,7 @@ use thiserror::Error;
 pub const DEFAULT_BOOTSTRAP_QUERY_SIG: &str = "2/RSomLNUWum19Z2sn6Uzb1xQLCQYBfa4uN4c4q51Aj+w=";
 pub const DEFAULT_USAGE_QUERY_SIG: &str = "2/5lDNmBrHIZkSoin7wYb4bP/STTnKMgWgTsrorauoKeg=";
 pub const CATALOG_TTL_SECS: u64 = 1800;
-pub const USAGE_QUOTA_TTL_SECS: u64 = 60;
+pub const USAGE_QUOTA_TTL_SECS: u64 = 45;
 
 #[derive(Debug, Error)]
 pub enum GeminiError {

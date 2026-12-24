@@ -55,6 +55,7 @@ pub use multimodal::{
 };
 pub use protocol::{
     ConversationCursor, GeminiError, WrbStreamParser, clean_text, extract_response_text,
+    safe_stream_prefix_len, unwrap_google_search_custom_urls,
 };
 pub use types::ConfirmationCard;
 pub use remy_protocol::{

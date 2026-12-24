@@ -186,6 +186,134 @@ pub fn build_stream_generate_body(
     ser.finish()
 }
 
+fn hex_val(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}
+
+/// Percent-decodes `%XX` sequences into UTF-8 while preserving literal `+`
+/// characters and leaving malformed `%` escapes untouched.
+fn percent_decode_preserve_plus(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out: Vec<u8> = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%'
+            && i + 2 < bytes.len()
+            && let (Some(hi), Some(lo)) = (hex_val(bytes[i + 1]), hex_val(bytes[i + 2]))
+        {
+            out.push((hi << 4) | lo);
+            i += 3;
+            continue;
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8(out).unwrap_or_else(|e| String::from_utf8_lossy(e.as_bytes()).into_owned())
+}
+
+/// Unwraps Google Search redirect/sanitization wrappers that Gemini Web injects
+/// around internal Antigravity custom-protocol links (`sidecar://`, `file://`,
+/// `conversation://`), while leaving normal Google Search URLs untouched.
+pub fn unwrap_google_search_custom_urls(text: &str) -> String {
+    static GOOGLE_CUSTOM_URL_RE: OnceLock<Regex> = OnceLock::new();
+    let re = GOOGLE_CUSTOM_URL_RE.get_or_init(|| {
+        Regex::new(
+            r#"(?i)https?://(?:www\.)?google\.com/search\?q=((?:sidecar|file|conversation)(?::|%3A)(?://|%2F%2F)[^)\s"'`]+)"#,
+        )
+        .expect("valid google custom url regex")
+    });
+    re.replace_all(text, |caps: &regex::Captures| {
+        percent_decode_preserve_plus(&caps[1])
+    })
+    .into_owned()
+}
+
+/// Returns the safe UTF-8 byte boundary prefix length of `text` that can be
+/// emitted during streaming without splitting an in-progress Google Search
+/// wrapper around a `sidecar://`, `file://`, or `conversation://` URL.
+pub fn safe_stream_prefix_len(text: &str) -> usize {
+    const GOOGLE_SEARCH_PREFIXES: &[&str] = &[
+        "https://www.google.com/search?q=",
+        "http://www.google.com/search?q=",
+        "https://google.com/search?q=",
+        "http://google.com/search?q=",
+    ];
+    const CUSTOM_SCHEME_PREFIXES: &[&str] = &[
+        "sidecar://",
+        "sidecar%3a%2f%2f",
+        "sidecar%3a//",
+        "sidecar:%2f%2f",
+        "file://",
+        "file%3a%2f%2f",
+        "file%3a//",
+        "file:%2f%2f",
+        "conversation://",
+        "conversation%3a%2f%2f",
+        "conversation%3a//",
+        "conversation:%2f%2f",
+    ];
+    const MAX_PREFIX_LEN: usize = 32; // "https://www.google.com/search?q=".len()
+
+    let tail_start = text
+        .char_indices()
+        .rev()
+        .find(|&(_, ch)| matches!(ch, ')' | '"' | '\'' | '`') || ch.is_whitespace())
+        .map(|(idx, ch)| idx + ch.len_utf8())
+        .unwrap_or(0);
+
+    let tail = &text[tail_start..];
+    if tail.is_empty() {
+        return text.len();
+    }
+
+    // ASCII lowercasing preserves exact UTF-8 byte indices and char boundaries.
+    let tail_lower = tail.to_ascii_lowercase();
+
+    // 1. Check if `tail` already contains a complete Google Search prefix.
+    let mut rightmost_match: Option<(usize, usize)> = None;
+    for prefix in GOOGLE_SEARCH_PREFIXES {
+        if let Some(pos) = tail_lower.rfind(prefix)
+            && (pos == 0 || !tail_lower.as_bytes()[pos - 1].is_ascii_alphanumeric())
+            && rightmost_match.is_none_or(|(best_pos, _)| pos > best_pos)
+        {
+            rightmost_match = Some((pos, prefix.len()));
+        }
+    }
+
+    if let Some((pos, prefix_len)) = rightmost_match {
+        let after_q = &tail_lower[pos + prefix_len..];
+        if CUSTOM_SCHEME_PREFIXES
+            .iter()
+            .any(|p| p.starts_with(after_q) || after_q.starts_with(p))
+        {
+            return tail_start + pos;
+        }
+        return text.len();
+    }
+
+    // 2. Otherwise check if `tail` ends with a partial prefix of a Google Search URL.
+    let scan_from = tail.len().saturating_sub(MAX_PREFIX_LEN);
+    for (idx, _) in tail.char_indices() {
+        if idx < scan_from {
+            continue;
+        }
+        if idx > 0 && tail.as_bytes()[idx - 1].is_ascii_alphanumeric() {
+            continue;
+        }
+        let sub = &tail_lower[idx..];
+        if !sub.is_empty() && GOOGLE_SEARCH_PREFIXES.iter().any(|p| p.starts_with(sub)) {
+            return tail_start + idx;
+        }
+    }
+
+    text.len()
+}
+
 pub fn clean_text(text: &str, strip: bool) -> String {
     static CODE_REF_RE: OnceLock<Regex> = OnceLock::new();
     static CARD_RE: OnceLock<Regex> = OnceLock::new();
@@ -242,11 +370,12 @@ pub fn clean_text(text: &str, strip: bool) -> String {
     let step6 = steps_wrap_re.replace_all(&step5, "");
     let step7 = cite_re.replace_all(&step6, "");
     let step7b = followup_re.replace_all(&step7, "");
+    let step7c = unwrap_google_search_custom_urls(&step7b);
     if strip {
-        let step8 = multi_nl_re.replace_all(&step7b, "\n\n");
+        let step8 = multi_nl_re.replace_all(&step7c, "\n\n");
         step8.trim().to_owned()
     } else {
-        step7b.into_owned()
+        step7c
     }
 }
 
@@ -428,6 +557,7 @@ pub struct WrbDeltaBatch {
 pub struct WrbStreamParser {
     line_buf: String,
     emitted_raw: String,
+    emitted_clean: String,
     emitted_thoughts: Vec<String>,
     pub last_cursor: Option<ConversationCursor>,
     pub resolved_mode_category: Option<i64>,
@@ -491,44 +621,57 @@ impl WrbStreamParser {
                 batch.thought_deltas.push(th);
             }
             for t in parsed.texts {
-                if t == self.emitted_raw || self.emitted_raw.starts_with(&t) {
-                    continue;
-                }
-                if let Some(suffix) = t.strip_prefix(&self.emitted_raw) {
-                    let delta = clean_text(suffix, false);
+                if t != self.emitted_raw && !self.emitted_raw.starts_with(&t) {
                     self.emitted_raw = t;
-                    if !delta.is_empty() {
-                        batch.text_deltas.push(delta);
-                    }
-                } else {
-                    // Longest common char-boundary prefix so minor trailing revisions never crash stream
-                    let common = common_char_prefix_bytes(&self.emitted_raw, &t);
-                    let suffix = &t[common..];
-                    let delta = clean_text(suffix, false);
-                    self.emitted_raw = t;
-                    if !delta.is_empty() {
-                        batch.text_deltas.push(delta);
-                    }
                 }
+            }
+            if !self.emitted_raw.is_empty() {
+                self.emit_cleaned_delta(parsed.is_final, &mut batch.text_deltas);
             }
         }
         Ok(batch)
     }
 
-    pub fn finish(&mut self) -> Result<Vec<String>, GeminiError> {
-        if self.line_buf.is_empty() {
-            return Ok(Vec::new());
+    fn emit_cleaned_delta(&mut self, flush_all: bool, out: &mut Vec<String>) {
+        let safe_end = if flush_all {
+            self.emitted_raw.len()
+        } else {
+            safe_stream_prefix_len(&self.emitted_raw)
+        };
+        let cleaned = clean_text(&self.emitted_raw[..safe_end], false);
+        if cleaned == self.emitted_clean || self.emitted_clean.starts_with(&cleaned) {
+            return;
         }
-        self.line_buf.push('\n');
-        self.push_chunk("")
+        if let Some(suffix) = cleaned.strip_prefix(&self.emitted_clean) {
+            if !suffix.is_empty() {
+                out.push(suffix.to_owned());
+            }
+            self.emitted_clean = cleaned;
+        } else {
+            let common = common_char_prefix_bytes(&self.emitted_clean, &cleaned);
+            let suffix = &cleaned[common..];
+            if !suffix.is_empty() {
+                out.push(suffix.to_owned());
+            }
+            self.emitted_clean = cleaned;
+        }
+    }
+
+    pub fn finish(&mut self) -> Result<Vec<String>, GeminiError> {
+        Ok(self.finish_detailed()?.text_deltas)
     }
 
     pub fn finish_detailed(&mut self) -> Result<WrbDeltaBatch, GeminiError> {
-        if self.line_buf.is_empty() {
-            return Ok(WrbDeltaBatch::default());
+        let mut batch = if !self.line_buf.is_empty() {
+            self.line_buf.push('\n');
+            self.push_chunk_detailed("")?
+        } else {
+            WrbDeltaBatch::default()
+        };
+        if !self.emitted_raw.is_empty() {
+            self.emit_cleaned_delta(true, &mut batch.text_deltas);
         }
-        self.line_buf.push('\n');
-        self.push_chunk_detailed("")
+        Ok(batch)
     }
 }
 
@@ -650,5 +793,133 @@ mod tests {
         assert!(b2.thought_deltas.is_empty());
         assert_eq!(parser.resolved_mode_category, Some(3));
         assert_eq!(parser.resolved_thinking_level, Some(1));
+    }
+
+    #[test]
+    fn test_unwrap_google_search_custom_urls_sidecar_file_conversation() {
+        // Partially percent-encoded sidecar:// link inside Markdown
+        let partially_encoded =
+            "[Open the Swarm UI](https://www.google.com/search?q=sidecar://swarm/swarm_board/%3Fauto_open%3Dfalse)";
+        assert_eq!(
+            clean_text(partially_encoded, false),
+            "[Open the Swarm UI](sidecar://swarm/swarm_board/?auto_open=false)"
+        );
+
+        // Fully percent-encoded sidecar:// link (including query & ampersand)
+        let fully_encoded =
+            "[Open the Swarm UI](https://www.google.com/search?q=sidecar%3A%2F%2Fswarm%2Fswarm_board%2F%3Fauto_open%3Dfalse%26tab%3D1)";
+        assert_eq!(
+            clean_text(fully_encoded, false),
+            "[Open the Swarm UI](sidecar://swarm/swarm_board/?auto_open=false&tab=1)"
+        );
+
+        // file:/// link with fragment, spaces (%20), and literal '+' preserved
+        let file_wrapped =
+            "Lihat [file.rs](https://www.google.com/search?q=file:///C:/path/my%20dir/a+b/file.rs%23L10-L20) dan [enc](https://google.com/search?q=file%3A%2F%2F%2FC%3A%2Fpath%2Fto%2Ffile.rs%23L10-L20)";
+        assert_eq!(
+            clean_text(file_wrapped, false),
+            "Lihat [file.rs](file:///C:/path/my dir/a+b/file.rs#L10-L20) dan [enc](file:///C:/path/to/file.rs#L10-L20)"
+        );
+
+        // conversation:// link
+        let conv_wrapped =
+            "[Prev chat](https://www.google.com/search?q=conversation://06fdf8e7-d936-4305-b024-b8a2ed37a254) / [Enc](http://www.google.com/search?q=conversation%3A%2F%2F06fdf8e7-d936-4305-b024-b8a2ed37a254)";
+        assert_eq!(
+            clean_text(conv_wrapped, false),
+            "[Prev chat](conversation://06fdf8e7-d936-4305-b024-b8a2ed37a254) / [Enc](conversation://06fdf8e7-d936-4305-b024-b8a2ed37a254)"
+        );
+
+        // Normal Google Search links MUST remain completely untouched
+        let normal_search =
+            "Cari di [Google](https://www.google.com/search?q=rust+lang) atau https://www.google.com/search?q=sidecar+pattern";
+        assert_eq!(clean_text(normal_search, false), normal_search);
+    }
+
+    #[test]
+    fn test_wrb_stream_parser_chunk_split_mid_google_search_url() {
+        let make_line = |txt: &str, is_final: bool| {
+            let mut inner: Vec<serde_json::Value> = vec![serde_json::Value::Null; 15];
+            inner[1] = serde_json::json!(["c_u1", "r_u1"]);
+            inner[4] = serde_json::json!([["rc_u1", [txt]]]);
+            inner[14] = serde_json::json!(is_final);
+            format!(
+                "{}\n",
+                serde_json::json!([["wrb.fr", null, serde_json::to_string(&inner).unwrap()]])
+            )
+        };
+
+        let mut parser = WrbStreamParser::new();
+        let mut out = String::new();
+
+        // Chunk 1 splits right inside https://www.goo
+        let c1 = parser
+            .push_chunk_detailed(&make_line(
+                "Buka panel: [Open the Swarm UI](https://www.goo",
+                false,
+            ))
+            .unwrap();
+        for d in c1.text_deltas {
+            out.push_str(&d);
+        }
+        assert_eq!(out, "Buka panel: [Open the Swarm UI](");
+
+        // Chunk 2 splits mid-URL inside %3F percent-escape
+        let c2 = parser
+            .push_chunk_detailed(&make_line(
+                "Buka panel: [Open the Swarm UI](https://www.google.com/search?q=sidecar://swarm/swarm_board/%3",
+                false,
+            ))
+            .unwrap();
+        for d in c2.text_deltas {
+            out.push_str(&d);
+        }
+        assert_eq!(out, "Buka panel: [Open the Swarm UI](");
+
+        // Chunk 3 completes the URL and closing paren
+        let c3 = parser
+            .push_chunk_detailed(&make_line(
+                "Buka panel: [Open the Swarm UI](https://www.google.com/search?q=sidecar://swarm/swarm_board/%3Fauto_open%3Dfalse) sekarang.",
+                true,
+            ))
+            .unwrap();
+        for d in c3.text_deltas {
+            out.push_str(&d);
+        }
+        assert_eq!(
+            out,
+            "Buka panel: [Open the Swarm UI](sidecar://swarm/swarm_board/?auto_open=false) sekarang."
+        );
+        assert!(!out.contains("google.com/search"));
+    }
+
+    #[test]
+    fn test_wrb_stream_parser_bare_url_flushed_on_finish() {
+        let make_line = |txt: &str| {
+            let inner = serde_json::json!([
+                null,
+                ["c_u2", "r_u2"],
+                null,
+                null,
+                [["rc_u2", [txt]]]
+            ])
+            .to_string();
+            format!("{}\n", serde_json::json!([["wrb.fr", null, inner]]))
+        };
+
+        let mut parser = WrbStreamParser::new();
+        let mut out = String::new();
+        for d in parser
+            .push_chunk(&make_line(
+                "Link: https://www.google.com/search?q=conversation://abc-123",
+            ))
+            .unwrap()
+        {
+            out.push_str(&d);
+        }
+        assert_eq!(out, "Link: ");
+        for d in parser.finish().unwrap() {
+            out.push_str(&d);
+        }
+        assert_eq!(out, "Link: conversation://abc-123");
     }
 }

@@ -3,6 +3,8 @@ use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant};
 
 static DIRECT_H2_COOLDOWN_UNTIL: AtomicU64 = AtomicU64::new(0);
+static GGRAPH_NUDGE_COOLDOWN_UNTIL: AtomicU64 = AtomicU64::new(0);
+const GGRAPH_NUDGE_COOLDOWN_SECS: u64 = 180;
 
 use futures_util::StreamExt;
 use reqwest::Client;
@@ -373,7 +375,7 @@ impl GeminiWebClient {
         Ok((cat, warn))
     }
 
-    pub async fn sync_account_usage_quota_for(
+    pub async fn sync_account_usage_quota_native_only(
         &self,
         account_id: &str,
     ) -> Result<crate::catalog::RealtimeUsageQuota, String> {
@@ -381,19 +383,52 @@ impl GeminiWebClient {
             .pool
             .get_by_id(account_id)
             .ok_or_else(|| format!("account not found: {account_id}"))?;
-        // Prefer zero-401 same-origin quota fetch via built-in NativeBrowserEngine when bound
-        let native_opt = self.native_engine.read().ok().and_then(|g| g.clone());
-        if let Some(ref native) = native_opt
-            && let Some(profile_id) = native.resolve_profile_for_account(Some(account_id))
-            && let Ok(quota) = native
-                .fetch_usage_quota(&profile_id, acc.auth_user.as_deref(), None)
-                .await
+        let native = self
+            .native_engine
+            .read()
+            .ok()
+            .and_then(|g| g.clone())
+            .ok_or_else(|| "native browser engine unavailable".to_owned())?;
+        let profile_id = native
+            .resolve_profile_for_account(Some(account_id))
+            .ok_or_else(|| format!("no native profile bound for account {account_id}"))?;
+        match native
+            .fetch_usage_quota(&profile_id, acc.auth_user.as_deref(), None)
+            .await
         {
-            self.pool.set_realtime_quota(account_id, quota.clone());
+            Ok(quota) => {
+                self.pool.set_realtime_quota(account_id, quota.clone());
+                Ok(quota)
+            }
+            Err(first_err) => {
+                // Retry once with live-discovered UsagePageQuery signature if Google rotated it
+                if let Ok(live_sig) = crate::catalog::discover_usage_query_signature(&self.client).await
+                    && !live_sig.trim().is_empty()
+                    && let Ok(quota) = native
+                        .fetch_usage_quota(&profile_id, acc.auth_user.as_deref(), Some(&live_sig))
+                        .await
+                {
+                    self.pool.set_realtime_quota(account_id, quota.clone());
+                    return Ok(quota);
+                }
+                Err(first_err)
+            }
+        }
+    }
+
+    pub async fn sync_account_usage_quota_for(
+        &self,
+        account_id: &str,
+    ) -> Result<crate::catalog::RealtimeUsageQuota, String> {
+        if let Ok(quota) = self.sync_account_usage_quota_native_only(account_id).await {
             return Ok(quota);
         }
+        let acc = self
+            .pool
+            .get_by_id(account_id)
+            .ok_or_else(|| format!("account not found: {account_id}"))?;
         if acc.cookie_str.trim().is_empty() {
-            return Err("account cookie is empty".to_owned());
+            return Err("account cookie is empty and native browser fetch failed".to_owned());
         }
         let quota = crate::catalog::fetch_account_usage_quota(&self.client, &acc, None)
             .await
@@ -730,21 +765,99 @@ impl GeminiWebClient {
                         } else {
                             active_resolved.thinking_level_name.clone()
                         };
-                        let mut wc_levels: Vec<(String, i64)> =
-                            vec![(initial_wc_thinking.clone(), active_resolved.think_mode)];
-                        // Fast WebChannel fallback before touching slow 30-75s legacy StreamGenerate:
-                        // - Neon Low -> retry Medium on WebChannel
-                        // - Helium Medium/High -> retry Standard on WebChannel if Google rejects elevated thinking on FAST mode
-                        if active_resolved.name == "gemini-4-neon"
-                            && initial_wc_thinking == "THINKING_LEVEL_STANDARD"
-                        {
-                            wc_levels.push(("THINKING_LEVEL_MEDIUM".to_owned(), 4));
+                        let is_mcp_or_confirm =
+                            req.mcp_connector_name.is_some() || req.is_confirmation_response;
+                        let ggraph_on_cooldown =
+                            unix_now_secs() < GGRAPH_NUDGE_COOLDOWN_UNTIL.load(Ordering::Relaxed);
+                        // Each attempt is `(thinking_level_name, think_num, feature_mode_override)`.
+                        // On non-task chat, Google's GGRAPH backend can return `containsFallbackForSignedInNudge`
+                        // / canned refusal while OXYGEN (`FEATURE_MODE_REMY`) succeeds cleanly with the exact
+                        // requested model & thinking level (Auto, Helium, Neon Low/Medium/High).
+                        // We adaptively failover GGRAPH -> OXYGEN and keep a 180s cooldown so subsequent
+                        // non-task turns stay fast without paying a failed GGRAPH round-trip every turn.
+                        let mut wc_attempts: Vec<(String, i64, Option<String>)> = Vec::new();
+                        if active_resolved.task_mode {
+                            wc_attempts.push((
+                                initial_wc_thinking.clone(),
+                                active_resolved.think_mode,
+                                Some("FEATURE_MODE_REMY".to_owned()),
+                            ));
+                        } else if is_mcp_or_confirm {
+                            wc_attempts.push((
+                                initial_wc_thinking.clone(),
+                                active_resolved.think_mode,
+                                None,
+                            ));
+                        } else if ggraph_on_cooldown {
+                            wc_attempts.push((
+                                initial_wc_thinking.clone(),
+                                active_resolved.think_mode,
+                                Some("FEATURE_MODE_REMY".to_owned()),
+                            ));
+                            wc_attempts.push((
+                                initial_wc_thinking.clone(),
+                                active_resolved.think_mode,
+                                None,
+                            ));
+                        } else {
+                            wc_attempts.push((
+                                initial_wc_thinking.clone(),
+                                active_resolved.think_mode,
+                                None,
+                            ));
+                            wc_attempts.push((
+                                initial_wc_thinking.clone(),
+                                active_resolved.think_mode,
+                                Some("FEATURE_MODE_REMY".to_owned()),
+                            ));
+                        }
+                        // Secondary thinking-level fallback only if Google rejects the requested level itself.
+                        let fallback_fm = if active_resolved.task_mode || !is_mcp_or_confirm {
+                            Some("FEATURE_MODE_REMY".to_owned())
+                        } else {
+                            None
+                        };
+                        if active_resolved.name == "gemini-4-neon" && !active_resolved.task_mode {
+                            match initial_wc_thinking.as_str() {
+                                "THINKING_LEVEL_STANDARD" => {
+                                    wc_attempts.push((
+                                        "THINKING_LEVEL_MEDIUM".to_owned(),
+                                        4,
+                                        fallback_fm,
+                                    ));
+                                }
+                                "THINKING_LEVEL_MEDIUM" => {
+                                    wc_attempts.push((
+                                        "THINKING_LEVEL_STANDARD".to_owned(),
+                                        1,
+                                        fallback_fm,
+                                    ));
+                                }
+                                _ => {
+                                    wc_attempts.push((
+                                        "THINKING_LEVEL_MEDIUM".to_owned(),
+                                        4,
+                                        fallback_fm.clone(),
+                                    ));
+                                    wc_attempts.push((
+                                        "THINKING_LEVEL_STANDARD".to_owned(),
+                                        1,
+                                        fallback_fm,
+                                    ));
+                                }
+                            }
                         } else if active_resolved.name == "gemini-helium"
+                            && !active_resolved.task_mode
                             && initial_wc_thinking != "THINKING_LEVEL_STANDARD"
                         {
-                            wc_levels.push(("THINKING_LEVEL_STANDARD".to_owned(), 1));
+                            wc_attempts.push((
+                                "THINKING_LEVEL_STANDARD".to_owned(),
+                                1,
+                                fallback_fm,
+                            ));
                         }
-                        for (wc_thinking_level, wc_think_num) in wc_levels {
+                        for (wc_thinking_level, wc_think_num, wc_feature_mode) in wc_attempts {
+                            let attempt_start = Instant::now();
                             wc_attempted = true;
                             let mut attempt_meta = bard_meta.clone();
                             attempt_meta.thinking_level = Some(wc_think_num);
@@ -762,6 +875,7 @@ impl GeminiWebClient {
                                 parent_request_id: req.cursor.as_ref().map(|c| c.response_id.clone()),
                                 parent_response_id: req.cursor.as_ref().map(|c| c.choice_id.clone()),
                                 task_mode: active_resolved.task_mode,
+                                feature_mode: wc_feature_mode.clone(),
                                 mcp_connector_name: req.mcp_connector_name.clone(),
                                 is_confirmation_response: req.is_confirmation_response,
                                 persisted_query_id: cached_sub_sig.clone(),
@@ -780,26 +894,34 @@ impl GeminiWebClient {
                             let mut hb_iv = tokio::time::interval(Duration::from_secs(2));
                             hb_iv.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
                             let mut last_activity = Instant::now();
-                            let is_thinking_mode = matches!(active_resolved.think_mode, 2 | 3 | 4);
-                            let is_mcp_or_confirm = req.mcp_connector_name.is_some() || req.is_confirmation_response;
-                            // Give Medium (4) and High/Deep (2/3) enough headroom to finish initial thinking
-                            // on large AGY prompts so they stay on fast WebChannel instead of aborting into
-                            // the slow 30-75s legacy StreamGenerate fallback.
+                            let is_thinking_mode = matches!(wc_think_num, 2 | 3 | 4);
+                            let is_pro_or_ultra = matches!(active_resolved.mode_id, 3 | 8);
+                            // Give Pro/Neon (mode 3/8) proper headroom on large AGY prompts based on the
+                            // *current* attempt's `wc_think_num` (never killing Neon Low or retries at 15s).
                             let wc_zero_frame_timeout = if is_mcp_or_confirm {
-                                Duration::from_secs(45)
-                            } else if matches!(active_resolved.think_mode, 2 | 3) {
+                                Duration::from_secs(60)
+                            } else if is_pro_or_ultra {
+                                match wc_think_num {
+                                    2 | 3 => Duration::from_secs(120),
+                                    4 => Duration::from_secs(90),
+                                    _ => Duration::from_secs(60),
+                                }
+                            } else if matches!(wc_think_num, 2 | 3) {
                                 Duration::from_secs(75)
-                            } else if active_resolved.think_mode == 4 {
+                            } else if wc_think_num == 4 {
                                 Duration::from_secs(45)
                             } else {
-                                Duration::from_secs(15)
+                                Duration::from_secs(20)
                             };
+                            let wc_hard_zero_frame_cap = wc_zero_frame_timeout + Duration::from_secs(60);
                             let wc_active_timeout = if active_resolved.task_mode || is_mcp_or_confirm {
                                 Duration::from_secs(300)
+                            } else if is_pro_or_ultra {
+                                Duration::from_secs(240)
                             } else if is_thinking_mode {
-                                Duration::from_secs(120)
+                                Duration::from_secs(150)
                             } else {
-                                Duration::from_secs(75)
+                                Duration::from_secs(90)
                             };
                             let mut fallback_to_streamgen = false;
 
@@ -818,6 +940,11 @@ impl GeminiWebClient {
                                 "ada masalah",
                                 "maaf,",
                                 "terjadi kesalahan",
+                                "saya adalah model bahasa",
+                                "saya tidak bisa membantu",
+                                "saya hanya model bahasa",
+                                "i'm just a language model",
+                                "i am a language model",
                             ];
                             let might_be_canned = |s: &str| -> bool {
                                 let low = s.trim_start().to_ascii_lowercase();
@@ -863,12 +990,35 @@ impl GeminiWebClient {
                                     ev = chunk_rx.recv() => {
                                         match ev {
                                             Some(RelayChunkEvent::Chunk(payload_json)) => {
+                                                // Empty chunk = WebChannel keepalive/noop from Google while
+                                                // model is actively thinking. Refresh stall timer unless the
+                                                // hard zero-frame cap has elapsed.
+                                                if payload_json.is_empty() {
+                                                    if frames_seen > 0
+                                                        || emitted_any
+                                                        || attempt_start.elapsed() < wc_hard_zero_frame_cap
+                                                    {
+                                                        last_activity = Instant::now();
+                                                    }
+                                                    continue;
+                                                }
                                                 // Any live WebChannel frame from Google proves the stream is active
                                                 // (including thought progress / MCP tool status updates).
                                                 frames_seen += 1;
                                                 last_activity = Instant::now();
                                                 match wc_parser.push_payload_json(&payload_json) {
                                                     Ok(batch) => {
+                                                        if !emitted_any && wc_parser.signed_in_nudge_fallback {
+                                                            if wc_feature_mode.is_none() && !active_resolved.task_mode {
+                                                                GGRAPH_NUDGE_COOLDOWN_UNTIL.store(
+                                                                    unix_now_secs() + GGRAPH_NUDGE_COOLDOWN_SECS,
+                                                                    Ordering::Relaxed,
+                                                                );
+                                                            }
+                                                            wc_hit_canned = true;
+                                                            fallback_to_streamgen = true;
+                                                            break;
+                                                        }
                                                         for th in batch.thought_deltas {
                                                             if ttft_ms.is_none() {
                                                                 ttft_ms = Some(t0.elapsed().as_millis() as u64);
@@ -896,6 +1046,12 @@ impl GeminiWebClient {
                                                                 if is_canned_gemini_error(&canned_hold_buf)
                                                                     || is_canned_gemini_error(wc_parser.full_text())
                                                                 {
+                                                                    if wc_feature_mode.is_none() && !active_resolved.task_mode {
+                                                                        GGRAPH_NUDGE_COOLDOWN_UNTIL.store(
+                                                                            unix_now_secs() + GGRAPH_NUDGE_COOLDOWN_SECS,
+                                                                            Ordering::Relaxed,
+                                                                        );
+                                                                    }
                                                                     wc_hit_canned = true;
                                                                     fallback_to_streamgen = true;
                                                                     break;
@@ -924,6 +1080,12 @@ impl GeminiWebClient {
                                                         }
                                                         if batch.is_final && !emitted_any && !canned_hold_buf.is_empty() {
                                                             if is_canned_gemini_error(&canned_hold_buf) {
+                                                                if wc_feature_mode.is_none() && !active_resolved.task_mode {
+                                                                    GGRAPH_NUDGE_COOLDOWN_UNTIL.store(
+                                                                        unix_now_secs() + GGRAPH_NUDGE_COOLDOWN_SECS,
+                                                                        Ordering::Relaxed,
+                                                                    );
+                                                                }
                                                                 wc_hit_canned = true;
                                                                 fallback_to_streamgen = true;
                                                                 break;
@@ -959,11 +1121,21 @@ impl GeminiWebClient {
                                                             );
                                                             let tel = ResolvedTelemetry {
                                                                 requested_model: requested_model_str.clone(),
-                                                                resolved_mode_category: Some(active_resolved.mode_category_name.clone()),
-                                                                resolved_thinking_level: Some(active_resolved.thinking_level_name.clone()),
-                                                                transport: "native_webchannel".to_owned(),
+                                                                resolved_mode_category: wc_parser
+                                                                    .resolved_mode_category
+                                                                    .clone()
+                                                                    .or_else(|| Some(active_resolved.mode_category_name.clone())),
+                                                                resolved_thinking_level: wc_parser
+                                                                    .resolved_thinking_level
+                                                                    .clone()
+                                                                    .or_else(|| Some(active_resolved.thinking_level_name.clone())),
+                                                                transport: if wc_feature_mode.as_deref() == Some("FEATURE_MODE_REMY") && !active_resolved.task_mode {
+                                                                    "native_webchannel_oxygen".to_owned()
+                                                                } else {
+                                                                    "native_webchannel".to_owned()
+                                                                },
                                                                 downgraded: false,
-                                                                fallback_note: None,
+                                                                fallback_note: wc_parser.model_attribution.clone(),
                                                             };
                                                             let _ = tx.send(Ok(StreamEvent::Telemetry(tel))).await;
                                                             if let Some(c) = wc_parser.last_cursor.take() {
@@ -986,6 +1158,34 @@ impl GeminiWebClient {
                                             }
                                             Some(RelayChunkEvent::Done { status }) => {
                                                 job_guard.mark_completed();
+                                                if let Some(tail) = wc_parser.flush_pending() {
+                                                    if !emitted_any {
+                                                        canned_hold_buf.push_str(&tail);
+                                                    } else {
+                                                        chars_out += tail.chars().count();
+                                                        let _ = tx.send(Ok(StreamEvent::Delta(tail))).await;
+                                                    }
+                                                }
+                                                if !emitted_any && !canned_hold_buf.is_empty() {
+                                                    if is_canned_gemini_error(&canned_hold_buf) || wc_parser.signed_in_nudge_fallback {
+                                                        if wc_feature_mode.is_none() && !active_resolved.task_mode {
+                                                            GGRAPH_NUDGE_COOLDOWN_UNTIL.store(
+                                                                unix_now_secs() + GGRAPH_NUDGE_COOLDOWN_SECS,
+                                                                Ordering::Relaxed,
+                                                            );
+                                                        }
+                                                        wc_hit_canned = true;
+                                                        fallback_to_streamgen = true;
+                                                        break;
+                                                    }
+                                                    let to_emit = std::mem::take(&mut canned_hold_buf);
+                                                    if ttft_ms.is_none() {
+                                                        ttft_ms = Some(t0.elapsed().as_millis() as u64);
+                                                    }
+                                                    emitted_any = true;
+                                                    chars_out += to_emit.chars().count();
+                                                    let _ = tx.send(Ok(StreamEvent::Delta(to_emit))).await;
+                                                }
                                                 if (200..300).contains(&status) && emitted_any {
                                                     let ms = t0.elapsed().as_millis() as u64;
                                                     native.record_success(&active_resolved.name, ttft_ms, ms);
@@ -1005,11 +1205,21 @@ impl GeminiWebClient {
                                                     );
                                                     let tel = ResolvedTelemetry {
                                                         requested_model: requested_model_str.clone(),
-                                                        resolved_mode_category: Some(active_resolved.mode_category_name.clone()),
-                                                        resolved_thinking_level: Some(active_resolved.thinking_level_name.clone()),
-                                                        transport: "native_webchannel".to_owned(),
+                                                        resolved_mode_category: wc_parser
+                                                            .resolved_mode_category
+                                                            .clone()
+                                                            .or_else(|| Some(active_resolved.mode_category_name.clone())),
+                                                        resolved_thinking_level: wc_parser
+                                                            .resolved_thinking_level
+                                                            .clone()
+                                                            .or_else(|| Some(active_resolved.thinking_level_name.clone())),
+                                                        transport: if wc_feature_mode.as_deref() == Some("FEATURE_MODE_REMY") && !active_resolved.task_mode {
+                                                            "native_webchannel_oxygen".to_owned()
+                                                        } else {
+                                                            "native_webchannel".to_owned()
+                                                        },
                                                         downgraded: false,
-                                                        fallback_note: None,
+                                                        fallback_note: wc_parser.model_attribution.clone(),
                                                     };
                                                     let _ = tx.send(Ok(StreamEvent::Telemetry(tel))).await;
                                                     if let Some(c) = wc_parser.last_cursor.take() {
@@ -1037,6 +1247,12 @@ impl GeminiWebClient {
                             }
                                 if !fallback_to_streamgen {
                                     return;
+                                }
+                                // Only try the next thinking-level fallback if this attempt failed
+                                // quickly (e.g. canned refusal or rejected level); don't stack another
+                                // full 60-120s wait after a genuine timeout.
+                                if !wc_hit_canned && attempt_start.elapsed() > Duration::from_secs(35) {
+                                    break;
                                 }
                             }
                         }
@@ -1485,6 +1701,7 @@ impl GeminiWebClient {
                                     Some(RelayChunkEvent::Chunk(text)) => {
                                         last_activity = Instant::now();
                                         if use_task_tab_ui {
+                                            let text = crate::protocol::unwrap_google_search_custom_urls(&text);
                                             if !text.is_empty() {
                                                 emitted_any = true;
                                                 chars_out += text.chars().count();

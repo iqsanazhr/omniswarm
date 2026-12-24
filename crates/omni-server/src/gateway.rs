@@ -779,38 +779,107 @@ async fn root_info(State(state): State<Arc<AppState>>) -> Json<Value> {
     }))
 }
 
+#[derive(Deserialize, Default)]
+struct QuotaQuery {
+    key: Option<String>,
+    refresh: Option<String>,
+}
+
 async fn get_gateway_quota(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
-    Query(q): Query<ApiKeyQuery>,
+    Query(q): Query<QuotaQuery>,
 ) -> Response {
-    if !check_api_key(&state, &headers, &q) {
+    let akq = ApiKeyQuery { key: q.key };
+    if !check_api_key(&state, &headers, &akq) {
         return unauthorized();
     }
+    let force_refresh = matches!(
+        q.refresh.as_deref().map(str::trim),
+        Some("1" | "true" | "yes")
+    );
+    let now_u64 = crate::auth::unix_now();
+    let sessions = state.account_pool.list_sessions();
+
+    // Sync any enabled account whose quota is missing, stale, or explicitly force-refreshed
+    // in parallel so /v1/quota always serves real, live 5-hour & weekly numbers from Google.
+    let targets: Vec<String> = sessions
+        .iter()
+        .filter(|acc| {
+            if !acc.enabled || acc.status == "disabled" {
+                return false;
+            }
+            let has_native = state
+                .native_engine
+                .resolve_profile_for_account(Some(&acc.id))
+                .is_some();
+            if !has_native && acc.cookie_str.trim().is_empty() {
+                return false;
+            }
+            if force_refresh {
+                return true;
+            }
+            match state.account_pool.get_realtime_quota(&acc.id) {
+                Some(rq) => rq.is_stale(now_u64),
+                None => true,
+            }
+        })
+        .map(|acc| acc.id.clone())
+        .collect();
+
+    if !targets.is_empty() {
+        let mut handles = Vec::with_capacity(targets.len());
+        for aid in targets {
+            let st = Arc::clone(&state);
+            handles.push(tokio::spawn(async move {
+                let _ = tokio::time::timeout(
+                    std::time::Duration::from_secs(12),
+                    st.web_client.sync_account_usage_quota_for(&aid),
+                )
+                .await;
+            }));
+        }
+        for h in handles {
+            let _ = h.await;
+        }
+    }
+
     let now_inst = std::time::Instant::now();
     let now_epoch = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_secs() as i64)
         .unwrap_or(0);
-    let sessions = state.account_pool.list_sessions();
+    let now_u64_after = now_epoch.max(0) as u64;
+    let mut latest_synced_at: u64 = 0;
     let accounts: Vec<Value> = sessions
         .iter()
         .map(|acc| {
             let cd_rem = omni_gemini::AccountPool::cooldown_remaining_secs(acc, now_inst, now_epoch);
             let rq = state.account_pool.get_realtime_quota(&acc.id);
+            let is_fresh = rq
+                .as_ref()
+                .map(|r| !r.is_stale(now_u64_after))
+                .unwrap_or(false);
+            if let Some(ref r) = rq
+                && r.synced_at > latest_synced_at
+            {
+                latest_synced_at = r.synced_at;
+            }
             json!({
                 "id": acc.id,
                 "label": acc.label,
                 "tier": acc.tier,
                 "enabled": acc.enabled,
                 "cooldown_remaining_secs": cd_rem,
+                "fresh": is_fresh,
                 "realtime_quota": rq,
             })
         })
         .collect();
     Json(json!({
         "ok": true,
-        "synced_at": now_epoch,
+        "synced_at": latest_synced_at,
+        "checked_at": now_epoch,
         "accounts": accounts,
     }))
     .into_response()
@@ -1579,7 +1648,7 @@ async fn chat_completions(
             let _ = tx.send(Ok(Event::default().data("[DONE]"))).await;
         });
         return Sse::new(ReceiverStream::new(rx))
-            .keep_alive(KeepAlive::default())
+            .keep_alive(KeepAlive::new().interval(std::time::Duration::from_secs(5)))
             .into_response();
     }
 
@@ -2258,7 +2327,7 @@ async fn anthropic_messages(
         });
 
         return Sse::new(ReceiverStream::new(rx))
-            .keep_alive(KeepAlive::default())
+            .keep_alive(KeepAlive::new().interval(std::time::Duration::from_secs(5)))
             .into_response();
     }
 
@@ -2944,7 +3013,7 @@ async fn responses_api(
             let _ = send_ev!("response.completed", json!({"response": final_resp}));
         });
         return Sse::new(ReceiverStream::new(rx))
-            .keep_alive(KeepAlive::default())
+            .keep_alive(KeepAlive::new().interval(std::time::Duration::from_secs(5)))
             .into_response();
     }
 
@@ -3306,7 +3375,7 @@ async fn google_generate(
             }
         });
         return Sse::new(ReceiverStream::new(rx))
-            .keep_alive(KeepAlive::default())
+            .keep_alive(KeepAlive::new().interval(std::time::Duration::from_secs(5)))
             .into_response();
     }
 

@@ -71,6 +71,7 @@ pub struct NativeWebChannelRequest {
     pub parent_request_id: Option<String>,
     pub parent_response_id: Option<String>,
     pub task_mode: bool,
+    pub feature_mode: Option<String>,
     pub mcp_connector_name: Option<String>,
     pub is_confirmation_response: bool,
     pub persisted_query_id: String,
@@ -489,6 +490,7 @@ impl NativeBrowserEngine {
             "parentRequestId": req.parent_request_id,
             "parentResponseId": req.parent_response_id,
             "taskMode": req.task_mode,
+            "featureMode": req.feature_mode,
             "mcpConnectorName": req.mcp_connector_name,
             "isConfirmationResponse": req.is_confirmation_response,
             "persistedQueryId": req.persisted_query_id,
@@ -690,7 +692,7 @@ impl NativeBrowserEngine {
                         prefix + '/_/BardChatUi/graphql/schemas/GEMINI_WEB_GRAPHQL/executeQuery?query_signature='
                             + encodeURIComponent(qsig)
                             + '&variables=' + encodeURIComponent(vars),
-                        {{ credentials: 'same-origin', headers: hdrs }}
+                        {{ credentials: 'same-origin', cache: 'no-store', headers: hdrs }}
                     );
                     const text = await r.text();
                     return {{ status: r.status, ok: r.ok, text }};
@@ -1206,7 +1208,7 @@ async fn ensure_gemini_page_target(port: u16, auth_user: &str) -> Result<(String
 }
 
 const HELPER_BOOTSTRAP_JS: &str = r#"(() => {
-  if (window.__omniNativeHelperVersion === 4) return true;
+  if (window.__omniNativeHelperVersion === 9) return true;
   window.__omniControllers = window.__omniControllers || new Map();
   window.__omniAbort = (jobId) => {
     const ctrl = window.__omniControllers.get(jobId);
@@ -1307,107 +1309,40 @@ const HELPER_BOOTSTRAP_JS: &str = r#"(() => {
     (async () => {
       let gsessionid = '';
       let sid = '';
+      let bridgeSid = null;
       let rid = Math.floor(Math.random() * 80000) + 10000;
       const endpoint = 'https://geminiweb-pa.clients6.google.com/v1/executeGraphqlStream';
       const zx = () => Math.random().toString(36).slice(2, 14);
       let baseHdrs = '';
+      const bbx = window['__bbxboq-bard-web'] || {};
+      const closeBridgeSafely = () => {
+        if (bridgeSid !== null && bbx.webChannelBridge && typeof bbx.webChannelBridge.closeSession === 'function') {
+          const toClose = bridgeSid;
+          bridgeSid = null;
+          try { Promise.resolve(bbx.webChannelBridge.closeSession(toClose)).catch(() => {}); } catch {}
+        }
+      };
+      ctrl.signal.addEventListener('abort', closeBridgeSafely, { once: true });
       try {
         const wiz = window.WIZ_global_data || {};
         const apiKey = wiz.d2zJAe || '';
         const srvTok = wiz.PI9WOb || '';
-        if (!apiKey || !srvTok || !cfg || !cfg.auth) {
-          emit({ job_id: jobId, t: 'err', status: 503, message: 'webchannel missing page tokens or auth' });
-          return;
-        }
-        const au = String(cfg.authUser || '0');
-        baseHdrs = 'Authorization:' + cfg.auth + '\r\nX-Goog-AuthUser:' + au + '\r\nX-Goog-Api-Key:' + apiKey + '\r\nX-Server-Token:' + srvTok + '\r\n';
         const turnId = 'client:chat:["document-' + crypto.randomUUID() + '","attempt","' + crypto.randomUUID() + '","1"]';
-        const encTurnHdr = (s) => {
-          const tb = new TextEncoder().encode(s);
-          const out = [0x0a];
-          let n = tb.length;
-          while (n >= 0x80) { out.push((n & 0x7f) | 0x80); n >>= 7; }
-          out.push(n);
-          for (let i = 0; i < tb.length; i++) out.push(tb[i]);
-          return btoa(String.fromCharCode.apply(null, out));
-        };
-        let fullHdrs = baseHdrs
-          + 'X-WebChannel-Content-Type:application/json\r\n'
-          + 'x-goog-ext-73010989-bin:CAA=\r\n'
-          + 'x-goog-ext-525005358-bin:' + encTurnHdr(turnId) + '\r\n';
-        const isMcpOrTask = Boolean(cfg.mcpConnectorName || cfg.isConfirmationResponse || cfg.taskMode);
-        if (cfg.bin525001261 && !isMcpOrTask) {
-          fullHdrs += 'x-goog-ext-525001261-bin:' + cfg.bin525001261 + '\r\n';
-        }
-
-        // Step 1: WebChannel handshake (count=0)
-        // Put fullHdrs in $httpHeaders for MCP/Task/Confirmation (matches live Gemini Web 2026 capture)
-        const q1 = new URLSearchParams({
-          VER: '8',
-          '$httpHeaders': isMcpOrTask ? fullHdrs : baseHdrs,
-          RID: String(rid++),
-          CVER: '22',
-          'X-HTTP-Session-Id': 'gsessionid',
-          zx: zx(),
-          t: '1'
-        });
-        const b1Str = isMcpOrTask
-          ? 'count=0'
-          : new URLSearchParams({ headers: fullHdrs, count: '0' }).toString();
-        const r1 = await fetch(endpoint + '?' + q1.toString(), {
-          method: 'POST', credentials: 'include',
-          headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
-          body: b1Str, signal: ctrl.signal
-        });
-        gsessionid = r1.headers.get('X-HTTP-Session-Id') || '';
-        const t1 = await r1.text();
-        const sidMatch = t1.match(/\["c","([^"]+)"/);
-        sid = sidMatch ? sidMatch[1] : '';
-        if (!r1.ok || !sid || !gsessionid) {
-          emit({ job_id: jobId, t: 'err', status: r1.status || 502, message: 'webchannel handshake failed: ' + t1.slice(0, 180) });
-          return;
-        }
-
-        // Step 2: Open streaming GET backchannel
-        const q2 = new URLSearchParams({ gsessionid, VER: '8', '$httpHeaders': baseHdrs, RID: 'rpc', SID: sid, AID: '0', CI: '0', TYPE: 'xmlhttp', zx: zx(), t: '1' });
-        const getPromise = fetch(endpoint + '?' + q2.toString(), { method: 'GET', credentials: 'include', signal: ctrl.signal });
-
-        // Step 3: POST sessionStart (ofs=0)
         const effModeCat = cfg.modeCategory || 'MODE_CATEGORY_FAST';
+        const effFeatureMode = cfg.featureMode || (cfg.taskMode ? 'FEATURE_MODE_REMY' : null);
         const effThinking = cfg.taskMode
-          ? 'THINKING_LEVEL_STANDARD'
+          ? (cfg.thinkingLevel || 'THINKING_LEVEL_STANDARD')
           : (cfg.thinkingLevel || 'THINKING_LEVEL_STANDARD');
-        const reqObj = {
-          interfaceLocale: { languageCode: 'id' },
-          enableTokenStreaming: true,
-          disableQuiz: false,
-          clientCapabilities: ['AST', 'SIMPLIFIED_CONVERSATION_TURN_CONTRACT', 'MULTI_MODE_PICKER'],
-          requestedModeCategory: effModeCat,
-          requestedThinkingLevel: effThinking,
-          smartModelSelectionEnabled: true,
-          memoryOptions: { retrievalMode: 'RETRIEVAL_MODE_ENABLED' },
-          isPersonalContextDisabled: false,
-          isTemporaryChat: Boolean(cfg.temporaryChat),
-          clientTheme: 'CLIENT_THEME_LIGHT',
-          uiProperties: { darkModeEnabled: false },
-          query: { text: '', isZeroStatePrompt: false },
-          clientTurnId: turnId
-        };
         const omitModeIdForMcp = Boolean((cfg.mcpConnectorName || cfg.isConfirmationResponse) && !cfg.taskMode);
-        if (cfg.modeId && !omitModeIdForMcp) reqObj.requestedModeId = cfg.modeId;
-        const caps = ['AST', 'SIMPLIFIED_CONVERSATION_TURN_CONTRACT', 'MULTI_MODE_PICKER'];
-        if (cfg.taskMode || cfg.mcpConnectorName || cfg.isConfirmationResponse) {
-          caps.push('REMY_CONFIRMATION_BOOKING_CARD');
-        }
-        if (cfg.taskMode) {
-          reqObj.isAgentChat = true;
-          reqObj.userSelectedFeatureMode = 'FEATURE_MODE_REMY';
-          caps.push('IN_CHAT_PROMO_INLINE', 'IN_CHAT_PROMO_OVERLAY', 'IN_CHAT_PROMO_MODAL');
-          reqObj.deviceContext = {
-            supportedClientCapabilities: ['CAPABILITY_REMY_PASSWORD_SHARING']
-          };
-        }
-        reqObj.clientCapabilities = caps;
+        const caps = [
+          'AST',
+          'SIMPLIFIED_CONVERSATION_TURN_CONTRACT',
+          'MULTI_MODE_PICKER',
+          'IN_CHAT_PROMO_INLINE',
+          'IN_CHAT_PROMO_OVERLAY',
+          'IN_CHAT_PROMO_MODAL',
+          'REMY_CONFIRMATION_BOOKING_CARD'
+        ];
 
         // Dynamically discover custom MCP connector toolMention from live Gemini Relay store (zero hardcode)
         const discoverMcpMention = (wantedName) => {
@@ -1455,17 +1390,275 @@ const HELPER_BOOTSTRAP_JS: &str = r#"(() => {
             return null;
           }
         };
-        const clientMeta = { locale: 'id', requestSource: 1, turnId };
-        if (cfg.modeId && !omitModeIdForMcp) clientMeta.modeId = cfg.modeId;
+
+        const idsObj = cfg.conversationId ? {
+          conversationId: cfg.conversationId,
+          ...(cfg.parentRequestId ? { parentRequestId: cfg.parentRequestId } : {}),
+          ...(cfg.parentResponseId ? { parentResponseId: cfg.parentResponseId } : {})
+        } : {};
+
+        let promptText = String(cfg.prompt || '');
+        let mcpMention = null;
+        if (!cfg.isConfirmationResponse && cfg.mcpConnectorName) {
+          mcpMention = discoverMcpMention(cfg.mcpConnectorName);
+          for (let tries = 0; !mcpMention && tries < 6; tries++) {
+            await new Promise(r => setTimeout(r, 350));
+            mcpMention = discoverMcpMention(cfg.mcpConnectorName);
+          }
+          if (mcpMention && mcpMention.appName) {
+            const atTag = '@' + mcpMention.appName;
+            if (!promptText.toLowerCase().includes(atTag.toLowerCase())) {
+              promptText = atTag + ' ' + promptText;
+            }
+          }
+        }
+
+        const reqObj = {
+          interfaceLocale: { languageCode: 'id' },
+          enableTokenStreaming: true,
+          disableQuiz: false,
+          clientCapabilities: caps,
+          requestedModeCategory: effModeCat,
+          requestedThinkingLevel: effThinking,
+          smartModelSelectionEnabled: true,
+          memoryOptions: { retrievalMode: 'RETRIEVAL_MODE_ENABLED' },
+          isPersonalContextDisabled: false,
+          clientTheme: 'CLIENT_THEME_LIGHT',
+          uiProperties: { darkModeEnabled: false },
+          query: { text: '', isZeroStatePrompt: false },
+          identifiers: idsObj,
+          clientTurnId: turnId
+        };
+        if (cfg.temporaryChat) reqObj.isTemporaryChat = true;
+        if (cfg.modeId && !omitModeIdForMcp) reqObj.requestedModeId = cfg.modeId;
+        if (effFeatureMode) reqObj.userSelectedFeatureMode = effFeatureMode;
+        if (cfg.taskMode) {
+          reqObj.isAgentChat = true;
+          reqObj.deviceContext = {
+            supportedClientCapabilities: ['CAPABILITY_REMY_PASSWORD_SHARING']
+          };
+        }
+
+        const reqPrompt = Object.assign({}, reqObj, { query: { text: promptText, isZeroStatePrompt: false } });
+        if (cfg.isConfirmationResponse) {
+          reqPrompt.isConfirmationResponse = true;
+        } else if (mcpMention) {
+          reqPrompt.toolMentions = [{ toolName: mcpMention.toolName, appName: mcpMention.appName }];
+        }
+
+        // Sequential BotGuard attestation when native botguardBridge is available (Islands UI)
+        let bgSeed = null;
+        let bgPrompt = null;
+        if (bbx.botguardBridge && typeof bbx.botguardBridge.attestTurn === 'function') {
+          try {
+            bgSeed = await bbx.botguardBridge.attestTurn({
+              queryText: '',
+              conversationId: cfg.conversationId || '',
+              parentRequestId: cfg.parentRequestId || '',
+              parentResponseId: cfg.parentResponseId || ''
+            });
+            if (ctrl.signal.aborted) return;
+            bgPrompt = await bbx.botguardBridge.attestTurn({
+              queryText: promptText,
+              conversationId: cfg.conversationId || '',
+              parentRequestId: cfg.parentRequestId || '',
+              parentResponseId: cfg.parentResponseId || ''
+            });
+            if (ctrl.signal.aborted) return;
+          } catch {}
+        }
+
+        const reqTemplate = Object.assign(
+          {},
+          reqObj,
+          bgSeed && bgSeed.botguardResponse && bgSeed.botguardSalt
+            ? { botguardResponse: bgSeed.botguardResponse, botguardSalt: bgSeed.botguardSalt }
+            : {}
+        );
+        if (bgPrompt && bgPrompt.botguardResponse && bgPrompt.botguardSalt) {
+          reqPrompt.botguardResponse = bgPrompt.botguardResponse;
+          reqPrompt.botguardSalt = bgPrompt.botguardSalt;
+        }
+
+        // Query live Bard Bidi metadata headers when googleApiBridge is available
+        let bridgeMeta = null;
+        if (bbx.googleApiBridge && typeof bbx.googleApiBridge.getBardBidiSessionMetadata === 'function') {
+          try {
+            const metaReq = {
+              modeCategory: effModeCat,
+              thinkingLevel: effThinking,
+              isTemporaryChat: Boolean(cfg.temporaryChat),
+              clientTurnId: turnId,
+              userSelectedFeatureMode: effFeatureMode || 'FEATURE_MODE_UNSPECIFIED'
+            };
+            if (cfg.modeId && !omitModeIdForMcp) metaReq.modeId = cfg.modeId;
+            bridgeMeta = await bbx.googleApiBridge.getBardBidiSessionMetadata(metaReq);
+            if (ctrl.signal.aborted) return;
+          } catch {}
+        }
+
+        const clientMeta = Object.assign(
+          { locale: 'id', requestSource: 1, turnId },
+          bridgeMeta && bridgeMeta.clientMetadata ? bridgeMeta.clientMetadata : {}
+        );
+        if (cfg.modeId && !omitModeIdForMcp && !clientMeta.modeId) {
+          clientMeta.modeId = cfg.modeId;
+        }
+
         const sessionStart = {
           sessionRequest: {
             initialRequest: {
               clientSessionTimeUsec: '0',
               clientMetadata: clientMeta,
-              sessionStart: { bard: { requestTemplate: reqObj, interactionMode: 'BARD_INTERACTION_MODE_CLASSIC' } }
+              sessionStart: { bard: { requestTemplate: reqTemplate, interactionMode: 'BARD_INTERACTION_MODE_CLASSIC' } }
             }
           }
         };
+        const subStart = {
+          start: {
+            subscriptionId: '1',
+            persistedQueryId: cfg.persistedQueryId || '2/WlDwdNFhy/DgMRKj1eT1RjHBBNKQqOyl7NHSLhXlbuU=',
+            operationName: 'graphqlSubscriptionChatTransportSubscription',
+            variablesJson: JSON.stringify({
+              input: {
+                request: reqPrompt,
+                clientTurnId: turnId
+              },
+              isAgentDirectMessage: false,
+              includeClientMutatingOps: false,
+              includeTurnDebugInfo: false,
+              includeDebugResponseProtos: false
+            })
+          }
+        };
+
+        // Primary Path: Native Gemini Web 2026 webChannelBridge (exact match to live UI:
+        // includes x-gemini-client-experiment-token, x-gemini-mendel-flags, fresh auth, and framing).
+        const hasNativeBridge = Boolean(
+          bbx.webChannelBridge
+          && typeof bbx.webChannelBridge.openSession === 'function'
+          && typeof bbx.webChannelBridge.sendMessage === 'function'
+          && typeof bbx.webChannelBridge.pullEvents === 'function'
+        );
+        if (hasNativeBridge) {
+          const openHeaders = Object.assign(
+            { 'X-WebChannel-Content-Type': 'application/json' },
+            bridgeMeta && bridgeMeta.headers ? bridgeMeta.headers : {}
+          );
+          if (!openHeaders['x-goog-ext-525001261-bin'] && cfg.bin525001261) {
+            openHeaders['x-goog-ext-525001261-bin'] = cfg.bin525001261;
+          }
+          bridgeSid = await bbx.webChannelBridge.openSession({
+            path: '/v1/executeGraphqlStream',
+            headers: openHeaders
+          });
+          if (ctrl.signal.aborted) return;
+          let sentStart = false;
+          let completed = false;
+          while (!completed && !ctrl.signal.aborted) {
+            const events = await bbx.webChannelBridge.pullEvents(bridgeSid);
+            if (ctrl.signal.aborted) return;
+            let emittedPayload = false;
+            for (const ev of (events || [])) {
+              if (ctrl.signal.aborted) return;
+              if (ev.type === 'open' && !sentStart) {
+                sentStart = true;
+                await bbx.webChannelBridge.sendMessage(bridgeSid, JSON.stringify(sessionStart));
+                if (ctrl.signal.aborted) return;
+                await bbx.webChannelBridge.sendMessage(bridgeSid, JSON.stringify(subStart));
+                emit({ job_id: jobId, t: 'c', data: '' });
+              } else if (ev.type === 'error') {
+                emit({ job_id: jobId, t: 'err', status: 502, message: 'webchannel bridge error: ' + String(ev.errorMessage || ev.errorCode || 'unknown') });
+                return;
+              } else if (ev.type === 'close') {
+                completed = true;
+                break;
+              } else if (ev.messageJson) {
+                try {
+                  const msg = JSON.parse(ev.messageJson);
+                  if (msg && msg.event && typeof msg.event.payloadJson === 'string') {
+                    const pj = msg.event.payloadJson;
+                    emit({ job_id: jobId, t: 'c', data: pj });
+                    emittedPayload = true;
+                    if (pj.includes('"phase": "COMPLETED"') || pj.includes('"phase":"COMPLETED"') || pj.includes('"phase": "FAILED"') || pj.includes('"phase":"FAILED"')) {
+                      completed = true;
+                    }
+                  }
+                  if (msg && msg.complete && msg.subscriptionId) {
+                    completed = true;
+                  }
+                } catch {}
+              }
+            }
+            if (!emittedPayload && !completed) {
+              emit({ job_id: jobId, t: 'c', data: '' });
+            }
+          }
+          emit({ job_id: jobId, t: 'done', status: 200 });
+          return;
+        }
+
+        // Fallback Path: Direct WebChannel VER=8 fetch (used on Free/legacy Angular tabs without __bbxboq-bard-web).
+        if (!apiKey || !srvTok || !cfg || !cfg.auth) {
+          emit({ job_id: jobId, t: 'err', status: 503, message: 'webchannel missing page tokens or auth' });
+          return;
+        }
+        const au = String(cfg.authUser || '0');
+        baseHdrs = 'Authorization:' + cfg.auth + '\r\nX-Goog-AuthUser:' + au + '\r\nX-Goog-Api-Key:' + apiKey + '\r\nX-Server-Token:' + srvTok + '\r\n';
+        const encTurnHdr = (s) => {
+          const tb = new TextEncoder().encode(s);
+          const out = [0x0a];
+          let n = tb.length;
+          while (n >= 0x80) { out.push((n & 0x7f) | 0x80); n >>= 7; }
+          out.push(n);
+          for (let i = 0; i < tb.length; i++) out.push(tb[i]);
+          out.push(0x10, 0x01);
+          return btoa(String.fromCharCode.apply(null, out));
+        };
+        let fullHdrs = baseHdrs + 'X-WebChannel-Content-Type:application/json\r\n';
+        if (bridgeMeta && bridgeMeta.headers && Object.keys(bridgeMeta.headers).length > 0) {
+          for (const [k, v] of Object.entries(bridgeMeta.headers)) {
+            fullHdrs += k + ':' + v + '\r\n';
+          }
+        } else {
+          if (cfg.bin525001261) {
+            fullHdrs += 'x-goog-ext-525001261-bin:' + cfg.bin525001261 + '\r\n';
+          }
+          fullHdrs += 'x-goog-ext-73010989-bin:CAA=\r\n'
+            + 'x-goog-ext-525005358-bin:' + encTurnHdr(turnId) + '\r\n'
+            + 'x-goog-ext-73010990-bin:\r\n';
+        }
+
+        // Step 1: WebChannel handshake ($httpHeaders=baseHdrs, POST body headers=fullHdrs&count=0)
+        const q1 = new URLSearchParams({
+          VER: '8',
+          '$httpHeaders': baseHdrs,
+          RID: String(rid++),
+          CVER: '22',
+          'X-HTTP-Session-Id': 'gsessionid',
+          zx: zx(),
+          t: '1'
+        });
+        const b1Str = new URLSearchParams({ headers: fullHdrs, count: '0' }).toString();
+        const r1 = await fetch(endpoint + '?' + q1.toString(), {
+          method: 'POST', credentials: 'include',
+          headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+          body: b1Str, signal: ctrl.signal
+        });
+        gsessionid = r1.headers.get('X-HTTP-Session-Id') || '';
+        const t1 = await r1.text();
+        const sidMatch = t1.match(/\["c","([^"]+)"/);
+        sid = sidMatch ? sidMatch[1] : '';
+        if (!r1.ok || !sid || !gsessionid) {
+          emit({ job_id: jobId, t: 'err', status: r1.status || 502, message: 'webchannel handshake failed: ' + t1.slice(0, 180) });
+          return;
+        }
+
+        // Step 2: Open streaming GET backchannel
+        const q2 = new URLSearchParams({ gsessionid, VER: '8', '$httpHeaders': baseHdrs, RID: 'rpc', SID: sid, AID: '0', CI: '0', TYPE: 'xmlhttp', zx: zx(), t: '1' });
+        const getPromise = fetch(endpoint + '?' + q2.toString(), { method: 'GET', credentials: 'include', signal: ctrl.signal });
+
+        // Step 3: POST sessionStart (ofs=0)
         const q3 = new URLSearchParams({ VER: '8', '$httpHeaders': baseHdrs, gsessionid, SID: sid, RID: String(rid++), AID: '0', zx: zx(), t: '1' });
         const r3 = await fetch(endpoint + '?' + q3.toString(), {
           method: 'POST', credentials: 'include',
@@ -1479,49 +1672,6 @@ const HELPER_BOOTSTRAP_JS: &str = r#"(() => {
         }
 
         // Step 4: POST subscription start (ofs=1)
-        let promptText = String(cfg.prompt || '');
-        const reqPrompt = Object.assign({}, reqObj, { query: { text: promptText, isZeroStatePrompt: false } });
-        if (cfg.isConfirmationResponse) {
-          reqPrompt.isConfirmationResponse = true;
-        } else if (cfg.mcpConnectorName) {
-          let mention = discoverMcpMention(cfg.mcpConnectorName);
-          for (let tries = 0; !mention && tries < 6; tries++) {
-            await new Promise(r => setTimeout(r, 350));
-            mention = discoverMcpMention(cfg.mcpConnectorName);
-          }
-          if (mention) {
-            reqPrompt.toolMentions = [{ toolName: mention.toolName, appName: mention.appName }];
-            const atTag = '@' + mention.appName;
-            if (mention.appName && !promptText.toLowerCase().includes(atTag.toLowerCase())) {
-              promptText = atTag + ' ' + promptText;
-              reqPrompt.query = { text: promptText, isZeroStatePrompt: false };
-            }
-          }
-        }
-        if (cfg.conversationId) {
-          const ids = { conversationId: cfg.conversationId };
-          if (cfg.parentRequestId) ids.parentRequestId = cfg.parentRequestId;
-          if (cfg.parentResponseId) ids.parentResponseId = cfg.parentResponseId;
-          reqPrompt.identifiers = ids;
-        } else if (cfg.taskMode) {
-          reqPrompt.identifiers = {};
-        }
-        const subStart = {
-          start: {
-            subscriptionId: '1',
-            persistedQueryId: cfg.persistedQueryId || '2/WlDwdNFhy/DgMRKj1eT1RjHBBNKQqOyl7NHSLhXlbuU=',
-            operationName: 'graphqlSubscriptionChatTransportSubscription',
-            variablesJson: JSON.stringify({
-              input: {
-                request: reqPrompt,
-                isAgentDirectMessage: false,
-                includeClientMutatingOps: false,
-                includeTurnDebugInfo: false,
-                includeDebugResponseProtos: false
-              }
-            })
-          }
-        };
         const q4 = new URLSearchParams({ VER: '8', '$httpHeaders': baseHdrs, gsessionid, SID: sid, RID: String(rid++), AID: '0', zx: zx(), t: '1' });
         const r4 = await fetch(endpoint + '?' + q4.toString(), {
           method: 'POST', credentials: 'include',
@@ -1551,15 +1701,20 @@ const HELPER_BOOTSTRAP_JS: &str = r#"(() => {
           let lastIdx = 0;
           pjRe.lastIndex = 0;
           let m;
+          let emittedPayload = false;
           while ((m = pjRe.exec(buf)) !== null) {
             lastIdx = pjRe.lastIndex;
             try {
               const pj = JSON.parse('"' + m[1] + '"');
               emit({ job_id: jobId, t: 'c', data: pj });
+              emittedPayload = true;
               if (pj.includes('"phase": "COMPLETED"') || pj.includes('"phase":"COMPLETED"')) {
                 completed = true;
               }
             } catch {}
+          }
+          if (!emittedPayload && value && value.length > 0) {
+            emit({ job_id: jobId, t: 'c', data: '' });
           }
           if (lastIdx > 0) buf = buf.slice(lastIdx);
           if (buf.includes('"complete"') && buf.includes('"subscriptionId"')) {
@@ -1573,6 +1728,7 @@ const HELPER_BOOTSTRAP_JS: &str = r#"(() => {
         emit({ job_id: jobId, t: 'err', status: 502, message: String(err && err.message || err || 'webchannel failed') });
       } finally {
         window.__omniControllers.delete(jobId);
+        closeBridgeSafely();
         if (gsessionid && sid && baseHdrs) {
           try {
             const qTerm = new URLSearchParams({ VER: '8', '$httpHeaders': baseHdrs, gsessionid, SID: sid, RID: String(rid++), TYPE: 'terminate', zx: zx() });
@@ -1584,7 +1740,7 @@ const HELPER_BOOTSTRAP_JS: &str = r#"(() => {
     return true;
   };
   window.__omniNativeHelperInstalled = true;
-  window.__omniNativeHelperVersion = 7;
+  window.__omniNativeHelperVersion = 9;
   return true;
 })()"#;
 
@@ -1796,7 +1952,7 @@ async fn spawn_page_ws_worker(
                         Some(PageCmd::DispatchWebChannel { job_id, cfg_json, tx }) => {
                             pending_jobs.insert(job_id.clone(), tx);
                             let call_expr = format!(
-                                "(() => {{ if (window.__omniNativeHelperVersion !== 7 || typeof window.__omniWebChannelFetch !== 'function') {{ {HELPER_BOOTSTRAP_JS}; }} return window.__omniWebChannelFetch({}, {}); }})()",
+                                "(() => {{ if (window.__omniNativeHelperVersion !== 9 || typeof window.__omniWebChannelFetch !== 'function') {{ {HELPER_BOOTSTRAP_JS}; }} return window.__omniWebChannelFetch({}, {}); }})()",
                                 serde_json::to_string(&job_id).unwrap_or_else(|_| "\"\"".to_owned()),
                                 cfg_json,
                             );
@@ -2154,11 +2310,16 @@ fn resolve_webchannel_image_tags(
 #[derive(Debug, Default)]
 pub struct WebChannelStreamParser {
     emitted_text: String,
+    latest_resolved_text: String,
     emitted_thoughts: Vec<String>,
     emitted_tool_states: Vec<String>,
     resolved_images: Vec<AstImageItem>,
     pub last_cursor: Option<crate::protocol::ConversationCursor>,
     pub is_final: bool,
+    pub signed_in_nudge_fallback: bool,
+    pub resolved_mode_category: Option<String>,
+    pub resolved_thinking_level: Option<String>,
+    pub model_attribution: Option<String>,
 }
 
 fn extract_wc_thoughts(val: &Value, out: &mut Vec<String>, depth: usize) {
@@ -2253,7 +2414,38 @@ impl WebChannelStreamParser {
             .and_then(Value::as_str)
             .filter(|s| !s.is_empty())
             .map(str::to_owned);
+        if gen_obj
+            .get("containsFallbackForSignedInNudge")
+            .and_then(Value::as_bool)
+            == Some(true)
+        {
+            self.signed_in_nudge_fallback = true;
+        }
+
         let resp = gen_obj.pointer("/turn/response");
+        if let Some(r) = resp {
+            if let Some(cat) = r
+                .get("resolvedModeCategory")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+            {
+                self.resolved_mode_category = Some(cat.to_owned());
+            }
+            if let Some(tl) = r
+                .get("thinkingLevel")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+            {
+                self.resolved_thinking_level = Some(tl.to_owned());
+            }
+            if let Some(attr) = r
+                .get("modelAttributionName")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+            {
+                self.model_attribution = Some(attr.to_owned());
+            }
+        }
         let rcid = resp
             .and_then(|r| r.get("selectedResponseId"))
             .and_then(Value::as_str)
@@ -2581,35 +2773,17 @@ impl WebChannelStreamParser {
             } else {
                 raw_txt
             };
-            let resolved_txt = resolve_webchannel_image_tags(
+            self.latest_resolved_text = resolve_webchannel_image_tags(
                 &raw_txt,
                 &self.resolved_images,
                 will_be_final,
             );
-            let cleaned = crate::protocol::clean_text(&resolved_txt, false);
-            if cleaned.len() > self.emitted_text.len() {
-                if cleaned.starts_with(&self.emitted_text) {
-                    let delta = &cleaned[self.emitted_text.len()..];
-                    if !delta.is_empty() {
-                        batch.text_deltas.push(delta.to_owned());
-                    }
-                    self.emitted_text = cleaned;
-                } else {
-                    // Find common UTF-8 char boundary prefix
-                    let common = self
-                        .emitted_text
-                        .char_indices()
-                        .zip(cleaned.char_indices())
-                        .take_while(|((_, a), (_, b))| a == b)
-                        .map(|(_, (idx, ch))| idx + ch.len_utf8())
-                        .last()
-                        .unwrap_or(0);
-                    let delta = &cleaned[common..];
-                    if !delta.is_empty() {
-                        batch.text_deltas.push(delta.to_owned());
-                    }
-                    self.emitted_text = cleaned;
-                }
+            if let Some(delta) = self.emit_cleaned_delta(will_be_final) {
+                batch.text_deltas.push(delta);
+            }
+        } else if will_be_final && !self.latest_resolved_text.is_empty() {
+            if let Some(delta) = self.emit_cleaned_delta(true) {
+                batch.text_deltas.push(delta);
             }
         }
 
@@ -2618,6 +2792,46 @@ impl WebChannelStreamParser {
             batch.is_final = true;
         }
         Ok(batch)
+    }
+
+    fn emit_cleaned_delta(&mut self, flush_all: bool) -> Option<String> {
+        let safe_end = if flush_all {
+            self.latest_resolved_text.len()
+        } else {
+            crate::protocol::safe_stream_prefix_len(&self.latest_resolved_text)
+        };
+        let cleaned = crate::protocol::clean_text(&self.latest_resolved_text[..safe_end], false);
+        if cleaned == self.emitted_text || self.emitted_text.starts_with(&cleaned) {
+            return None;
+        }
+        let delta = if cleaned.starts_with(&self.emitted_text) {
+            cleaned[self.emitted_text.len()..].to_owned()
+        } else {
+            let common = self
+                .emitted_text
+                .char_indices()
+                .zip(cleaned.char_indices())
+                .take_while(|((_, a), (_, b))| a == b)
+                .map(|(_, (idx, ch))| idx + ch.len_utf8())
+                .last()
+                .unwrap_or(0);
+            cleaned[common..].to_owned()
+        };
+        self.emitted_text = cleaned;
+        if delta.is_empty() {
+            None
+        } else {
+            Some(delta)
+        }
+    }
+
+    /// Flushes any trailing buffered text (such as a bare Google Search custom
+    /// protocol URL at EOF when the stream closes without an explicit final frame).
+    pub fn flush_pending(&mut self) -> Option<String> {
+        if self.latest_resolved_text.is_empty() {
+            return None;
+        }
+        self.emit_cleaned_delta(true)
     }
 
     pub fn full_text(&self) -> &str {
@@ -2888,5 +3102,159 @@ mod tests {
                 "[progress_done] Selesai",
             ]
         );
+    }
+
+    #[test]
+    fn test_webchannel_stream_parser_unwraps_split_google_search_custom_url() {
+        let make_frame = |text: &str, final_resp: bool| {
+            json!({
+                "data": {
+                    "generate": {
+                        "phase": if final_resp { "COMPLETED" } else { "STREAMING" },
+                        "conversationId": "c_sw1",
+                        "requestId": "r_sw1",
+                        "turn": {
+                            "response": {
+                                "finalResponse": final_resp,
+                                "selectedResponseId": "rc_sw1",
+                                "modelResponses": [{
+                                    "responseId": "rc_sw1",
+                                    "textResponse": { "text": text },
+                                    "completeness": {
+                                        "state": if final_resp { "STATE_COMPLETE" } else { "STATE_PARTIAL" }
+                                    }
+                                }]
+                            }
+                        }
+                    }
+                }
+            })
+            .to_string()
+        };
+
+        let mut p = WebChannelStreamParser::new();
+        let mut streamed = String::new();
+
+        // Frame 1: ends mid-Google Search prefix
+        let b1 = p
+            .push_payload_json(&make_frame(
+                "[Open the Swarm UI](https://www.google.com/search?q=",
+                false,
+            ))
+            .unwrap();
+        for d in b1.text_deltas {
+            streamed.push_str(&d);
+        }
+        assert_eq!(streamed, "[Open the Swarm UI](");
+
+        // Frame 2: mid-URL with partial %3 escape
+        let b2 = p
+            .push_payload_json(&make_frame(
+                "[Open the Swarm UI](https://www.google.com/search?q=sidecar://swarm/swarm_board/%3",
+                false,
+            ))
+            .unwrap();
+        for d in b2.text_deltas {
+            streamed.push_str(&d);
+        }
+        assert_eq!(streamed, "[Open the Swarm UI](");
+
+        // Frame 3: closes sidecar link, keeps normal Google search link untouched
+        let b3 = p
+            .push_payload_json(&make_frame(
+                "[Open the Swarm UI](https://www.google.com/search?q=sidecar://swarm/swarm_board/%3Fauto_open%3Dfalse) dan [Rust](https://www.google.com/search?q=rust+lang)",
+                true,
+            ))
+            .unwrap();
+        for d in b3.text_deltas {
+            streamed.push_str(&d);
+        }
+        assert!(b3.is_final);
+        assert_eq!(
+            streamed,
+            "[Open the Swarm UI](sidecar://swarm/swarm_board/?auto_open=false) dan [Rust](https://www.google.com/search?q=rust+lang)"
+        );
+        assert_eq!(p.full_text(), streamed);
+    }
+
+    #[test]
+    fn test_webchannel_stream_parser_flushes_bare_custom_url_on_eof() {
+        let mut p = WebChannelStreamParser::new();
+        let f1 = json!({
+            "data": {
+                "generate": {
+                    "phase": "STREAMING",
+                    "conversationId": "c_sw2",
+                    "requestId": "r_sw2",
+                    "turn": {
+                        "response": {
+                            "finalResponse": false,
+                            "selectedResponseId": "rc_sw2",
+                            "modelResponses": [{
+                                "responseId": "rc_sw2",
+                                "textResponse": {
+                                    "text": "File: https://www.google.com/search?q=file:///C:/work/test.rs%23L1-L5"
+                                },
+                                "completeness": { "state": "STATE_PARTIAL" }
+                            }]
+                        }
+                    }
+                }
+            }
+        })
+        .to_string();
+
+        let b1 = p.push_payload_json(&f1).unwrap();
+        let mut out = b1.text_deltas.concat();
+        assert_eq!(out, "File: ");
+
+        if let Some(tail) = p.flush_pending() {
+            out.push_str(&tail);
+        }
+        assert_eq!(out, "File: file:///C:/work/test.rs#L1-L5");
+    }
+
+    #[test]
+    fn test_webchannel_stream_parser_detects_signed_in_nudge_and_telemetry() {
+        let mut p = WebChannelStreamParser::new();
+        let f = json!({
+            "data": {
+                "generate": {
+                    "phase": "COMPLETED",
+                    "containsFallbackForSignedInNudge": true,
+                    "conversationId": "c_nudge",
+                    "requestId": "r_nudge",
+                    "turn": {
+                        "response": {
+                            "finalResponse": true,
+                            "selectedResponseId": "rc_nudge",
+                            "resolvedModeCategory": "MODE_CATEGORY_PRO",
+                            "thinkingLevel": "THINKING_LEVEL_EXTENDED",
+                            "modelAttributionName": "Neon High",
+                            "modelResponses": [{
+                                "responseId": "rc_nudge",
+                                "textResponse": {
+                                    "text": "I'm having a hard time fulfilling your request. Can I help you with something else instead?"
+                                },
+                                "completeness": { "state": "STATE_COMPLETE" }
+                            }]
+                        }
+                    }
+                }
+            }
+        })
+        .to_string();
+        let b = p.push_payload_json(&f).unwrap();
+        assert!(b.is_final);
+        assert!(p.signed_in_nudge_fallback);
+        assert_eq!(
+            p.resolved_mode_category.as_deref(),
+            Some("MODE_CATEGORY_PRO")
+        );
+        assert_eq!(
+            p.resolved_thinking_level.as_deref(),
+            Some("THINKING_LEVEL_EXTENDED")
+        );
+        assert_eq!(p.model_attribution.as_deref(), Some("Neon High"));
     }
 }
