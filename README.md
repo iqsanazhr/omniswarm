@@ -316,6 +316,38 @@ model:
 
 ---
 
+## ⚠️ Google Terms of Service (ToS) Risks &amp; Risk Mitigation
+
+> **Disclaimer:** OmniSwarm is an independent open-source project and is **not affiliated with, endorsed by, or sponsored by Google**. The built-in Gemini Web transport (`NativeBrowserEngine` / WebChannel) interacts with consumer `gemini.google.com` web sessions rather than the official paid Gemini Developer API or Vertex AI.
+
+### Potential Risks You Should Know
+
+| Risk Category | What Can Happen |
+|---|---|
+| **Google ToS / Automated Access Policy** | Programmatic or automated access to consumer `gemini.google.com` sessions may violate Google's Terms of Service or Generative AI Additional Terms of Service. |
+| **Temporary Soft-Blocks &amp; Canned Refusals** | High-frequency bursts or API-like traffic patterns can trigger server-side soft-blocks (`containsFallbackForSignedInNudge`), rate-limit throttling, or temporary refusal responses. |
+| **Quota Depletion (5-Hour &amp; Weekly Windows)** | Heavy agent loops (large system prompts + multi-step tool calling) can rapidly exhaust consumer 5-hour or weekly Pro/Plus usage allowances. |
+| **Account Restriction or Suspension** | Abusive concurrency, reselling access, or sharing session cookies across IPs/users carries a real risk of Gemini feature restrictions or Google account suspension. |
+| **Upstream Protocol Drift** | Google can rotate internal GraphQL `persistedQueryId` hashes, WebChannel headers, or rollout flags without notice, temporarily breaking web transport until updated. |
+
+### How to Minimize Risk (Built-In Safeguards &amp; Best Practices)
+
+1. **Use a Dedicated / Secondary Google Account:** Never bind your primary personal or business Google account (housing critical Gmail, Drive, Photos, or Workspace data) to an experimental web-session gateway.
+2. **Respect Live Quotas &amp; Keep Concurrency Conservative:**
+   - Monitor live 5-hour &amp; weekly quotas via `GET /v1/quota` (or the OmniSwarm System panel) and let built-in cooldowns and circuit breakers pause traffic automatically instead of forcing tight retry loops.
+   - Keep `default_max_concurrency` modest (`1–2` concurrent requests per account) and avoid firing massive parallel bursts from a single account/IP.
+3. **Prefer Delta Sessions &amp; Right-Sized Models:**
+   - Use **Hybrid Delta Sessions** (`X-Omni-Use-Cursor: 1`) so follow-up turns reuse server-side conversation state rather than re-sending 30–100 KB full histories on every turn.
+   - Route high-frequency subagents (e.g., `browser`, `research`) to lighter tiers such as **Helium / Helium Task** while reserving **Neon (Pro)** for primary reasoning turns.
+4. **Never Bypass Challenges or Share Sessions:**
+   - OmniSwarm runs on your own local loopback (`127.0.0.1`) using your authenticated browser profile and **does not** attempt to bypass CAPTCHAs or verification gates. If Google requests manual verification, complete it directly in a normal browser.
+   - Never share, publish, or commit `cookies.json`, `cdp-profiles/`, `admin-token.txt`, or `secret-token.txt`.
+5. **Keep Usage Strictly Personal / Local Research — Use Official APIs for Production:**
+   - Limit Gemini Web transport strictly to local personal development, learning, and research.
+   - For **production workloads, commercial products, team deployments, or guaranteed SLA &amp; ToS compliance**, configure OmniSwarm's **Custom Provider Router** (`System → Custom Provider`) with official APIs (**Google AI Studio / Gemini Developer API**, **Vertex AI**, **OpenAI API**, **Anthropic API**, or **OpenRouter**).
+
+---
+
 ## License
 
 This project is licensed under the **MIT License** — see the [LICENSE](LICENSE) file for full details.
