@@ -236,7 +236,10 @@ pub(super) async fn api_native_engine_login(
         .filter(|s| !s.is_empty())
         .map(str::to_owned);
 
-    let (profile_id, target_account_id) = if req.new_account == Some(true)
+    let existing_accounts_count = state.account_pool.len();
+    let wants_new_account = req.new_account == Some(true)
+        || (req.new_account.is_none() && existing_accounts_count > 0);
+    let (profile_id, target_account_id) = if wants_new_account
         && explicit_profile.is_none()
         && explicit_account.is_none()
     {
