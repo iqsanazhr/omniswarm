@@ -352,7 +352,12 @@ pub struct DownloadedImage {
 
 fn is_allowed_generated_image_host(host: &str) -> bool {
     let h = host.to_ascii_lowercase();
-    h == "googleusercontent.com" || h.ends_with(".googleusercontent.com")
+    h == "googleusercontent.com"
+        || h.ends_with(".googleusercontent.com")
+        || h == "usercontent.google.com"
+        || h.ends_with(".usercontent.google.com")
+        || h == "ggpht.com"
+        || h.ends_with(".ggpht.com")
 }
 
 fn normalize_generated_image_url(raw_url: &str) -> Result<reqwest::Url, GeminiError> {
@@ -578,5 +583,14 @@ mod tests {
             detect_file_mime(b"randombytes", None, ""),
             "application/octet-stream"
         );
+    }
+
+    #[test]
+    fn test_allowed_generated_image_hosts() {
+        assert!(is_allowed_generated_image_host("lh3.googleusercontent.com"));
+        assert!(is_allowed_generated_image_host("work.fife.usercontent.google.com"));
+        assert!(is_allowed_generated_image_host("lh3.ggpht.com"));
+        assert!(!is_allowed_generated_image_host("evil-googleusercontent.com"));
+        assert!(!is_allowed_generated_image_host("example.com"));
     }
 }

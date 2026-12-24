@@ -424,7 +424,7 @@ fn extract_graphql_images_recursive(
     out: &mut Vec<crate::types::GeneratedImage>,
     depth: usize,
 ) {
-    if depth > 12 {
+    if depth > 24 {
         return;
     }
     match val {
@@ -435,7 +435,8 @@ fn extract_graphql_images_recursive(
         }
         Value::Object(map) => {
             let candidate = map
-                .get("rawUrl")
+                .get("servingUrl")
+                .or_else(|| map.get("rawUrl"))
                 .or_else(|| map.get("imageUrl"))
                 .or_else(|| map.get("url"))
                 .and_then(Value::as_str)
@@ -455,18 +456,25 @@ fn extract_graphql_images_recursive(
                 let alt = map
                     .get("alt")
                     .or_else(|| map.get("altText"))
+                    .or_else(|| map.get("modelDescription"))
                     .and_then(Value::as_str)
                     .map(str::trim)
                     .filter(|s| !s.is_empty())
                     .map(str::to_owned)
                     .or_else(|| title.clone());
+                let dim = |v: Option<&Value>| -> Option<u32> {
+                    let v = v?;
+                    v.as_u64()
+                        .map(|n| n as u32)
+                        .or_else(|| v.as_f64().filter(|f| *f > 0.0).map(|f| f.round() as u32))
+                };
                 out.push(crate::types::GeneratedImage {
                     url: u.to_owned(),
                     alt,
                     title,
                     mime_type: None,
-                    width: map.get("width").and_then(Value::as_u64).map(|v| v as u32),
-                    height: map.get("height").and_then(Value::as_u64).map(|v| v as u32),
+                    width: dim(map.get("width").or_else(|| val.pointer("/imageMetadata/width"))),
+                    height: dim(map.get("height").or_else(|| val.pointer("/imageMetadata/height"))),
                 });
             }
             for v in map.values() {

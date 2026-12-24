@@ -925,8 +925,13 @@ impl GeminiWebClient {
                                 fallback_fm,
                             ));
                         }
+                        let wc_attempts_has_oxygen_fallback = !active_resolved.task_mode
+                            && !is_mcp_or_confirm
+                            && wc_attempts.iter().any(|(_, _, fm)| fm.is_some());
                         for (wc_thinking_level, wc_think_num, wc_feature_mode) in wc_attempts {
                             let attempt_start = Instant::now();
+                            let is_ggraph_with_oxygen_fallback =
+                                wc_feature_mode.is_none() && wc_attempts_has_oxygen_fallback;
                             wc_attempted = true;
                             let mut attempt_meta = bard_meta.clone();
                             attempt_meta.thinking_level = Some(wc_think_num);
@@ -967,7 +972,12 @@ impl GeminiWebClient {
                             let is_pro_or_ultra = matches!(active_resolved.mode_id, 3 | 8);
                             // Give Pro/Neon (mode 3/8) proper headroom on large AGY prompts based on the
                             // *current* attempt's `wc_think_num` (never killing Neon Low or retries at 15s).
-                            let wc_zero_frame_timeout = if is_mcp_or_confirm {
+                            // When trying non-task GGRAPH with an OXYGEN (`FEATURE_MODE_REMY`) failover
+                            // queued right behind it, cap the zero-progress window to 18s so a silent
+                            // GGRAPH pending/drop fails over quickly instead of blocking 90-120s.
+                            let wc_zero_frame_timeout = if is_ggraph_with_oxygen_fallback {
+                                Duration::from_secs(18)
+                            } else if is_mcp_or_confirm {
                                 Duration::from_secs(60)
                             } else if is_pro_or_ultra {
                                 match wc_think_num {
@@ -989,6 +999,7 @@ impl GeminiWebClient {
                                 is_thinking_mode,
                             );
                             let mut fallback_to_streamgen = false;
+                            let mut wc_ggraph_failover = false;
 
                             const CANNED_PREFIXES: &[&str] = &[
                                 "i seem to be encountering an error",
@@ -1044,6 +1055,13 @@ impl GeminiWebClient {
                                 tokio::select! {
                                     _ = tokio::time::sleep_until(stall_deadline) => {
                                         if !emitted_any {
+                                            if is_ggraph_with_oxygen_fallback {
+                                                GGRAPH_NUDGE_COOLDOWN_UNTIL.store(
+                                                    unix_now_secs() + GGRAPH_NUDGE_COOLDOWN_SECS,
+                                                    Ordering::Relaxed,
+                                                );
+                                                wc_ggraph_failover = true;
+                                            }
                                             fallback_to_streamgen = true;
                                             break;
                                         }
@@ -1069,7 +1087,6 @@ impl GeminiWebClient {
                                                 if payload_json.is_empty() {
                                                     continue;
                                                 }
-                                                frames_seen += 1;
                                                 match wc_parser.push_payload_json(&payload_json) {
                                                     Ok(batch) => {
                                                         if should_refresh_progress(
@@ -1078,6 +1095,7 @@ impl GeminiWebClient {
                                                             !batch.images.is_empty(),
                                                             batch.confirmation_card.is_some(),
                                                         ) {
+                                                            frames_seen += 1;
                                                             last_activity = Instant::now();
                                                         }
                                                         if !emitted_any && wc_parser.signed_in_nudge_fallback {
@@ -1319,6 +1337,13 @@ impl GeminiWebClient {
                                                     return;
                                                 }
                                                 if !emitted_any {
+                                                    if is_ggraph_with_oxygen_fallback {
+                                                        GGRAPH_NUDGE_COOLDOWN_UNTIL.store(
+                                                            unix_now_secs() + GGRAPH_NUDGE_COOLDOWN_SECS,
+                                                            Ordering::Relaxed,
+                                                        );
+                                                        wc_ggraph_failover = true;
+                                                    }
                                                     fallback_to_streamgen = true;
                                                     break;
                                                 }
@@ -1326,6 +1351,13 @@ impl GeminiWebClient {
                                             }
                                             Some(RelayChunkEvent::Error { .. }) | None => {
                                                 if !emitted_any {
+                                                    if is_ggraph_with_oxygen_fallback {
+                                                        GGRAPH_NUDGE_COOLDOWN_UNTIL.store(
+                                                            unix_now_secs() + GGRAPH_NUDGE_COOLDOWN_SECS,
+                                                            Ordering::Relaxed,
+                                                        );
+                                                        wc_ggraph_failover = true;
+                                                    }
                                                     fallback_to_streamgen = true;
                                                     break;
                                                 }
@@ -1339,9 +1371,12 @@ impl GeminiWebClient {
                                     return;
                                 }
                                 // Only try the next thinking-level fallback if this attempt failed
-                                // quickly (e.g. canned refusal or rejected level); don't stack another
-                                // full 60-120s wait after a genuine timeout.
-                                if !wc_hit_canned && attempt_start.elapsed() > Duration::from_secs(35) {
+                                // quickly (e.g. canned refusal, GGRAPH->OXYGEN failover, or rejected
+                                // level); don't stack another full 60-120s wait after a genuine timeout.
+                                if !wc_hit_canned
+                                    && !wc_ggraph_failover
+                                    && attempt_start.elapsed() > Duration::from_secs(35)
+                                {
                                     break;
                                 }
                             }
@@ -3264,6 +3299,19 @@ mod tests {
             no_output_cap,
         );
         assert_eq!(d_thought_only, start + no_output_cap);
+
+        // Zero real progress frames (`frames_seen == 0`) must stay bounded by `wc_zero_frame_timeout`
+        // (e.g. 18s fast GGRAPH -> OXYGEN failover) and NEVER jump to `no_progress` (105-120s).
+        let d_zero_progress = next_webchannel_stall_deadline(
+            start,
+            start,
+            0,
+            false,
+            Duration::from_secs(18),
+            no_progress,
+            no_output_cap,
+        );
+        assert_eq!(d_zero_progress, start + Duration::from_secs(18));
 
         // Once real visible output is emitted, normal `no_progress` rolling deadline applies.
         let d_streaming = next_webchannel_stall_deadline(

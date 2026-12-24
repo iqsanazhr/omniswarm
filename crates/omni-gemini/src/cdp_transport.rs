@@ -2313,7 +2313,10 @@ fn is_generated_image_url(url: &str) -> bool {
         return false;
     }
     let lower = trimmed.to_ascii_lowercase();
-    if !(lower.contains("googleusercontent.com/")) {
+    if !(lower.contains("googleusercontent.com/")
+        || lower.contains("usercontent.google.com/")
+        || lower.contains("ggpht.com/"))
+    {
         return false;
     }
     // Exclude non-image Gemini card/placeholder marker URLs
@@ -2324,12 +2327,19 @@ fn is_generated_image_url(url: &str) -> bool {
         && !lower.contains("googleusercontent.com/map_content/")
 }
 
+fn json_u32_dim(v: Option<&Value>) -> Option<u32> {
+    let val = v?;
+    val.as_u64()
+        .map(|n| n as u32)
+        .or_else(|| val.as_f64().filter(|f| *f > 0.0).map(|f| f.round() as u32))
+}
+
 fn collect_generated_images(
     val: &Value,
     out: &mut Vec<crate::types::GeneratedImage>,
     depth: usize,
 ) {
-    if depth > 12 {
+    if depth > 24 {
         return;
     }
     match val {
@@ -2339,6 +2349,61 @@ fn collect_generated_images(
             }
         }
         Value::Object(map) => {
+            // Gemini Web 2026 Nano Banana AST node:
+            // `assistant_boq_bard_application_ast_ImageGenerationOutput.generatedImageContent[*]`
+            // with `image.downloadFileAttachment.servingUrl` / `image.fileAttachment.servingUrl`
+            if let Some(gen_contents) = map.get("generatedImageContent").and_then(Value::as_array) {
+                for gc in gen_contents {
+                    if gc.get("isDeleted").and_then(Value::as_bool) == Some(true) {
+                        continue;
+                    }
+                    let raw_url = gc
+                        .pointer("/image/downloadFileAttachment/servingUrl")
+                        .or_else(|| gc.pointer("/image/fileAttachment/servingUrl"))
+                        .or_else(|| gc.pointer("/image/downloadFileAttachment/servingUrls/0"))
+                        .or_else(|| gc.pointer("/image/fileAttachment/servingUrls/0"))
+                        .or_else(|| gc.pointer("/image/url/rawUrl"))
+                        .or_else(|| gc.pointer("/image/url"))
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .trim();
+                    if is_generated_image_url(raw_url) && !out.iter().any(|x| x.url == raw_url) {
+                        let title = gc
+                            .pointer("/contentMetadata/title")
+                            .and_then(Value::as_str)
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .map(str::to_owned);
+                        let alt = gc
+                            .pointer("/contentMetadata/modelDescription")
+                            .or_else(|| gc.get("altText"))
+                            .or_else(|| gc.pointer("/image/altText"))
+                            .and_then(Value::as_str)
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .map(str::to_owned)
+                            .or_else(|| title.clone());
+                        let width = json_u32_dim(
+                            gc.pointer("/image/downloadFileAttachment/imageMetadata/width")
+                                .or_else(|| gc.pointer("/image/fileAttachment/imageMetadata/width"))
+                                .or_else(|| gc.pointer("/image/width")),
+                        );
+                        let height = json_u32_dim(
+                            gc.pointer("/image/downloadFileAttachment/imageMetadata/height")
+                                .or_else(|| gc.pointer("/image/fileAttachment/imageMetadata/height"))
+                                .or_else(|| gc.pointer("/image/height")),
+                        );
+                        out.push(crate::types::GeneratedImage {
+                            url: raw_url.to_owned(),
+                            alt,
+                            title,
+                            mime_type: None,
+                            width,
+                            height,
+                        });
+                    }
+                }
+            }
             if let Some(contents) = map.get("imageContents").and_then(Value::as_array) {
                 for ic in contents {
                     let raw_url = ic
@@ -2365,14 +2430,8 @@ fn collect_generated_images(
                             .filter(|s| !s.is_empty())
                             .map(str::to_owned)
                             .or_else(|| title.clone());
-                        let width = ic
-                            .pointer("/image/width")
-                            .and_then(Value::as_u64)
-                            .map(|v| v as u32);
-                        let height = ic
-                            .pointer("/image/height")
-                            .and_then(Value::as_u64)
-                            .map(|v| v as u32);
+                        let width = json_u32_dim(ic.pointer("/image/width"));
+                        let height = json_u32_dim(ic.pointer("/image/height"));
                         out.push(crate::types::GeneratedImage {
                             url: raw_url.to_owned(),
                             alt,
@@ -2384,9 +2443,10 @@ fn collect_generated_images(
                     }
                 }
             }
-            // Direct generated-image objects: `{ "url": "https://lh3.googleusercontent.com/...", ... }`
+            // Direct generated-image objects: `{ "servingUrl" | "rawUrl" | "imageUrl" | "url": "https://lh3.googleusercontent.com/...", ... }`
             let candidate_url = map
-                .get("rawUrl")
+                .get("servingUrl")
+                .or_else(|| map.get("rawUrl"))
                 .or_else(|| map.get("imageUrl"))
                 .or_else(|| map.get("url"))
                 .and_then(Value::as_str)
@@ -2417,8 +2477,14 @@ fn collect_generated_images(
                     .map(str::trim)
                     .filter(|s| !s.is_empty())
                     .map(str::to_owned);
-                let width = map.get("width").and_then(Value::as_u64).map(|v| v as u32);
-                let height = map.get("height").and_then(Value::as_u64).map(|v| v as u32);
+                let width = json_u32_dim(
+                    map.get("width")
+                        .or_else(|| val.pointer("/imageMetadata/width")),
+                );
+                let height = json_u32_dim(
+                    map.get("height")
+                        .or_else(|| val.pointer("/imageMetadata/height")),
+                );
                 out.push(crate::types::GeneratedImage {
                     url: u.to_owned(),
                     alt,
@@ -3489,5 +3555,51 @@ mod tests {
         // Second cumulative frame repeating same URL must not duplicate
         let b2 = p.push_payload_json(&f1).unwrap();
         assert!(b2.images.is_empty());
+
+        // Real 2026 Nano Banana `generatedImageContent` + `fileAttachment.servingUrl` + float dimensions
+        let f_nano = json!({
+            "data": {
+                "generate": {
+                    "phase": "COMPLETED",
+                    "conversationId": "c_img",
+                    "requestId": "r_img",
+                    "turn": {
+                        "response": {
+                            "finalResponse": true,
+                            "selectedResponseId": "rc_img",
+                            "selectedParsedResponse": {
+                                "constrainedChildren": [{
+                                    "__typename": "assistant_boq_bard_application_ast_ImageGenerationOutput",
+                                    "generatedImageContent": [{
+                                        "contentMetadata": { "title": null, "modelDescription": "Golden Banana" },
+                                        "image": {
+                                            "fileAttachment": {
+                                                "servingUrl": "https://lh3.googleusercontent.com/gg-dl/nano_real_2026",
+                                                "imageMetadata": { "width": 1024.0, "height": 1024.0 }
+                                            }
+                                        }
+                                    }]
+                                }]
+                            },
+                            "modelResponses": [{
+                                "responseId": "rc_img",
+                                "textResponse": { "text": "Your image is ready." },
+                                "completeness": { "state": "STATE_COMPLETE" }
+                            }]
+                        }
+                    }
+                }
+            }
+        })
+        .to_string();
+        let b3 = p.push_payload_json(&f_nano).unwrap();
+        assert_eq!(b3.images.len(), 1);
+        assert_eq!(
+            b3.images[0].url,
+            "https://lh3.googleusercontent.com/gg-dl/nano_real_2026"
+        );
+        assert_eq!(b3.images[0].alt.as_deref(), Some("Golden Banana"));
+        assert_eq!(b3.images[0].width, Some(1024));
+        assert_eq!(b3.images[0].height, Some(1024));
     }
 }
