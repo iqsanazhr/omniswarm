@@ -236,7 +236,36 @@ npm run build:exe
 
 ## Connecting External AI Harnesses
 
-OmniSwarm includes a built-in connector generator supporting **Codex CLI**, **Hermes**, **Claude Code**, **OpenCode**, and **Cursor**:
+OmniSwarm connects seamlessly to **Antigravity Desktop (AGY)** via [**`agy-addon`**](https://github.com/iqsanazhr/agy-addon), and also includes a built-in connector generator supporting **Codex CLI**, **Hermes**, **Claude Code**, **OpenCode**, and **Cursor**.
+
+### Connecting API Gateway (`:8081`) to Antigravity Desktop (AGY) via [`agy-addon`](https://github.com/iqsanazhr/agy-addon)
+
+Use our companion addon repository — **[https://github.com/iqsanazhr/agy-addon](https://github.com/iqsanazhr/agy-addon)** — to wire OmniSwarm's local API Gateway (`http://127.0.0.1:8081/v1`) directly into **Antigravity Desktop** with native `x-omni-session-id` / `x-omni-use-cursor: 1` delta sessions, live `/v1/quota` display, thinking effort groups (`Low` / `Medium` / `High`), and wildcard subagent routing (`"*"` → `models/omniswarm-helium-task`).
+
+1. **Start OmniSwarm Gateway:** Launch `OmniSwarm.exe` (or `omniswarm.exe serve`) and confirm `http://127.0.0.1:8081/` is healthy. Note your local Gateway API key from the OmniSwarm System panel (or `<data_dir>\secret-token.txt`).
+2. **Clone, build, and deploy [`agy-addon`](https://github.com/iqsanazhr/agy-addon) (Windows):**
+   ```powershell
+   git clone https://github.com/iqsanazhr/agy-addon.git
+   Set-Location .\agy-addon
+   npm install
+   npm run build
+
+   # Close Antigravity Desktop first, then apply the addon patch:
+   node scripts/deploy.mjs --patch-language-server --resources "C:\Apps\Antigravity-AddModel\resources"
+   ```
+3. **Apply the included OmniSwarm templates:**
+   ```powershell
+   # Route all subagents (browser, research, self, wildcard "*") -> OmniSwarm Helium Task
+   Copy-Item "templates\omniswarm\addon_settings.json" "$env:USERPROFILE\.gemini\antigravity\addon_settings.json"
+   Copy-Item "templates\omniswarm\addon_settings.json" "C:\Apps\Antigravity-AddModel\addon_settings.json"
+
+   # Copy the OmniSwarm model catalog template (points to http://127.0.0.1:8081/v1)
+   Copy-Item "templates\omniswarm\custom_models.template.json" "$env:USERPROFILE\.gemini\antigravity\custom_models.json"
+   ```
+4. **Insert your OmniSwarm API Key &amp; restart Antigravity:**
+   Open `%USERPROFILE%\.gemini\antigravity\custom_models.json`, replace every `YOUR_OMNISWARM_API_KEY` placeholder with your local OmniSwarm API key, then reopen **Antigravity Desktop**. All OmniSwarm models (`Auto`, `Helium`, `Helium Task`, `Neon Low/Med/High`, `Neon Task`) will appear in the AGY model picker.
+
+### CLI Connectors (`Codex CLI`, `Hermes`, `Claude Code`, `OpenCode`, `Cursor`)
 
 ```powershell
 # Preview sanitized connector snippets for all 5 supported clients
