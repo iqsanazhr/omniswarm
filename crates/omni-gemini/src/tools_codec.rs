@@ -346,9 +346,14 @@ You are connected to a local desktop client application on the user's computer.\
 You do not execute commands yourself — instead, whenever you output an <omni_call_{n}>...</omni_call_{n}> block, the user's local client parses that JSON, runs the tool on the user's machine, and sends the tool output back to you in the next message.\n\
 Protocol:\n\
 - When the user asks to create/read/edit files or folders, run commands, search, or inspect their system (even phrased as a question like \"can you create a folder...\" / \"bisakah anda buat folder...\"), emit the matching tool call via <omni_call_{n}> so the local client executes it.\n\
-- Exact format (single JSON object, `arguments` MUST be a JSON object, NOT a string, no markdown backticks around the tag):\n\
-<omni_call_{n}>{{\"name\":\"tool_name\",\"arguments\":{{\"param\":\"value\"}}}}</omni_call_{n}>\n\
+- Exact format (wrap the single JSON object in a ```json code fence INSIDE the tag so filenames like `.rs`/`.py`/`.md` are never corrupted by URL filters; `arguments` MUST be a JSON object, NOT a string):\n\
+<omni_call_{n}>\n\
+```json\n\
+{{\"name\":\"tool_name\",\"arguments\":{{\"param\":\"value\"}}}}\n\
+```\n\
+</omni_call_{n}>\n\
 - Output ONLY <omni_call_{n}>...</omni_call_{n}> block(s) when calling tools (you may emit multiple blocks in parallel). Do NOT invoke built-in Python/code execution.\n\
+- In prose, wrap filenames with TLD-like extensions (`.rs`, `.py`, `.md`, `.sh`, `.io`, `.go`) in backticks; in short labels like `toolSummary`, describe the action without bare dotted filenames.\n\
 - NEVER output, echo, or mimic transcript markers such as `[Assistant]:`, `[Tool result for ...]:`, or `[System instruction]:`, and NEVER fabricate tool outputs — emit your tool call and wait for the client to return real results in the next turn.\n\
 {tools_block}{constraint}"
         )
@@ -364,7 +369,9 @@ Format: ```tool_call\n{{\"name\":\"fn\",\"arguments\":{{...}}}}\n``` (output ONL
 
 fn format_assistant_tool_call(name: &str, args_json: &str, nonce: Option<&str>) -> String {
     if let Some(n) = nonce.filter(|s| !s.trim().is_empty()) {
-        format!("<omni_call_{n}>\n{{\"name\": \"{name}\", \"arguments\": {args_json}}}\n</omni_call_{n}>")
+        format!(
+            "<omni_call_{n}>\n```json\n{{\"name\": \"{name}\", \"arguments\": {args_json}}}\n```\n</omni_call_{n}>"
+        )
     } else {
         format!("```tool_call\n{{\"name\": \"{name}\", \"arguments\": {args_json}}}\n```")
     }
@@ -1048,19 +1055,109 @@ pub fn delinkify_markdown_urls(input: &str) -> String {
     s
 }
 
-fn sanitize_tool_value(val: serde_json::Value) -> serde_json::Value {
+fn is_cosmetic_tool_arg_key(key: &str) -> bool {
+    matches!(
+        key.to_ascii_lowercase().as_str(),
+        "toolsummary" | "focus" | "description" | "summary" | "title"
+    )
+}
+
+fn contains_invalid_url_placeholder(s: &str) -> bool {
+    let low = s.to_ascii_lowercase();
+    low.contains("[invalid url]") || low.contains("[invalid url removed]")
+}
+
+fn clean_cosmetic_invalid_url(s: &str) -> String {
+    if !contains_invalid_url_placeholder(s) {
+        return s.to_owned();
+    }
+    static INV_URL_RE: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
+    let re = INV_URL_RE.get_or_init(|| {
+        regex::Regex::new(r"(?i)\[invalid url(?:\s+removed)?\]").expect("invalid url regex")
+    });
+    let replaced = re.replace_all(s, "file");
+    replaced
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+fn value_has_functional_invalid_url(val: &serde_json::Value, key: Option<&str>) -> bool {
+    if let Some(k) = key
+        && is_cosmetic_tool_arg_key(k)
+    {
+        return false;
+    }
     match val {
-        serde_json::Value::String(s) => serde_json::Value::String(delinkify_markdown_urls(&s)),
-        serde_json::Value::Array(arr) => {
-            serde_json::Value::Array(arr.into_iter().map(sanitize_tool_value).collect())
+        serde_json::Value::String(s) => contains_invalid_url_placeholder(s),
+        serde_json::Value::Array(arr) => arr
+            .iter()
+            .any(|item| value_has_functional_invalid_url(item, None)),
+        serde_json::Value::Object(map) => map
+            .iter()
+            .any(|(k, v)| value_has_functional_invalid_url(v, Some(k.as_str()))),
+        _ => false,
+    }
+}
+
+/// Returns true if any tool call has a functional argument (e.g. `Path`, `CommandLine`, `Target`,
+/// `Replacement`, `Url`) corrupted by Gemini Web's server-side `[invalid URL]` scrubber.
+pub fn has_scrubbed_invalid_url(calls: &[ToolCall]) -> bool {
+    calls
+        .iter()
+        .any(|tc| value_has_functional_invalid_url(&tc.arguments, None))
+}
+
+fn is_ws_or_fence_open(s: &str) -> bool {
+    let t = s.trim();
+    if t.is_empty() {
+        return true;
+    }
+    if let Some(rest) = t.strip_prefix("```") {
+        let lang = rest.trim();
+        return !lang.contains('\n')
+            && lang
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-');
+    }
+    false
+}
+
+fn is_ws_or_fence_close(s: &str) -> bool {
+    let t = s.trim();
+    t.is_empty() || t == "```"
+}
+
+fn sanitize_tool_value_with_key(val: serde_json::Value, key: Option<&str>) -> serde_json::Value {
+    match val {
+        serde_json::Value::String(s) => {
+            let delinked = delinkify_markdown_urls(&s);
+            let cleaned = if key.is_some_and(is_cosmetic_tool_arg_key) {
+                clean_cosmetic_invalid_url(&delinked)
+            } else {
+                delinked
+            };
+            serde_json::Value::String(cleaned)
         }
+        serde_json::Value::Array(arr) => serde_json::Value::Array(
+            arr.into_iter()
+                .map(|v| sanitize_tool_value_with_key(v, None))
+                .collect(),
+        ),
         serde_json::Value::Object(map) => serde_json::Value::Object(
             map.into_iter()
-                .map(|(k, v)| (k, sanitize_tool_value(v)))
+                .map(|(k, v)| {
+                    let sanitized = sanitize_tool_value_with_key(v, Some(k.as_str()));
+                    (k, sanitized)
+                })
                 .collect(),
         ),
         other => other,
     }
+}
+
+fn sanitize_tool_value(val: serde_json::Value) -> serde_json::Value {
+    sanitize_tool_value_with_key(val, None)
 }
 
 fn normalize_tool_args(raw: serde_json::Value) -> serde_json::Value {
@@ -1346,13 +1443,13 @@ pub fn parse_nonce_tool_calls(text: &str, nonce: &str) -> (String, Vec<ToolCall>
         let close_tag = format!("</omni_call_{matched_nonce}>");
         if let Some(js_rel) = stripped[body_start..].find('{') {
             let js_start = body_start + js_rel;
-            if stripped[body_start..js_start].trim().is_empty() {
+            if is_ws_or_fence_open(&stripped[body_start..js_start]) {
                 if let Some(js_end) = find_balanced_json_object(&stripped, js_start)
                     && let Some(tc) = parse_single_tool_json(&stripped[js_start..js_end], false)
                 {
                     let rest = &stripped[js_end..];
                     if let Some(close_rel) = rest.find(&close_tag)
-                        && rest[..close_rel].trim().is_empty()
+                        && is_ws_or_fence_close(&rest[..close_rel])
                     {
                         calls.push(tc);
                         clean.push_str(&stripped[cursor..tag_start]);
@@ -1361,7 +1458,7 @@ pub fn parse_nonce_tool_calls(text: &str, nonce: &str) -> (String, Vec<ToolCall>
                     }
                     // Recover valid balanced JSON if closing tag used a slightly different nonce
                     if let Some(any_close_rel) = rest.find("</omni_call_")
-                        && rest[..any_close_rel].trim().is_empty()
+                        && is_ws_or_fence_close(&rest[..any_close_rel])
                         && let Some(gt_rel) = rest[any_close_rel..].find('>')
                     {
                         calls.push(tc);
@@ -1370,15 +1467,16 @@ pub fn parse_nonce_tool_calls(text: &str, nonce: &str) -> (String, Vec<ToolCall>
                         continue;
                     }
                     // Recover valid balanced JSON if followed directly by another `<omni_call_`
-                    if rest.trim_start().starts_with("<omni_call_") {
-                        let ws_len = rest.len() - rest.trim_start().len();
+                    if let Some(next_open_rel) = rest.find("<omni_call_")
+                        && is_ws_or_fence_close(&rest[..next_open_rel])
+                    {
                         calls.push(tc);
                         clean.push_str(&stripped[cursor..tag_start]);
-                        cursor = js_end + ws_len;
+                        cursor = js_end + next_open_rel;
                         continue;
                     }
                     // Complete valid JSON at EOF even if closing tag was truncated
-                    if rest.trim().is_empty() {
+                    if is_ws_or_fence_close(rest) {
                         calls.push(tc);
                         clean.push_str(&stripped[cursor..tag_start]);
                         cursor = stripped.len();
@@ -1427,6 +1525,9 @@ pub fn detect_tool_drift(
     if raw_text.contains("?code_reference") || raw_text.contains("?code_stdout") {
         return Some("code_exec_trap");
     }
+    if has_scrubbed_invalid_url(calls) {
+        return Some("invalid_url_scrubbed");
+    }
     let has_tool_marker = nonce
         .filter(|s| !s.is_empty())
         .is_some_and(|n| raw_text.contains(&format!("<omni_call_{n}")))
@@ -1457,9 +1558,21 @@ pub fn build_drift_recovery_prompt(
             "{original_prompt}\n\n[System correction - previous attempt returned empty visible output]: Respond directly with a clear, non-empty answer. Do NOT leave your reply empty or echo `[Assistant]:` / `[Tool result for ...]:` transcript lines."
         );
     }
+    if reason == "invalid_url_scrubbed" {
+        let format_hint = if let Some(n) = nonce.filter(|s| !s.is_empty()) {
+            format!(
+                "Wrap the strict JSON inside a ```json ... ``` code fence INSIDE <omni_call_{n}>...</omni_call_{n}> so filenames like `.rs`/`.py`/`.md` are never rewritten to `[invalid URL]`."
+            )
+        } else {
+            "Wrap the tool JSON inside a ```tool_call ... ``` code fence so filenames like `.rs`/`.py`/`.md` are never rewritten to `[invalid URL]`.".to_owned()
+        };
+        return format!(
+            "{original_prompt}\n\n[System correction - previous tool call had a filename/URL replaced with `[invalid URL]`]: Re-emit the tool call cleanly with exact paths/commands. {format_hint}"
+        );
+    }
     let format_hint = if let Some(n) = nonce.filter(|s| !s.is_empty()) {
         format!(
-            "Output ONLY valid <omni_call_{n}>{{\"name\":\"...\",\"arguments\":{{...}}}}</omni_call_{n}> XML tag(s) with strict JSON (or a direct non-empty text answer if no tool is needed)."
+            "Output ONLY valid <omni_call_{n}>\n```json\n{{\"name\":\"...\",\"arguments\":{{...}}}}\n```\n</omni_call_{n}> XML tag(s) with strict JSON (or a direct non-empty text answer if no tool is needed)."
         )
     } else {
         "Output ONLY valid ```tool_call\n{\"name\":\"...\",\"arguments\":{...}}\n``` block(s) with strict JSON (or a direct non-empty text answer if no tool is needed).".to_owned()
@@ -1618,10 +1731,12 @@ impl NonceStreamingToolParser {
                     && let Some(js_rel) = self.buf[self.active_open_len..].find('{')
                 {
                     let js_start = self.active_open_len + js_rel;
-                    if let Some(js_end) = find_balanced_json_object(&self.buf, js_start) {
+                    if is_ws_or_fence_open(&self.buf[self.active_open_len..js_start])
+                        && let Some(js_end) = find_balanced_json_object(&self.buf, js_start)
+                    {
                         let rest = &self.buf[js_end..];
                         if let Some(close_rel) = rest.find(&self.active_close_tag)
-                            && rest[..close_rel].trim().is_empty()
+                            && is_ws_or_fence_close(&rest[..close_rel])
                         {
                             if let Some(tc) =
                                 parse_single_tool_json(&self.buf[js_start..js_end], false)
@@ -1638,7 +1753,7 @@ impl NonceStreamingToolParser {
                         }
                         // Recover if closing tag mutated nonce or another `<omni_call_` starts immediately.
                         if let Some(any_close_rel) = rest.find("</omni_call_")
-                            && rest[..any_close_rel].trim().is_empty()
+                            && is_ws_or_fence_close(&rest[..any_close_rel])
                             && let Some(gt_rel) = rest[any_close_rel..].find('>')
                         {
                             if let Some(tc) =
@@ -1654,15 +1769,16 @@ impl NonceStreamingToolParser {
                             self.active_close_tag.clear();
                             continue;
                         }
-                        if rest.trim_start().starts_with(GENERIC_OPEN_PREFIX) {
-                            let ws_len = rest.len() - rest.trim_start().len();
+                        if let Some(next_open_rel) = rest.find(GENERIC_OPEN_PREFIX)
+                            && is_ws_or_fence_close(&rest[..next_open_rel])
+                        {
                             if let Some(tc) =
                                 parse_single_tool_json(&self.buf[js_start..js_end], false)
                             {
                                 self.emitted_calls_count += 1;
                                 calls_out.push(tc);
                             }
-                            let end_idx = js_end + ws_len;
+                            let end_idx = js_end + next_open_rel;
                             self.buf.drain(..end_idx);
                             self.in_tool_block = false;
                             self.active_open_len = 0;
@@ -2310,5 +2426,61 @@ mod tests {
         // 3. Fenced markdown code block mentioning `[Tool result for ...]` must remain untouched
         let code_example = "Example:\n```rust\nlet x = \"[Tool result for demo]: ok\";\n```\nDone.";
         assert_eq!(strip_echoed_transcript_blocks(code_example), code_example);
+    }
+
+    #[test]
+    fn test_fenced_omni_call_and_invalid_url_scrub_defense() {
+        let fenced = concat!(
+            "Checking now.\n",
+            "<omni_call_cafe1234>\n",
+            "```json\n",
+            "{\"name\":\"run_command\",\"arguments\":{\"CommandLine\":\"Select-String cdp_transport.rs\",\"toolSummary\":\"check [invalid URL] for image extraction\"}}\n",
+            "```\n",
+            "</omni_call_cafe1234>"
+        );
+
+        // 1. Streaming byte-by-byte parses fenced JSON inside <omni_call_...> with zero fence leak
+        let mut parser = NonceStreamingToolParser::new("cafe1234");
+        let mut prose = String::new();
+        let mut calls = Vec::new();
+        for ch in fenced.chars() {
+            let mut b = [0u8; 4];
+            let (p, c) = parser.push(ch.encode_utf8(&mut b));
+            prose.push_str(&p);
+            calls.extend(c);
+        }
+        let (tp, tc, drift) = parser.finish_with_diagnostics();
+        prose.push_str(&tp);
+        calls.extend(tc);
+
+        assert!(drift.is_none());
+        assert_eq!(prose.trim(), "Checking now.");
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].name, "run_command");
+        assert_eq!(
+            calls[0].arguments["CommandLine"].as_str(),
+            Some("Select-String cdp_transport.rs")
+        );
+        // Cosmetic `[invalid URL]` in toolSummary is cleaned gracefully
+        assert_eq!(
+            calls[0].arguments["toolSummary"].as_str(),
+            Some("check file for image extraction")
+        );
+        assert!(!has_scrubbed_invalid_url(&calls));
+
+        // 2. Functional `[invalid URL]` in Path/CommandLine MUST be flagged for automatic recovery
+        let corrupted = vec![ToolCall {
+            id: "call_1".to_owned(),
+            name: "read_file".to_owned(),
+            arguments: serde_json::json!({
+                "Path": "C:/Dev/[invalid URL]",
+                "toolSummary": "Read target"
+            }),
+        }];
+        assert!(has_scrubbed_invalid_url(&corrupted));
+        assert_eq!(
+            detect_tool_drift("", "", &corrupted, true, None, Some("cafe1234")),
+            Some("invalid_url_scrubbed")
+        );
     }
 }

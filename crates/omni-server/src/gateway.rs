@@ -1398,6 +1398,7 @@ async fn chat_completions(
             let mut pending_cursor: Option<omni_gemini::ConversationCursor> = None;
 
             'stream_outer: loop {
+                let mut invalid_url_scrubbed_abort = false;
                 while let Some(ev) = upstream_rx.recv().await {
                     match ev {
                         Ok(StreamEvent::Cursor(c)) => {
@@ -1496,6 +1497,13 @@ async fn chat_completions(
                                 }
                             }
                             if !calls.is_empty() {
+                                if tc_index == 0
+                                    && !recovery_attempted
+                                    && omni_gemini::has_scrubbed_invalid_url(&calls)
+                                {
+                                    invalid_url_scrubbed_abort = true;
+                                    break;
+                                }
                                 let tc_json: Vec<Value> = calls
                                     .iter()
                                     .map(|tc| {
@@ -1640,7 +1648,13 @@ async fn chat_completions(
                         return;
                     }
                 }
-                if !tail_calls.is_empty() {
+                if !tail_calls.is_empty()
+                    && tc_index == 0
+                    && !recovery_attempted
+                    && omni_gemini::has_scrubbed_invalid_url(&tail_calls)
+                {
+                    invalid_url_scrubbed_abort = true;
+                } else if !tail_calls.is_empty() {
                     let tc_json: Vec<Value> = tail_calls
                         .iter()
                         .map(|tc| {
@@ -1680,16 +1694,23 @@ async fn chat_completions(
                     }
                 }
 
-                // Bug 1 recovery: if the stream ended with 0 visible prose and 0 tool calls
-                // (e.g. Thought-only turn, dangling truncated <omni_call_...>, or stalled cursor),
+                // Bug 1 / invalid-URL recovery: if the stream ended with 0 visible prose and 0 tool calls
+                // (e.g. Thought-only turn, dangling truncated <omni_call_...>, or stalled cursor) OR a
+                // functional tool argument was corrupted into `[invalid URL]` by Gemini Web's scrubber,
                 // perform 1x automatic recovery retry before emitting finish_reason.
-                if emitted_visible_content == 0 && tc_index == 0 && !recovery_attempted {
+                if ((emitted_visible_content == 0 && tc_index == 0) || invalid_url_scrubbed_abort)
+                    && !recovery_attempted
+                {
                     recovery_attempted = true;
-                    let reason = drift_reason.unwrap_or(if tools_present {
-                        "empty_tool_turn"
+                    let reason = if invalid_url_scrubbed_abort {
+                        "invalid_url_scrubbed"
                     } else {
-                        "empty_output"
-                    });
+                        drift_reason.unwrap_or(if tools_present {
+                            "empty_tool_turn"
+                        } else {
+                            "empty_output"
+                        })
+                    };
                     if let Some(ref sid) = sid_for_stream {
                         state_for_stream.remove_session_entry(sid);
                     }
