@@ -260,6 +260,7 @@ pub async fn fetch_graphql_xsrf_token(
 pub struct GraphqlChatParsed {
     pub text: String,
     pub thought: Option<String>,
+    pub images: Vec<crate::types::GeneratedImage>,
     pub cursor: Option<ConversationCursor>,
     pub telemetry: ResolvedTelemetry,
 }
@@ -268,6 +269,7 @@ pub struct GraphqlChatParsed {
 pub struct GraphqlChatOutput {
     pub text: String,
     pub thought: Option<String>,
+    pub images: Vec<crate::types::GeneratedImage>,
     pub cursor: Option<ConversationCursor>,
     pub telemetry: ResolvedTelemetry,
     pub discovered_sig: Option<String>,
@@ -417,6 +419,64 @@ fn extract_text_from_response_obj(resp: &Value) -> Option<String> {
     None
 }
 
+fn extract_graphql_images_recursive(
+    val: &Value,
+    out: &mut Vec<crate::types::GeneratedImage>,
+    depth: usize,
+) {
+    if depth > 12 {
+        return;
+    }
+    match val {
+        Value::Array(arr) => {
+            for item in arr {
+                extract_graphql_images_recursive(item, out, depth + 1);
+            }
+        }
+        Value::Object(map) => {
+            let candidate = map
+                .get("rawUrl")
+                .or_else(|| map.get("imageUrl"))
+                .or_else(|| map.get("url"))
+                .and_then(Value::as_str)
+                .map(str::trim);
+            if let Some(u) = candidate
+                && u.starts_with("https://")
+                && u.to_ascii_lowercase().contains("googleusercontent.com/")
+                && !u.to_ascii_lowercase().contains("_content/")
+                && !out.iter().any(|x| x.url == u)
+            {
+                let title = map
+                    .get("title")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned);
+                let alt = map
+                    .get("alt")
+                    .or_else(|| map.get("altText"))
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned)
+                    .or_else(|| title.clone());
+                out.push(crate::types::GeneratedImage {
+                    url: u.to_owned(),
+                    alt,
+                    title,
+                    mime_type: None,
+                    width: map.get("width").and_then(Value::as_u64).map(|v| v as u32),
+                    height: map.get("height").and_then(Value::as_u64).map(|v| v as u32),
+                });
+            }
+            for v in map.values() {
+                extract_graphql_images_recursive(v, out, depth + 1);
+            }
+        }
+        _ => {}
+    }
+}
+
 pub fn parse_graphql_chat_frames(
     raw: &str,
     requested_model: &str,
@@ -443,6 +503,7 @@ pub fn parse_graphql_chat_frames_detailed(
 
     let mut best_text = String::new();
     let mut thoughts: Vec<String> = Vec::new();
+    let mut images: Vec<crate::types::GeneratedImage> = Vec::new();
     let mut cid: Option<String> = None;
     let mut rid: Option<String> = None;
     let mut rcid: Option<String> = None;
@@ -496,6 +557,7 @@ pub fn parse_graphql_chat_frames_detailed(
                 rcid = Some(s.to_owned());
             }
             extract_thoughts_from_response_obj(resp, &mut thoughts);
+            extract_graphql_images_recursive(resp, &mut images, 0);
             if let Some(txt) = extract_text_from_response_obj(resp)
                 && txt.len() >= best_text.len()
             {
@@ -505,6 +567,7 @@ pub fn parse_graphql_chat_frames_detailed(
     }
 
     if best_text.is_empty()
+        && images.is_empty()
         && let Some(err_msg) = last_err
     {
         return Err(GeminiError::BardError(err_msg));
@@ -541,6 +604,7 @@ pub fn parse_graphql_chat_frames_detailed(
     Ok(GraphqlChatParsed {
         text: crate::protocol::clean_text(&best_text, true),
         thought,
+        images,
         cursor,
         telemetry,
     })
@@ -748,6 +812,7 @@ pub async fn execute_graphql_chat_detailed(
         return Ok(GraphqlChatOutput {
             text: parsed.text,
             thought: parsed.thought,
+            images: parsed.images,
             cursor: parsed.cursor,
             telemetry: parsed.telemetry,
             discovered_sig: discovered_new_sig,

@@ -36,10 +36,74 @@ use crate::protocol::{
 
 const STREAM_STALL_TIMEOUT: Duration = Duration::from_secs(35);
 
+/// Computes `(no_progress_timeout, no_output_cap)` for WebChannel streaming:
+/// - `no_progress_timeout`: max silence without ANY new thought/text/image/card delta
+///   (empty WebChannel `noop` keepalives NEVER reset this timer!).
+/// - `no_output_cap`: hard cap on total time spent thinking/analyzing with zero visible
+///   text or image output so endless "Analyzing..." / "Reading..." loops always fail fast
+///   into automatic recovery instead of hanging for 5+ minutes.
+pub(crate) fn webchannel_watchdog_timeouts(
+    task_mode: bool,
+    is_mcp_or_confirm: bool,
+    is_pro_or_ultra: bool,
+    is_thinking_mode: bool,
+) -> (Duration, Duration) {
+    let no_progress = if task_mode || is_mcp_or_confirm {
+        Duration::from_secs(120)
+    } else if is_pro_or_ultra {
+        Duration::from_secs(105)
+    } else if is_thinking_mode {
+        Duration::from_secs(90)
+    } else {
+        Duration::from_secs(60)
+    };
+    let no_output_cap = if task_mode || is_mcp_or_confirm || is_pro_or_ultra {
+        Duration::from_secs(180)
+    } else if is_thinking_mode {
+        Duration::from_secs(135)
+    } else {
+        Duration::from_secs(90)
+    };
+    (no_progress, no_output_cap)
+}
+
+pub(crate) fn should_refresh_progress(
+    has_thought: bool,
+    has_text: bool,
+    has_image: bool,
+    has_card: bool,
+) -> bool {
+    has_thought || has_text || has_image || has_card
+}
+
+pub(crate) fn next_webchannel_stall_deadline(
+    last_real_progress: Instant,
+    attempt_start: Instant,
+    frames_seen: usize,
+    emitted_any: bool,
+    zero_frame_timeout: Duration,
+    no_progress_timeout: Duration,
+    no_output_cap: Duration,
+) -> Instant {
+    let progress_deadline = last_real_progress
+        + if frames_seen > 0 || emitted_any {
+            no_progress_timeout
+        } else {
+            zero_frame_timeout
+        };
+    if !emitted_any {
+        let cap_deadline = attempt_start + no_output_cap;
+        progress_deadline.min(cap_deadline)
+    } else {
+        progress_deadline
+    }
+}
+
 #[derive(Debug, Clone)]
 pub enum StreamEvent {
     Delta(String),
     Thought(String),
+    Image(crate::types::GeneratedImage),
     ConfirmationCard(crate::types::ConfirmationCard),
     Heartbeat,
     Cursor(ConversationCursor),
@@ -601,7 +665,7 @@ impl GeminiWebClient {
                     {
                         Ok(Ok(out))
                             if !is_canned_gemini_error(&out.text)
-                                && !out.text.trim().is_empty() =>
+                                && (!out.text.trim().is_empty() || !out.images.is_empty()) =>
                         {
                             let ms = t0.elapsed().as_millis() as u64;
                             pool.record_success(&acc.id, unix_now_secs() as i64);
@@ -627,7 +691,12 @@ impl GeminiWebClient {
                             {
                                 let _ = tx.send(Ok(StreamEvent::Thought(th))).await;
                             }
-                            let _ = tx.send(Ok(StreamEvent::Delta(out.text))).await;
+                            for img in out.images {
+                                let _ = tx.send(Ok(StreamEvent::Image(img))).await;
+                            }
+                            if !out.text.is_empty() {
+                                let _ = tx.send(Ok(StreamEvent::Delta(out.text))).await;
+                            }
                             if let Some(c) = out.cursor {
                                 let _ = tx.send(Ok(StreamEvent::Cursor(c))).await;
                             }
@@ -913,16 +982,12 @@ impl GeminiWebClient {
                             } else {
                                 Duration::from_secs(20)
                             };
-                            let wc_hard_zero_frame_cap = wc_zero_frame_timeout + Duration::from_secs(60);
-                            let wc_active_timeout = if active_resolved.task_mode || is_mcp_or_confirm {
-                                Duration::from_secs(300)
-                            } else if is_pro_or_ultra {
-                                Duration::from_secs(240)
-                            } else if is_thinking_mode {
-                                Duration::from_secs(150)
-                            } else {
-                                Duration::from_secs(90)
-                            };
+                            let (wc_active_timeout, wc_no_output_cap) = webchannel_watchdog_timeouts(
+                                active_resolved.task_mode,
+                                is_mcp_or_confirm,
+                                is_pro_or_ultra,
+                                is_thinking_mode,
+                            );
                             let mut fallback_to_streamgen = false;
 
                             const CANNED_PREFIXES: &[&str] = &[
@@ -965,9 +1030,17 @@ impl GeminiWebClient {
                                 } else {
                                     wc_zero_frame_timeout
                                 };
-                                let stall_deadline = tokio::time::Instant::from_std(
-                                    last_activity + active_timeout,
+                                let stall_instant = next_webchannel_stall_deadline(
+                                    last_activity,
+                                    attempt_start,
+                                    frames_seen,
+                                    emitted_any,
+                                    wc_zero_frame_timeout,
+                                    wc_active_timeout,
+                                    wc_no_output_cap,
                                 );
+                                let stall_deadline =
+                                    tokio::time::Instant::from_std(stall_instant);
                                 tokio::select! {
                                     _ = tokio::time::sleep_until(stall_deadline) => {
                                         if !emitted_any {
@@ -990,24 +1063,23 @@ impl GeminiWebClient {
                                     ev = chunk_rx.recv() => {
                                         match ev {
                                             Some(RelayChunkEvent::Chunk(payload_json)) => {
-                                                // Empty chunk = WebChannel keepalive/noop from Google while
-                                                // model is actively thinking. Refresh stall timer unless the
-                                                // hard zero-frame cap has elapsed.
+                                                // Empty chunk = WebChannel keepalive/noop from Google.
+                                                // NEVER reset `last_activity` on empty keepalives so a hung
+                                                // "Analyzing..." / "Thinking..." session cannot spin forever.
                                                 if payload_json.is_empty() {
-                                                    if frames_seen > 0
-                                                        || emitted_any
-                                                        || attempt_start.elapsed() < wc_hard_zero_frame_cap
-                                                    {
-                                                        last_activity = Instant::now();
-                                                    }
                                                     continue;
                                                 }
-                                                // Any live WebChannel frame from Google proves the stream is active
-                                                // (including thought progress / MCP tool status updates).
                                                 frames_seen += 1;
-                                                last_activity = Instant::now();
                                                 match wc_parser.push_payload_json(&payload_json) {
                                                     Ok(batch) => {
+                                                        if should_refresh_progress(
+                                                            !batch.thought_deltas.is_empty(),
+                                                            !batch.text_deltas.is_empty(),
+                                                            !batch.images.is_empty(),
+                                                            batch.confirmation_card.is_some(),
+                                                        ) {
+                                                            last_activity = Instant::now();
+                                                        }
                                                         if !emitted_any && wc_parser.signed_in_nudge_fallback {
                                                             if wc_feature_mode.is_none() && !active_resolved.task_mode {
                                                                 GGRAPH_NUDGE_COOLDOWN_UNTIL.store(
@@ -1039,6 +1111,15 @@ impl GeminiWebClient {
                                                             let _ = tx.send(Ok(StreamEvent::ConfirmationCard(card))).await;
                                                             let _ = tx.send(Ok(StreamEvent::Done)).await;
                                                             return;
+                                                        }
+                                                        for img in batch.images {
+                                                            if ttft_ms.is_none() {
+                                                                ttft_ms = Some(t0.elapsed().as_millis() as u64);
+                                                            }
+                                                            emitted_any = true;
+                                                            if tx.send(Ok(StreamEvent::Image(img))).await.is_err() {
+                                                                return;
+                                                            }
                                                         }
                                                         for d in batch.text_deltas {
                                                             if !emitted_any {
@@ -1141,6 +1222,15 @@ impl GeminiWebClient {
                                                             if let Some(c) = wc_parser.last_cursor.take() {
                                                                 let _ = tx.send(Ok(StreamEvent::Cursor(c))).await;
                                                             }
+                                                            let _ = tx.send(Ok(StreamEvent::Done)).await;
+                                                            return;
+                                                        }
+                                                        if batch.is_final && !emitted_any {
+                                                            // Upstream finalized (`phase: COMPLETED` / `finalResponse: true`)
+                                                            // with only thoughts or empty prose. End immediately so gateway
+                                                            // triggers 1x recovery retry instead of waiting on rGet keepalives.
+                                                            job_guard.mark_completed();
+                                                            drop(job_guard);
                                                             let _ = tx.send(Ok(StreamEvent::Done)).await;
                                                             return;
                                                         }
@@ -1364,9 +1454,16 @@ impl GeminiWebClient {
                                         ev = chunk_rx.recv() => {
                                             match ev {
                                                 Some(RelayChunkEvent::Chunk(text)) => {
-                                                    last_activity = Instant::now();
                                                     match parser.push_chunk_detailed(&text) {
                                                         Ok(batch) => {
+                                                            if should_refresh_progress(
+                                                                !batch.thought_deltas.is_empty(),
+                                                                !batch.text_deltas.is_empty(),
+                                                                !batch.images.is_empty(),
+                                                                false,
+                                                            ) {
+                                                                last_activity = Instant::now();
+                                                            }
                                                             for th in batch.thought_deltas {
                                                                 if ttft_ms.is_none() {
                                                                     ttft_ms = Some(t0.elapsed().as_millis() as u64);
@@ -1382,6 +1479,15 @@ impl GeminiWebClient {
                                                                 emitted_any = true;
                                                                 chars_out += d.chars().count();
                                                                 if tx.send(Ok(StreamEvent::Delta(d))).await.is_err() {
+                                                                    return;
+                                                                }
+                                                            }
+                                                            for img in batch.images {
+                                                                if ttft_ms.is_none() {
+                                                                    ttft_ms = Some(t0.elapsed().as_millis() as u64);
+                                                                }
+                                                                emitted_any = true;
+                                                                if tx.send(Ok(StreamEvent::Image(img))).await.is_err() {
                                                                     return;
                                                                 }
                                                             }
@@ -1431,6 +1537,12 @@ impl GeminiWebClient {
                                                                 if let Some(c) = parser.last_cursor.take() {
                                                                     let _ = tx.send(Ok(StreamEvent::Cursor(c))).await;
                                                                 }
+                                                                let _ = tx.send(Ok(StreamEvent::Done)).await;
+                                                                return;
+                                                            }
+                                                            if batch.is_final && !emitted_any {
+                                                                job_guard.mark_completed();
+                                                                drop(job_guard);
                                                                 let _ = tx.send(Ok(StreamEvent::Done)).await;
                                                                 return;
                                                             }
@@ -1725,6 +1837,12 @@ impl GeminiWebClient {
                                                         return;
                                                     }
                                                 }
+                                                for img in batch.images {
+                                                    emitted_any = true;
+                                                    if tx.send(Ok(StreamEvent::Image(img))).await.is_err() {
+                                                        return;
+                                                    }
+                                                }
                                                 if batch.is_final && emitted_any {
                                                     let ms = t0.elapsed().as_millis() as u64;
                                                     if let Some(ref acc) = relay_acc {
@@ -1965,8 +2083,11 @@ impl GeminiWebClient {
                             let text = out.text;
                             let thought = out.thought;
                             let out_cursor = out.cursor;
+                            let out_images = out.images;
                             let mut tel = out.telemetry;
-                            if !is_canned_gemini_error(&text) && !text.trim().is_empty() {
+                            if !is_canned_gemini_error(&text)
+                                && (!text.trim().is_empty() || !out_images.is_empty())
+                            {
                                 let ms = t0.elapsed().as_millis() as u64;
                                 pool.record_success(&acc.id, unix_now_secs() as i64);
                                 emit_usage(
@@ -1988,7 +2109,12 @@ impl GeminiWebClient {
                                 {
                                     let _ = tx.send(Ok(StreamEvent::Thought(th))).await;
                                 }
-                                let _ = tx.send(Ok(StreamEvent::Delta(text))).await;
+                                for img in out_images {
+                                    let _ = tx.send(Ok(StreamEvent::Image(img))).await;
+                                }
+                                if !text.is_empty() {
+                                    let _ = tx.send(Ok(StreamEvent::Delta(text))).await;
+                                }
                                 if let Some(c) = out_cursor {
                                     let _ = tx.send(Ok(StreamEvent::Cursor(c))).await;
                                 }
@@ -2385,6 +2511,7 @@ impl GeminiWebClient {
 
                         let mut parser = WrbStreamParser::new();
                         let mut chars_out: usize = 0;
+                        let mut emitted_images = false;
                         let mut stream = resp.bytes_stream();
                         let mut hb_iv = tokio::time::interval(Duration::from_secs(2));
                         hb_iv.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
@@ -2408,10 +2535,17 @@ impl GeminiWebClient {
                                 item = stream.next() => {
                                     match item {
                                         Some(Ok(bytes)) => {
-                                            last_activity = Instant::now();
                                             let text = String::from_utf8_lossy(&bytes);
                                             match parser.push_chunk_detailed(&text) {
                                                 Ok(batch) => {
+                                                    if should_refresh_progress(
+                                                        !batch.thought_deltas.is_empty(),
+                                                        !batch.text_deltas.is_empty(),
+                                                        !batch.images.is_empty(),
+                                                        false,
+                                                    ) {
+                                                        last_activity = Instant::now();
+                                                    }
                                                     for th in batch.thought_deltas {
                                                         if tx.send(Ok(StreamEvent::Thought(th))).await.is_err() {
                                                             return;
@@ -2423,7 +2557,13 @@ impl GeminiWebClient {
                                                             return;
                                                         }
                                                     }
-                                                    if batch.is_final && chars_out > 0 {
+                                                    for img in batch.images {
+                                                        emitted_images = true;
+                                                        if tx.send(Ok(StreamEvent::Image(img))).await.is_err() {
+                                                            return;
+                                                        }
+                                                    }
+                                                    if batch.is_final && (chars_out > 0 || emitted_images) {
                                                         let ms = t0.elapsed().as_millis() as u64;
                                                         if let Some(ref acc) = acc_opt {
                                                             pool.record_success(&acc.id, unix_now_secs() as i64);
@@ -2461,6 +2601,10 @@ impl GeminiWebClient {
                                                         if let Some(c) = parser.last_cursor.take() {
                                                             let _ = tx.send(Ok(StreamEvent::Cursor(c))).await;
                                                         }
+                                                        let _ = tx.send(Ok(StreamEvent::Done)).await;
+                                                        return;
+                                                    }
+                                                    if batch.is_final && chars_out == 0 && !emitted_images {
                                                         let _ = tx.send(Ok(StreamEvent::Done)).await;
                                                         return;
                                                     }
@@ -2564,6 +2708,7 @@ pub struct GeneratedResponse {
     pub thought: Option<String>,
     pub telemetry: Option<ResolvedTelemetry>,
     pub cursor: Option<ConversationCursor>,
+    pub images: Vec<crate::types::GeneratedImage>,
 }
 
 pub struct ProviderRouter {
@@ -2774,10 +2919,12 @@ impl ProviderRouter {
                             let mut thought_acc = String::new();
                             let mut tel: Option<ResolvedTelemetry> = None;
                             let mut out_cursor: Option<ConversationCursor> = None;
+                            let mut images: Vec<crate::types::GeneratedImage> = Vec::new();
                             let mut stream_err = None;
                             while let Some(ev) = rx.recv().await {
                                 match ev {
                                     Ok(StreamEvent::Delta(d)) => acc.push_str(&d),
+                                    Ok(StreamEvent::Image(img)) => images.push(img),
                                     Ok(StreamEvent::Thought(th)) => {
                                         if !thought_acc.is_empty() && !thought_acc.ends_with('\n') {
                                             thought_acc.push_str("\n\n");
@@ -2803,6 +2950,7 @@ impl ProviderRouter {
                                             },
                                             telemetry: tel,
                                             cursor: out_cursor,
+                                            images,
                                         });
                                     }
                                     Ok(_) => {}
@@ -2814,7 +2962,7 @@ impl ProviderRouter {
                             }
                             if let Some(e) = stream_err {
                                 last_err = e;
-                            } else if !acc.is_empty() {
+                            } else if !acc.is_empty() || !images.is_empty() {
                                 return Ok(GeneratedResponse {
                                     text: acc,
                                     thought: if thought_acc.trim().is_empty() {
@@ -2824,6 +2972,7 @@ impl ProviderRouter {
                                     },
                                     telemetry: tel,
                                     cursor: out_cursor,
+                                    images,
                                 });
                             }
                         }
@@ -2863,6 +3012,7 @@ impl ProviderRouter {
                                     thought,
                                     telemetry: None,
                                     cursor: None,
+                                    images: Vec::new(),
                                 });
                             }
                         }
@@ -2897,6 +3047,7 @@ impl ProviderRouter {
                                     thought: None,
                                     telemetry: None,
                                     cursor: None,
+                                    images: Vec::new(),
                                 });
                             }
                         }
@@ -2912,6 +3063,138 @@ impl ProviderRouter {
             }
         }
         Err(last_err)
+    }
+
+    pub async fn generate_images(
+        &self,
+        model: &str,
+        prompt: &str,
+        aspect_ratio: Option<&str>,
+        reference_images: Vec<crate::multimodal::ImageInput>,
+        account_id: Option<String>,
+        policy: Option<&omni_egress::EgressPolicy>,
+    ) -> Result<
+        (
+            Vec<crate::multimodal::DownloadedImage>,
+            String,
+            Option<ResolvedTelemetry>,
+        ),
+        GeminiError,
+    > {
+        let web = self
+            .backends
+            .iter()
+            .find_map(|b| match b {
+                ProviderBackend::GeminiWeb(w) => Some(w),
+                _ => None,
+            })
+            .ok_or_else(|| {
+                GeminiError::Transport(
+                    "no GeminiWeb backend configured for image generation".to_owned(),
+                )
+            })?;
+
+        let account = if let Some(ref id) = account_id {
+            web.pool.get_by_id(id)
+        } else {
+            web.pool.select().map(|(_, s)| s)
+        }
+        .ok_or_else(|| {
+            GeminiError::Transport("no active account session for image generation".to_owned())
+        })?;
+
+        let mut file_refs: Vec<String> = Vec::new();
+        for input in reference_images {
+            let (bytes, mime) = match input {
+                crate::multimodal::ImageInput::Bytes(b, m) => (b, m),
+                other @ crate::multimodal::ImageInput::Url(..) => {
+                    let pol = policy.ok_or_else(|| {
+                        GeminiError::Transport(
+                            "egress policy required to fetch reference image URL".to_owned(),
+                        )
+                    })?;
+                    crate::multimodal::resolve_image_input(&other, pol).await?
+                }
+            };
+            let file_ref = crate::multimodal::upload_image_scotty(
+                &self.client,
+                Some(&account),
+                bytes,
+                &mime,
+            )
+            .await?;
+            file_refs.push(file_ref);
+        }
+
+        let trimmed = prompt.trim();
+        let ar_clause = aspect_ratio
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|s| format!(" with aspect ratio {s}"))
+            .unwrap_or_default();
+        let formatted_prompt = if file_refs.is_empty() {
+            format!("Generate an image{ar_clause}: {trimmed}")
+        } else {
+            format!(
+                "Based on the attached reference image(s), generate/edit an image{ar_clause}: {trimmed}"
+            )
+        };
+
+        let req = GenerationRequest {
+            model: model.to_owned(),
+            prompt: formatted_prompt,
+            file_refs,
+            temporary_chats: false,
+            cursor: None,
+            emit_heartbeats: false,
+            account_id: Some(account.id.clone()),
+            session_id: None,
+            mcp_connector_name: None,
+            is_confirmation_response: false,
+        };
+
+        let mut rx = web.stream_generate(req).await?;
+        let mut caption = String::new();
+        let mut generated: Vec<crate::types::GeneratedImage> = Vec::new();
+        let mut tel: Option<ResolvedTelemetry> = None;
+        let mut stream_err: Option<GeminiError> = None;
+
+        while let Some(ev) = rx.recv().await {
+            match ev {
+                Ok(StreamEvent::Delta(d)) => caption.push_str(&d),
+                Ok(StreamEvent::Image(img)) => generated.push(img),
+                Ok(StreamEvent::Telemetry(t)) => {
+                    if let Ok(mut g) = web.last_telemetry.write() {
+                        *g = Some(t.clone());
+                    }
+                    tel = Some(t);
+                }
+                Ok(StreamEvent::Done) => break,
+                Ok(_) => {}
+                Err(e) => {
+                    stream_err = Some(e);
+                    break;
+                }
+            }
+        }
+
+        if let Some(e) = stream_err {
+            return Err(e);
+        }
+
+        let mut downloaded = Vec::with_capacity(generated.len());
+        for img in &generated {
+            let dl = crate::multimodal::download_generated_image(
+                &self.client,
+                &account,
+                img,
+                policy,
+            )
+            .await?;
+            downloaded.push(dl);
+        }
+
+        Ok((downloaded, caption, tel))
     }
 }
 
@@ -2952,5 +3235,46 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(out, "fallback-ok");
+    }
+
+    #[test]
+    fn test_webchannel_watchdog_prevents_keepalive_infinite_hang() {
+        // Empty noop keepalives / duplicate metadata frames must NEVER refresh progress.
+        assert!(!should_refresh_progress(false, false, false, false));
+        assert!(should_refresh_progress(true, false, false, false));
+        assert!(should_refresh_progress(false, true, false, false));
+        assert!(should_refresh_progress(false, false, true, false));
+        assert!(should_refresh_progress(false, false, false, true));
+
+        let (no_progress, no_output_cap) = webchannel_watchdog_timeouts(true, false, true, true);
+        assert_eq!(no_progress, Duration::from_secs(120));
+        assert_eq!(no_output_cap, Duration::from_secs(180));
+
+        // Even if thinking deltas keep refreshing `last_real_progress` every 10s,
+        // the deadline is still bounded by `attempt_start + no_output_cap` while `emitted_any == false`.
+        let start = Instant::now();
+        let after_170s = start + Duration::from_secs(170);
+        let d_thought_only = next_webchannel_stall_deadline(
+            after_170s,
+            start,
+            5,
+            false,
+            Duration::from_secs(75),
+            no_progress,
+            no_output_cap,
+        );
+        assert_eq!(d_thought_only, start + no_output_cap);
+
+        // Once real visible output is emitted, normal `no_progress` rolling deadline applies.
+        let d_streaming = next_webchannel_stall_deadline(
+            after_170s,
+            start,
+            5,
+            true,
+            Duration::from_secs(75),
+            no_progress,
+            no_output_cap,
+        );
+        assert_eq!(d_streaming, after_170s + no_progress);
     }
 }

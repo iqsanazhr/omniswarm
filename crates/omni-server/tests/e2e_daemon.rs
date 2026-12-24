@@ -204,7 +204,7 @@ async fn test_e2e_gateway_mcp_admin_and_local_agent_loop() {
         .security
         .tool_policy
         .insert("demo__*".to_owned(), omni_core::config::PolicyAction::Allow);
-    // Default compact mode exposes 9 meta-tools
+    // Default compact mode exposes 9 meta-tools + 1 Nano Banana generate_image tool
     let compact_list = client
         .post(format!("http://127.0.0.1:{mcp_port}/{mcp_tok}/mcp"))
         .json(&json!({"jsonrpc": "2.0", "id": 19, "method": "tools/list", "params": {}}))
@@ -214,9 +214,15 @@ async fn test_e2e_gateway_mcp_admin_and_local_agent_loop() {
         .json::<Value>()
         .await
         .unwrap();
-    assert_eq!(
-        compact_list.pointer("/result/tools").and_then(Value::as_array).unwrap().len(),
-        9
+    let compact_tools = compact_list
+        .pointer("/result/tools")
+        .and_then(Value::as_array)
+        .unwrap();
+    assert_eq!(compact_tools.len(), 10);
+    assert!(
+        compact_tools
+            .iter()
+            .any(|t| t.get("name").and_then(Value::as_str) == Some("generate_image"))
     );
 
     // Switch to full mode to verify external MCP wildcard policy & preserved inputSchema in tools/list

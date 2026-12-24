@@ -391,11 +391,84 @@ fn bard_error_code(raw: &str) -> Option<String> {
 pub struct WrbLineResult {
     pub texts: Vec<String>,
     pub thoughts: Vec<String>,
+    pub images: Vec<crate::types::GeneratedImage>,
     pub cursor: Option<ConversationCursor>,
     pub resolved_mode_category: Option<i64>,
     pub resolved_thinking_level: Option<i64>,
     pub model_attribution: Option<String>,
     pub is_final: bool,
+}
+
+fn extract_wrb_generated_images(
+    val: &serde_json::Value,
+    out: &mut Vec<crate::types::GeneratedImage>,
+    depth: usize,
+) {
+    if depth > 10 {
+        return;
+    }
+    match val {
+        serde_json::Value::String(s) => {
+            let trimmed = s.trim();
+            let lower = trimmed.to_ascii_lowercase();
+            if trimmed.starts_with("https://")
+                && lower.contains("lh3.googleusercontent.com/")
+                && !out.iter().any(|x| x.url == trimmed)
+            {
+                out.push(crate::types::GeneratedImage {
+                    url: trimmed.to_owned(),
+                    alt: None,
+                    title: None,
+                    mime_type: None,
+                    width: None,
+                    height: None,
+                });
+            }
+        }
+        serde_json::Value::Array(arr) => {
+            // Standard Gemini StreamGenerate generated-image tuple: `[ [url, ...], [alt], ... ]`
+            if let Some(first_url) = arr
+                .first()
+                .and_then(|v| v.as_array())
+                .and_then(|a| a.first())
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                && first_url.starts_with("https://")
+                && first_url
+                    .to_ascii_lowercase()
+                    .contains("lh3.googleusercontent.com/")
+            {
+                if !out.iter().any(|x| x.url == first_url) {
+                    let alt = arr
+                        .get(1)
+                        .and_then(|v| v.as_array())
+                        .and_then(|a| a.first())
+                        .and_then(|v| v.as_str())
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_owned);
+                    out.push(crate::types::GeneratedImage {
+                        url: first_url.to_owned(),
+                        alt: alt.clone(),
+                        title: alt,
+                        mime_type: None,
+                        width: None,
+                        height: None,
+                    });
+                }
+                return;
+            }
+            for item in arr {
+                extract_wrb_generated_images(item, out, depth + 1);
+            }
+        }
+        serde_json::Value::Object(map) => {
+            for v in map.values() {
+                extract_wrb_generated_images(v, out, depth + 1);
+            }
+        }
+        _ => {}
+    }
 }
 
 fn extract_wrb_part_thoughts(p_arr: &[serde_json::Value], out: &mut Vec<String>) {
@@ -501,6 +574,9 @@ pub fn parse_wrb_line(line: &str) -> WrbLineResult {
                     part_finished = true;
                 }
                 extract_wrb_part_thoughts(p_arr, &mut out.thoughts);
+                if let Some(slot12) = p_arr.get(12) {
+                    extract_wrb_generated_images(slot12, &mut out.images, 0);
+                }
             }
         }
     }
@@ -508,7 +584,7 @@ pub fn parse_wrb_line(line: &str) -> WrbLineResult {
     // inner_arr[14] == true signals the generation turn is finalized (subsequent chunks are
     // only background title / follow-up elicitation metadata that add 1.5-4s of dead wait).
     let turn_finished = inner_arr.get(14).and_then(|v| v.as_bool()) == Some(true);
-    out.is_final = turn_finished && (part_finished || !out.texts.is_empty());
+    out.is_final = turn_finished && (part_finished || !out.texts.is_empty() || !out.images.is_empty());
     out.model_attribution = inner_arr
         .get(42)
         .and_then(|v| v.as_str())
@@ -549,6 +625,7 @@ pub fn extract_response_text(raw: &str) -> Result<String, GeminiError> {
 pub struct WrbDeltaBatch {
     pub text_deltas: Vec<String>,
     pub thought_deltas: Vec<String>,
+    pub images: Vec<crate::types::GeneratedImage>,
     pub confirmation_card: Option<crate::types::ConfirmationCard>,
     pub is_final: bool,
 }
@@ -559,6 +636,7 @@ pub struct WrbStreamParser {
     emitted_raw: String,
     emitted_clean: String,
     emitted_thoughts: Vec<String>,
+    emitted_image_urls: Vec<String>,
     pub last_cursor: Option<ConversationCursor>,
     pub resolved_mode_category: Option<i64>,
     pub resolved_thinking_level: Option<i64>,
@@ -620,6 +698,12 @@ impl WrbStreamParser {
                 self.emitted_thoughts.push(th.clone());
                 batch.thought_deltas.push(th);
             }
+            for img in parsed.images {
+                if !self.emitted_image_urls.iter().any(|u| u == &img.url) {
+                    self.emitted_image_urls.push(img.url.clone());
+                    batch.images.push(img);
+                }
+            }
             for t in parsed.texts {
                 if t != self.emitted_raw && !self.emitted_raw.starts_with(&t) {
                     self.emitted_raw = t;
@@ -642,19 +726,11 @@ impl WrbStreamParser {
         if cleaned == self.emitted_clean || self.emitted_clean.starts_with(&cleaned) {
             return;
         }
-        if let Some(suffix) = cleaned.strip_prefix(&self.emitted_clean) {
-            if !suffix.is_empty() {
-                out.push(suffix.to_owned());
-            }
-            self.emitted_clean = cleaned;
-        } else {
-            let common = common_char_prefix_bytes(&self.emitted_clean, &cleaned);
-            let suffix = &cleaned[common..];
-            if !suffix.is_empty() {
-                out.push(suffix.to_owned());
-            }
-            self.emitted_clean = cleaned;
+        let delta = compute_incremental_delta(&self.emitted_clean, &cleaned);
+        if !delta.is_empty() {
+            out.push(delta);
         }
+        self.emitted_clean = cleaned;
     }
 
     pub fn finish(&mut self) -> Result<Vec<String>, GeminiError> {
@@ -684,6 +760,81 @@ fn common_char_prefix_bytes(a: &str, b: &str) -> usize {
         byte_idx += ca.len_utf8();
     }
     byte_idx
+}
+
+fn tail_char_slice(s: &str, max_chars: usize) -> &str {
+    let total = s.chars().count();
+    if total <= max_chars {
+        return s;
+    }
+    let start = s
+        .char_indices()
+        .nth(total - max_chars)
+        .map(|(idx, _)| idx)
+        .unwrap_or(0);
+    &s[start..]
+}
+
+/// Computes the strictly new trailing delta between two cumulative streaming frames
+/// (`previous` -> `current`) without re-emitting earlier text when Gemini Web slightly
+/// revises whitespace, citations, or formatting near the start/middle of the buffer.
+pub fn compute_incremental_delta(previous: &str, current: &str) -> String {
+    if current.is_empty() || current == previous || previous.starts_with(current) {
+        return String::new();
+    }
+    if previous.is_empty() {
+        return current.to_owned();
+    }
+    if let Some(suffix) = current.strip_prefix(previous) {
+        return suffix.to_owned();
+    }
+
+    // 1. Suffix-anchor matching: locate the tail of `previous` inside `current` so an
+    // earlier edit (e.g. prepended newline or stripped `[cite: 1]`) never re-emits the
+    // whole response from byte 0.
+    let prev_chars = previous.chars().count();
+    for &anchor_len in &[64usize, 32, 16] {
+        if prev_chars >= anchor_len {
+            let anchor = tail_char_slice(previous, anchor_len);
+            if !anchor.trim().is_empty()
+                && let Some(pos) = current.rfind(anchor)
+            {
+                let after = pos + anchor.len();
+                return current[after..].to_owned();
+            }
+        }
+    }
+
+    // 2. Trimmed containment check for shorter buffers (e.g. leading whitespace tweak).
+    let prev_trimmed = previous.trim();
+    if prev_trimmed.chars().count() >= 8
+        && let Some(pos) = current.rfind(prev_trimmed)
+    {
+        let after = pos + prev_trimmed.len();
+        return current[after..].to_owned();
+    }
+
+    // 3. Longest common prefix fallback: avoid re-emitting the entire revised document
+    // when `current` shrank or only changed earlier without adding new trailing length.
+    let common = common_char_prefix_bytes(previous, current);
+    if common == 0 && prev_chars >= 16 {
+        let head = &previous[..previous
+            .char_indices()
+            .nth(16)
+            .map(|(i, _)| i)
+            .unwrap_or(previous.len())];
+        if !head.trim().is_empty()
+            && let Some(pos) = current.find(head)
+        {
+            let aligned = &current[pos..];
+            let aligned_common = common_char_prefix_bytes(previous, aligned);
+            return aligned[aligned_common..].to_owned();
+        }
+    }
+    if current.len() <= previous.len() && common > 0 {
+        return String::new();
+    }
+    current[common..].to_owned()
 }
 
 #[cfg(test)]
@@ -921,5 +1072,83 @@ mod tests {
             out.push_str(&d);
         }
         assert_eq!(out, "Link: conversation://abc-123");
+    }
+
+    #[test]
+    fn test_wrb_stream_parser_no_duplicate_on_leading_revision() {
+        let make_line = |txt: &str, is_final: bool| {
+            let mut inner: Vec<serde_json::Value> = vec![serde_json::Value::Null; 15];
+            inner[1] = serde_json::json!(["c_dup", "r_dup"]);
+            inner[4] = serde_json::json!([["rc_dup", [txt]]]);
+            inner[14] = serde_json::json!(is_final);
+            format!(
+                "{}\n",
+                serde_json::json!([["wrb.fr", null, serde_json::to_string(&inner).unwrap()]])
+            )
+        };
+
+        let mut parser = WrbStreamParser::new();
+        let mut out = String::new();
+
+        // Frame 1 emits initial paragraph
+        let b1 = parser
+            .push_chunk_detailed(&make_line(
+                "Now let's edit gateway.rs to insert the helper functions cleanly.",
+                false,
+            ))
+            .unwrap();
+        for d in b1.text_deltas {
+            out.push_str(&d);
+        }
+
+        // Frame 2 prepends a newline / edits beginning and appends new sentence
+        let b2 = parser
+            .push_chunk_detailed(&make_line(
+                "\nNow let's edit `gateway.rs` to insert the helper functions cleanly. Let's apply this edit now.",
+                true,
+            ))
+            .unwrap();
+        for d in b2.text_deltas {
+            out.push_str(&d);
+        }
+
+        assert_eq!(
+            out.matches("insert the helper functions cleanly.").count(),
+            1,
+            "cumulative frame revision near start must NOT re-emit already emitted text: {out}"
+        );
+        assert!(out.ends_with("Let's apply this edit now."));
+    }
+
+    #[test]
+    fn test_wrb_stream_parser_extracts_generated_images_deduped() {
+        let mut p0: Vec<serde_json::Value> = vec![serde_json::Value::Null; 13];
+        p0[0] = serde_json::json!("rc_img1");
+        p0[1] = serde_json::json!(["Generated image ready."]);
+        p0[12] = serde_json::json!([
+            null, null, null, null, null, null, null,
+            [[[["https://lh3.googleusercontent.com/gg-dl/wrb_001"], ["Cyber Cat"]]]]
+        ]);
+        let mut inner: Vec<serde_json::Value> = vec![serde_json::Value::Null; 15];
+        inner[1] = serde_json::json!(["c_img1", "r_img1"]);
+        inner[4] = serde_json::json!([p0]);
+        inner[14] = serde_json::json!(true);
+        let line = format!(
+            "{}\n",
+            serde_json::json!([["wrb.fr", null, serde_json::to_string(&inner).unwrap()]])
+        );
+
+        let mut parser = WrbStreamParser::new();
+        let b1 = parser.push_chunk_detailed(&line).unwrap();
+        assert!(b1.is_final);
+        assert_eq!(b1.images.len(), 1);
+        assert_eq!(
+            b1.images[0].url,
+            "https://lh3.googleusercontent.com/gg-dl/wrb_001"
+        );
+        assert_eq!(b1.images[0].alt.as_deref(), Some("Cyber Cat"));
+
+        let b2 = parser.push_chunk_detailed(&line).unwrap();
+        assert!(b2.images.is_empty());
     }
 }

@@ -349,6 +349,7 @@ Protocol:\n\
 - Exact format (single JSON object, `arguments` MUST be a JSON object, NOT a string, no markdown backticks around the tag):\n\
 <omni_call_{n}>{{\"name\":\"tool_name\",\"arguments\":{{\"param\":\"value\"}}}}</omni_call_{n}>\n\
 - Output ONLY <omni_call_{n}>...</omni_call_{n}> block(s) when calling tools (you may emit multiple blocks in parallel). Do NOT invoke built-in Python/code execution.\n\
+- NEVER output, echo, or mimic transcript markers such as `[Assistant]:`, `[Tool result for ...]:`, or `[System instruction]:`, and NEVER fabricate tool outputs — emit your tool call and wait for the client to return real results in the next turn.\n\
 {tools_block}{constraint}"
         )
     } else {
@@ -1160,10 +1161,179 @@ fn strip_dangling_omni_call_tags(s: &str) -> String {
     out
 }
 
+/// Checks whether `s[pos..]` starts with `[Tool result for <non-empty>]:` and returns
+/// the byte index right after `]:` (plus any immediate horizontal spaces).
+fn match_tool_result_header(s: &str, pos: usize) -> Option<usize> {
+    const PREFIX: &str = "[Tool result for ";
+    let rest = s.get(pos..)?.strip_prefix(PREFIX)?;
+    let close_rel = rest.find("]:")?;
+    if close_rel == 0 || close_rel > 160 || rest[..close_rel].contains('\n') {
+        return None;
+    }
+    let mut after = pos + PREFIX.len() + close_rel + 2;
+    while matches!(s.as_bytes().get(after), Some(b' ' | b'\t')) {
+        after += 1;
+    }
+    Some(after)
+}
+
+/// Checks whether `s[pos..]` starts with `[Assistant]:` and returns the byte index right after
+/// it (plus any immediate horizontal spaces).
+fn match_assistant_marker(s: &str, pos: usize) -> Option<usize> {
+    const MARKER: &str = "[Assistant]:";
+    if !s.get(pos..)?.starts_with(MARKER) {
+        return None;
+    }
+    let mut after = pos + MARKER.len();
+    while matches!(s.as_bytes().get(after), Some(b' ' | b'\t')) {
+        after += 1;
+    }
+    Some(after)
+}
+
+/// Given `body_start` immediately after `[Tool result for ...]: `, finds the end byte offset
+/// of the echoed tool result payload.
+fn find_echoed_tool_result_end(s: &str, body_start: usize) -> usize {
+    let rest = &s[body_start..];
+    if rest.starts_with('{')
+        && let Some(js_end) = find_balanced_json_object(s, body_start)
+    {
+        let mut end = js_end;
+        while matches!(s.as_bytes().get(end), Some(b' ' | b'\t')) {
+            end += 1;
+        }
+        return end;
+    }
+    // Non-JSON payload: terminate at the earliest next transcript marker, tool tag, or blank line.
+    let mut best = s.len();
+    for needle in ["[Tool result for ", "[Assistant]:", "<omni_call_", "\n\n"] {
+        if let Some(rel) = rest.find(needle) {
+            best = best.min(body_start + rel);
+        }
+    }
+    if best == s.len()
+        && let Some(nl) = rest.find('\n')
+    {
+        best = body_start + nl + 1;
+    }
+    best
+}
+
+fn normalize_ws_key(s: &str) -> String {
+    s.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+/// Strips echoed transcript markers (`[Tool result for ...]: ...` and `[Assistant]: `) that
+/// Gemini Web occasionally hallucinates/echoes in long multi-turn tool sessions, while leaving
+/// fenced code blocks untouched. When transcript echoes are stripped, also collapses adjacent
+/// duplicated assistant paragraphs produced by the echo loop.
+pub fn strip_echoed_transcript_blocks(text: &str) -> String {
+    if !text.contains("[Tool result for ") && !text.contains("[Assistant]:") {
+        return text.to_owned();
+    }
+
+    let mut segments: Vec<String> = Vec::new();
+    let mut cur = String::with_capacity(text.len());
+    let mut cursor = 0usize;
+    let mut in_fence = false;
+    let mut stripped_any = false;
+    let mut after_stripped_echo = false;
+
+    while cursor < text.len() {
+        let rest = &text[cursor..];
+        let at_line_start = cursor == 0 || text.as_bytes()[cursor - 1] == b'\n';
+
+        // Track fenced markdown code blocks so legitimate code examples are never modified.
+        if rest.starts_with("```") {
+            let line_end = rest.find('\n').map(|o| cursor + o + 1).unwrap_or(text.len());
+            cur.push_str(&text[cursor..line_end]);
+            in_fence = !in_fence;
+            cursor = line_end;
+            after_stripped_echo = false;
+            continue;
+        }
+
+        if !in_fence {
+            if let Some(body_start) = match_tool_result_header(text, cursor) {
+                if !cur.trim().is_empty() {
+                    segments.push(std::mem::take(&mut cur));
+                } else {
+                    cur.clear();
+                }
+                cursor = find_echoed_tool_result_end(text, body_start);
+                stripped_any = true;
+                after_stripped_echo = true;
+                continue;
+            }
+            if (at_line_start || after_stripped_echo)
+                && let Some(after_asst) = match_assistant_marker(text, cursor)
+            {
+                if !cur.trim().is_empty() {
+                    segments.push(std::mem::take(&mut cur));
+                } else {
+                    cur.clear();
+                }
+                cursor = after_asst;
+                stripped_any = true;
+                after_stripped_echo = false;
+                continue;
+            }
+        }
+
+        let ch = rest.chars().next().unwrap();
+        cur.push(ch);
+        cursor += ch.len_utf8();
+        if !ch.is_whitespace() {
+            after_stripped_echo = false;
+        }
+    }
+
+    if !cur.trim().is_empty() || (!stripped_any && !cur.is_empty()) {
+        segments.push(cur);
+    }
+
+    if !stripped_any {
+        return text.to_owned();
+    }
+
+    // Deduplicate consecutive repeated assistant blocks that were split by echoed tool results.
+    let mut deduped: Vec<String> = Vec::with_capacity(segments.len());
+    let mut prev_key = String::new();
+    for seg in segments {
+        let trimmed = seg.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let key = normalize_ws_key(trimmed);
+        if key.chars().count() >= 24 && key == prev_key {
+            continue;
+        }
+        // Also handle case where the echoed repeat is a prefix of the next segment
+        // (e.g. "Now let's edit ...\nLet's apply this edit now.").
+        if prev_key.chars().count() >= 24
+            && trimmed.len() > prev_key.len()
+            && let Some(prev_seg) = deduped.last()
+            && let Some(after_dup) = trimmed.strip_prefix(prev_seg.trim())
+        {
+            let tail = after_dup.trim();
+            if !tail.is_empty() {
+                prev_key = normalize_ws_key(tail);
+                deduped.push(tail.to_owned());
+            }
+            continue;
+        }
+        prev_key = key;
+        deduped.push(trimmed.to_owned());
+    }
+
+    deduped.join("\n\n")
+}
+
 pub fn parse_nonce_tool_calls(text: &str, nonce: &str) -> (String, Vec<ToolCall>) {
     let stripped = strip_builtin_code_exec_tail(text);
     if nonce.trim().is_empty() && !stripped.contains("<omni_call_") {
-        return parse_tool_calls(&stripped);
+        let (clean, calls) = parse_tool_calls(&stripped);
+        return (strip_echoed_transcript_blocks(&clean), calls);
     }
     let mut calls = Vec::new();
     let mut clean = String::with_capacity(stripped.len());
@@ -1187,6 +1357,24 @@ pub fn parse_nonce_tool_calls(text: &str, nonce: &str) -> (String, Vec<ToolCall>
                         calls.push(tc);
                         clean.push_str(&stripped[cursor..tag_start]);
                         cursor = js_end + close_rel + close_tag.len();
+                        continue;
+                    }
+                    // Recover valid balanced JSON if closing tag used a slightly different nonce
+                    if let Some(any_close_rel) = rest.find("</omni_call_")
+                        && rest[..any_close_rel].trim().is_empty()
+                        && let Some(gt_rel) = rest[any_close_rel..].find('>')
+                    {
+                        calls.push(tc);
+                        clean.push_str(&stripped[cursor..tag_start]);
+                        cursor = js_end + any_close_rel + gt_rel + 1;
+                        continue;
+                    }
+                    // Recover valid balanced JSON if followed directly by another `<omni_call_`
+                    if rest.trim_start().starts_with("<omni_call_") {
+                        let ws_len = rest.len() - rest.trim_start().len();
+                        calls.push(tc);
+                        clean.push_str(&stripped[cursor..tag_start]);
+                        cursor = js_end + ws_len;
                         continue;
                     }
                     // Complete valid JSON at EOF even if closing tag was truncated
@@ -1216,12 +1404,13 @@ pub fn parse_nonce_tool_calls(text: &str, nonce: &str) -> (String, Vec<ToolCall>
 
     clean.push_str(&stripped[cursor..]);
     let clean = strip_dangling_omni_call_tags(&clean);
+    let clean = strip_echoed_transcript_blocks(&clean);
     let trimmed_clean = clean.trim().to_owned();
     if calls.is_empty() {
         // Fallback if upstream emitted legacy fenced tool_call despite nonce instruction
         let (legacy_clean, legacy_calls) = parse_tool_calls(&trimmed_clean);
         if !legacy_calls.is_empty() {
-            return (legacy_clean, legacy_calls);
+            return (strip_echoed_transcript_blocks(&legacy_clean), legacy_calls);
         }
     }
     (trimmed_clean, calls)
@@ -1263,20 +1452,26 @@ pub fn build_drift_recovery_prompt(
     reason: &str,
     nonce: Option<&str>,
 ) -> String {
+    if reason == "empty_output" {
+        return format!(
+            "{original_prompt}\n\n[System correction - previous attempt returned empty visible output]: Respond directly with a clear, non-empty answer. Do NOT leave your reply empty or echo `[Assistant]:` / `[Tool result for ...]:` transcript lines."
+        );
+    }
     let format_hint = if let Some(n) = nonce.filter(|s| !s.is_empty()) {
         format!(
-            "Output ONLY valid <omni_call_{n}>{{\"name\":\"...\",\"arguments\":{{...}}}}</omni_call_{n}> XML tag(s) with strict JSON."
+            "Output ONLY valid <omni_call_{n}>{{\"name\":\"...\",\"arguments\":{{...}}}}</omni_call_{n}> XML tag(s) with strict JSON (or a direct non-empty text answer if no tool is needed)."
         )
     } else {
-        "Output ONLY valid ```tool_call\n{\"name\":\"...\",\"arguments\":{...}}\n``` block(s) with strict JSON.".to_owned()
+        "Output ONLY valid ```tool_call\n{\"name\":\"...\",\"arguments\":{...}}\n``` block(s) with strict JSON (or a direct non-empty text answer if no tool is needed).".to_owned()
     };
     format!(
-        "{original_prompt}\n\n[System correction - previous attempt triggered {reason}]: Do NOT use built-in code execution or malformed markdown. {format_hint}"
+        "{original_prompt}\n\n[System correction - previous attempt triggered {reason}]: Do NOT use built-in code execution, malformed JSON, empty output, or echoed `[Tool result for ...]` lines. {format_hint}"
     )
 }
 
-/// Zero-leak incremental streaming parser for `<omni_call_{nonce}>...</omni_call_{nonce}>` blocks
-/// and built-in `?code_reference` trap suppression.
+/// Zero-leak incremental streaming parser for `<omni_call_{nonce}>...</omni_call_{nonce}>` blocks,
+/// built-in `?code_reference` trap suppression, and echoed `[Tool result for ...]` / `[Assistant]:`
+/// transcript suppression.
 pub struct NonceStreamingToolParser {
     buf: String,
     nonce: String,
@@ -1284,6 +1479,13 @@ pub struct NonceStreamingToolParser {
     active_close_tag: String,
     in_tool_block: bool,
     in_code_ref_trap: bool,
+    in_markdown_fence: bool,
+    in_echoed_tool_result: bool,
+    at_line_start: bool,
+    just_stripped_echo: bool,
+    saw_tool_marker: bool,
+    saw_code_ref_trap: bool,
+    emitted_calls_count: usize,
 }
 
 impl NonceStreamingToolParser {
@@ -1295,6 +1497,32 @@ impl NonceStreamingToolParser {
             active_close_tag: String::new(),
             in_tool_block: false,
             in_code_ref_trap: false,
+            in_markdown_fence: false,
+            in_echoed_tool_result: false,
+            at_line_start: true,
+            just_stripped_echo: false,
+            saw_tool_marker: false,
+            saw_code_ref_trap: false,
+            emitted_calls_count: 0,
+        }
+    }
+
+    pub fn saw_tool_marker(&self) -> bool {
+        self.saw_tool_marker
+    }
+
+    pub fn saw_code_ref_trap(&self) -> bool {
+        self.saw_code_ref_trap
+    }
+
+    fn record_emitted_prose(&mut self, prose_out: &mut String, s: &str) {
+        if s.is_empty() {
+            return;
+        }
+        prose_out.push_str(s);
+        self.at_line_start = s.ends_with('\n');
+        if !s.trim().is_empty() {
+            self.just_stripped_echo = false;
         }
     }
 
@@ -1303,6 +1531,8 @@ impl NonceStreamingToolParser {
         let mut prose_out = String::new();
         let mut calls_out = Vec::new();
         const GENERIC_OPEN_PREFIX: &str = "<omni_call_";
+        const TOOL_RESULT_PREFIX: &str = "[Tool result for ";
+        const ASSISTANT_PREFIX: &str = "[Assistant]:";
 
         loop {
             if self.in_code_ref_trap {
@@ -1313,6 +1543,7 @@ impl NonceStreamingToolParser {
                     }
                     self.buf.drain(..drain_to);
                     self.in_code_ref_trap = false;
+                    self.at_line_start = true;
                     continue;
                 }
                 // Still buffering trapped code_reference block; retain tail for closing ```
@@ -1323,6 +1554,61 @@ impl NonceStreamingToolParser {
                         cut -= 1;
                     }
                     self.buf.drain(..cut);
+                }
+                break;
+            }
+
+            if self.in_echoed_tool_result {
+                // Consume echoed `[Tool result for ...]: ` payload without emitting to client.
+                let trimmed_start_ws = self.buf.len() - self.buf.trim_start_matches([' ', '\t']).len();
+                if trimmed_start_ws > 0 {
+                    self.buf.drain(..trimmed_start_ws);
+                }
+                if self.buf.is_empty() {
+                    break;
+                }
+                if self.buf.starts_with('{') {
+                    if let Some(js_end) = find_balanced_json_object(&self.buf, 0) {
+                        let mut end = js_end;
+                        while matches!(self.buf.as_bytes().get(end), Some(b' ' | b'\t')) {
+                            end += 1;
+                        }
+                        self.buf.drain(..end);
+                        self.in_echoed_tool_result = false;
+                        self.just_stripped_echo = true;
+                        continue;
+                    }
+                    // Wait for closing `}` unless buffer grows absurdly large without closing.
+                    if self.buf.len() > 65_536 {
+                        self.buf.clear();
+                        self.in_echoed_tool_result = false;
+                        self.just_stripped_echo = true;
+                    }
+                    break;
+                }
+                let mut end_opt: Option<usize> = None;
+                for needle in [TOOL_RESULT_PREFIX, ASSISTANT_PREFIX, GENERIC_OPEN_PREFIX, "\n\n"] {
+                    if let Some(pos) = self.buf.find(needle) {
+                        end_opt = Some(end_opt.map_or(pos, |cur| cur.min(pos)));
+                    }
+                }
+                if let Some(end_pos) = end_opt {
+                    let drain_to = if self.buf[end_pos..].starts_with("\n\n") {
+                        end_pos + 2
+                    } else {
+                        end_pos
+                    };
+                    self.buf.drain(..drain_to);
+                    self.in_echoed_tool_result = false;
+                    self.just_stripped_echo = true;
+                    continue;
+                }
+                if let Some(nl) = self.buf.find('\n') {
+                    self.buf.drain(..=nl);
+                    self.in_echoed_tool_result = false;
+                    self.at_line_start = true;
+                    self.just_stripped_echo = true;
+                    continue;
                 }
                 break;
             }
@@ -1340,9 +1626,43 @@ impl NonceStreamingToolParser {
                             if let Some(tc) =
                                 parse_single_tool_json(&self.buf[js_start..js_end], false)
                             {
+                                self.emitted_calls_count += 1;
                                 calls_out.push(tc);
                             }
                             let end_idx = js_end + close_rel + self.active_close_tag.len();
+                            self.buf.drain(..end_idx);
+                            self.in_tool_block = false;
+                            self.active_open_len = 0;
+                            self.active_close_tag.clear();
+                            continue;
+                        }
+                        // Recover if closing tag mutated nonce or another `<omni_call_` starts immediately.
+                        if let Some(any_close_rel) = rest.find("</omni_call_")
+                            && rest[..any_close_rel].trim().is_empty()
+                            && let Some(gt_rel) = rest[any_close_rel..].find('>')
+                        {
+                            if let Some(tc) =
+                                parse_single_tool_json(&self.buf[js_start..js_end], false)
+                            {
+                                self.emitted_calls_count += 1;
+                                calls_out.push(tc);
+                            }
+                            let end_idx = js_end + any_close_rel + gt_rel + 1;
+                            self.buf.drain(..end_idx);
+                            self.in_tool_block = false;
+                            self.active_open_len = 0;
+                            self.active_close_tag.clear();
+                            continue;
+                        }
+                        if rest.trim_start().starts_with(GENERIC_OPEN_PREFIX) {
+                            let ws_len = rest.len() - rest.trim_start().len();
+                            if let Some(tc) =
+                                parse_single_tool_json(&self.buf[js_start..js_end], false)
+                            {
+                                self.emitted_calls_count += 1;
+                                calls_out.push(tc);
+                            }
+                            let end_idx = js_end + ws_len;
                             self.buf.drain(..end_idx);
                             self.in_tool_block = false;
                             self.active_open_len = 0;
@@ -1355,7 +1675,19 @@ impl NonceStreamingToolParser {
                 break;
             }
 
-            // Look for earliest special marker: ANY `<omni_call_{hex}>` or ` ``` `
+            // Strip leading `[Assistant]: ` at line start or right after a stripped tool-result echo
+            if !self.in_markdown_fence && (self.at_line_start || self.just_stripped_echo) {
+                if let Some(after_asst) = match_assistant_marker(&self.buf, 0) {
+                    self.buf.drain(..after_asst);
+                    self.just_stripped_echo = true;
+                    continue;
+                }
+                if !self.buf.is_empty() && ASSISTANT_PREFIX.starts_with(self.buf.as_str()) {
+                    break;
+                }
+            }
+
+            // Look for earliest special marker: `<omni_call_{hex}>`, ```` ``` ````, or echoed transcript markers
             let tag_match = find_omni_call_open_tag(&self.buf);
             let partial_tag_pos = if tag_match.is_none() {
                 self.buf.find(GENERIC_OPEN_PREFIX)
@@ -1363,14 +1695,40 @@ impl NonceStreamingToolParser {
                 None
             };
             let fence_pos = self.buf.find("```");
+            let echo_tool_pos = if !self.in_markdown_fence {
+                self.buf.find(TOOL_RESULT_PREFIX)
+            } else {
+                None
+            };
+            let echo_asst_pos = if !self.in_markdown_fence {
+                self.buf
+                    .find("\n[Assistant]:")
+                    .map(|p| p + 1)
+                    .or_else(|| {
+                        if self.at_line_start || self.just_stripped_echo {
+                            self.buf.find(ASSISTANT_PREFIX)
+                        } else {
+                            None
+                        }
+                    })
+            } else {
+                None
+            };
+
+            let earliest_other = [fence_pos, echo_tool_pos, echo_asst_pos]
+                .into_iter()
+                .flatten()
+                .min();
 
             if let Some((tp, tend, matched_nonce)) = tag_match
-                && fence_pos.is_none_or(|fp| tp <= fp)
+                && earliest_other.is_none_or(|op| tp <= op)
             {
                 if tp > 0 {
-                    prose_out.push_str(&self.buf[..tp]);
+                    let prefix = self.buf[..tp].to_owned();
                     self.buf.drain(..tp);
+                    self.record_emitted_prose(&mut prose_out, &prefix);
                 }
+                self.saw_tool_marker = true;
                 self.active_open_len = tend - tp;
                 self.active_close_tag = format!("</omni_call_{matched_nonce}>");
                 self.in_tool_block = true;
@@ -1378,14 +1736,58 @@ impl NonceStreamingToolParser {
             }
 
             if let Some(ptp) = partial_tag_pos
-                && fence_pos.is_none_or(|fp| ptp <= fp)
+                && earliest_other.is_none_or(|op| ptp <= op)
             {
                 // Incomplete `<omni_call_...` without `>` yet: emit safe prose before it and wait
                 if ptp > 0 {
-                    prose_out.push_str(&self.buf[..ptp]);
+                    let prefix = self.buf[..ptp].to_owned();
                     self.buf.drain(..ptp);
+                    self.record_emitted_prose(&mut prose_out, &prefix);
                 }
+                self.saw_tool_marker = true;
                 break;
+            }
+
+            if let Some(etp) = echo_tool_pos
+                && fence_pos.is_none_or(|fp| etp < fp)
+                && echo_asst_pos.is_none_or(|ap| etp <= ap)
+            {
+                if etp > 0 {
+                    let prefix = self.buf[..etp].to_owned();
+                    self.buf.drain(..etp);
+                    self.record_emitted_prose(&mut prose_out, &prefix);
+                    continue;
+                }
+                if let Some(body_start) = match_tool_result_header(&self.buf, 0) {
+                    self.buf.drain(..body_start);
+                    self.in_echoed_tool_result = true;
+                    continue;
+                }
+                // Wait if header `[Tool result for ...` hasn't closed `]:` yet (bounded to 180 bytes)
+                if !self.buf.contains('\n') && self.buf.len() < 180 {
+                    break;
+                }
+                // Not a valid header; emit `[Tool result for ` literally so we never stall.
+                let lit = self.buf[..TOOL_RESULT_PREFIX.len()].to_owned();
+                self.buf.drain(..TOOL_RESULT_PREFIX.len());
+                self.record_emitted_prose(&mut prose_out, &lit);
+                continue;
+            }
+
+            if let Some(eap) = echo_asst_pos
+                && fence_pos.is_none_or(|fp| eap < fp)
+            {
+                if eap > 0 {
+                    let prefix = self.buf[..eap].to_owned();
+                    self.buf.drain(..eap);
+                    self.record_emitted_prose(&mut prose_out, &prefix);
+                    continue;
+                }
+                if let Some(after_asst) = match_assistant_marker(&self.buf, 0) {
+                    self.buf.drain(..after_asst);
+                    self.just_stripped_echo = true;
+                    continue;
+                }
             }
 
             if let Some(fp) = fence_pos {
@@ -1393,38 +1795,65 @@ impl NonceStreamingToolParser {
                 let after_fence = fp + 3;
                 if let Some(nl_rel) = self.buf[after_fence..].find('\n') {
                     let header = &self.buf[after_fence..after_fence + nl_rel];
-                    if header.contains("?code_reference") || header.contains("?code_stdout") {
+                    if !self.in_markdown_fence
+                        && (header.contains("?code_reference") || header.contains("?code_stdout"))
+                    {
                         if fp > 0 {
-                            prose_out.push_str(&self.buf[..fp]);
+                            let prefix = self.buf[..fp].to_owned();
+                            self.record_emitted_prose(&mut prose_out, &prefix);
                         }
                         self.buf.drain(..after_fence + nl_rel + 1);
                         self.in_code_ref_trap = true;
+                        self.saw_code_ref_trap = true;
                         continue;
                     } else {
                         // Normal markdown code fence: safe to emit up through newline
                         let safe_end = after_fence + nl_rel + 1;
-                        prose_out.push_str(&self.buf[..safe_end]);
+                        let chunk = self.buf[..safe_end].to_owned();
                         self.buf.drain(..safe_end);
+                        self.in_markdown_fence = !self.in_markdown_fence;
+                        self.record_emitted_prose(&mut prose_out, &chunk);
                         continue;
                     }
                 } else {
                     // Fence header line incomplete: emit prose before ` ``` ` and wait for `\n`
                     if fp > 0 {
-                        prose_out.push_str(&self.buf[..fp]);
+                        let prefix = self.buf[..fp].to_owned();
                         self.buf.drain(..fp);
+                        self.record_emitted_prose(&mut prose_out, &prefix);
                     }
                     break;
                 }
             }
 
-            // Hold back any trailing prefix of `<omni_call_` or "```"
+            // Hold back any trailing prefix of `<omni_call_`, "```", or echoed transcript markers
             let hold_tag = trailing_fence_prefix_len(&self.buf, GENERIC_OPEN_PREFIX);
             let hold_fence = trailing_fence_prefix_len(&self.buf, "```");
-            let hold = hold_tag.max(hold_fence);
+            let hold_echo_tool = if !self.in_markdown_fence {
+                trailing_fence_prefix_len(&self.buf, TOOL_RESULT_PREFIX)
+            } else {
+                0
+            };
+            let hold_echo_asst = if !self.in_markdown_fence {
+                trailing_fence_prefix_len(&self.buf, "\n[Assistant]:").max(
+                    if self.at_line_start || self.just_stripped_echo {
+                        trailing_fence_prefix_len(&self.buf, ASSISTANT_PREFIX)
+                    } else {
+                        0
+                    },
+                )
+            } else {
+                0
+            };
+            let hold = hold_tag
+                .max(hold_fence)
+                .max(hold_echo_tool)
+                .max(hold_echo_asst);
             let emit_len = self.buf.len().saturating_sub(hold);
             if emit_len > 0 {
-                prose_out.push_str(&self.buf[..emit_len]);
+                let chunk = self.buf[..emit_len].to_owned();
                 self.buf.drain(..emit_len);
+                self.record_emitted_prose(&mut prose_out, &chunk);
             }
             break;
         }
@@ -1433,10 +1862,42 @@ impl NonceStreamingToolParser {
     }
 
     pub fn finish(self) -> (String, Vec<ToolCall>) {
+        let (prose, calls, _) = self.finish_with_diagnostics();
+        (prose, calls)
+    }
+
+    /// Finalizes buffered streaming state and returns `(tail_prose, tail_calls, drift_reason)`.
+    /// `drift_reason` is `Some("code_exec_trap" | "malformed_tool_json")` when a tool call or
+    /// code-execution trap was dropped and zero tool calls were parsed across the whole stream.
+    pub fn finish_with_diagnostics(self) -> (String, Vec<ToolCall>, Option<&'static str>) {
         if self.in_code_ref_trap {
-            return (String::new(), Vec::new());
+            let reason = if self.emitted_calls_count == 0 {
+                Some("code_exec_trap")
+            } else {
+                None
+            };
+            return (String::new(), Vec::new(), reason);
         }
-        parse_nonce_tool_calls(&self.buf, &self.nonce)
+        if self.in_echoed_tool_result {
+            return (String::new(), Vec::new(), None);
+        }
+        let saw_marker = self.saw_tool_marker || self.buf.contains("<omni_call_");
+        let saw_trap = self.saw_code_ref_trap;
+        let prior_calls = self.emitted_calls_count;
+        let (prose, calls) = parse_nonce_tool_calls(&self.buf, &self.nonce);
+        let total_calls = prior_calls + calls.len();
+        let drift_reason = if total_calls == 0 {
+            if saw_trap {
+                Some("code_exec_trap")
+            } else if saw_marker {
+                Some("malformed_tool_json")
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        (prose, calls, drift_reason)
     }
 }
 
@@ -1794,5 +2255,60 @@ mod tests {
             format!("{q1}{q2}").trim().is_empty(),
             "truncated <omni_call_ tag must never leak into chat UI"
         );
+
+        let mut parser3 = NonceStreamingToolParser::new("4c3e1a");
+        let _ = parser3.push("<omni_call_4c3e1a>{\"name\":\"edit_file\",\"arguments\":{\"path\":\"a.rs\"");
+        let (r_prose, r_calls, r_drift) = parser3.finish_with_diagnostics();
+        assert!(r_prose.trim().is_empty());
+        assert!(r_calls.is_empty());
+        assert_eq!(
+            r_drift,
+            Some("malformed_tool_json"),
+            "truncated JSON inside <omni_call_> must signal malformed_tool_json for streaming recovery"
+        );
+    }
+
+    #[test]
+    fn test_strip_echoed_transcript_blocks_and_streaming_suppression() {
+        let echoed = concat!(
+            "[Assistant]: Now let's edit gateway.rs to insert the helper functions cleanly.\n",
+            "[Tool result for edit_file (call_2cc654a1f8af)]: {\"output\":\"Command exited with code 0.\\nEdit applied successfully.\"} ",
+            "[Tool result for run_command (call_e842c1a04a53)]: {\"output\":\"3541: #[cfg(test)]\"} ",
+            "[Assistant]: Now let's edit gateway.rs to insert the helper functions cleanly.\n",
+            "Let's apply this edit now."
+        );
+
+        // 1. Batch stripping + adjacent repeated assistant paragraph collapse
+        let cleaned = strip_echoed_transcript_blocks(echoed);
+        assert!(!cleaned.contains("[Tool result for "));
+        assert!(!cleaned.contains("[Assistant]:"));
+        assert!(!cleaned.contains("call_2cc654a1f8af"));
+        assert_eq!(
+            cleaned
+                .matches("Now let's edit gateway.rs to insert the helper functions cleanly.")
+                .count(),
+            1
+        );
+        assert!(cleaned.contains("Let's apply this edit now."));
+
+        // 2. Byte-by-byte streaming parser must never leak `[Tool result for ...]` or `[Assistant]:`
+        let mut parser = NonceStreamingToolParser::new("deadbeef");
+        let mut streamed = String::new();
+        for ch in echoed.chars() {
+            let mut b = [0u8; 4];
+            let (p, _) = parser.push(ch.encode_utf8(&mut b));
+            streamed.push_str(&p);
+        }
+        let (tail, _, drift) = parser.finish_with_diagnostics();
+        streamed.push_str(&tail);
+        assert!(drift.is_none());
+        assert!(!streamed.contains("[Tool result for "));
+        assert!(!streamed.contains("[Assistant]:"));
+        assert!(!streamed.contains("call_2cc654a1f8af"));
+        assert!(streamed.contains("Let's apply this edit now."));
+
+        // 3. Fenced markdown code block mentioning `[Tool result for ...]` must remain untouched
+        let code_example = "Example:\n```rust\nlet x = \"[Tool result for demo]: ok\";\n```\nDone.";
+        assert_eq!(strip_echoed_transcript_blocks(code_example), code_example);
     }
 }

@@ -6,10 +6,11 @@ use regex::Regex;
 use reqwest::Client;
 
 use crate::cookies::{AccountSession, make_google_auth_header, unix_now_secs};
-use crate::tools_codec::ImageInput;
-use crate::types::{GeminiError, PageTokens};
+pub use crate::tools_codec::ImageInput;
+use crate::types::{GeminiError, GeneratedImage, PageTokens};
 
 pub const MAX_IMAGE_FETCH_BYTES: usize = 15 * 1024 * 1024;
+pub const MAX_GENERATED_IMAGE_BYTES: usize = 25 * 1024 * 1024;
 
 pub fn detect_image_mime(bytes: &[u8], fallback: &str) -> String {
     if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
@@ -338,6 +339,168 @@ pub async fn resolve_image_input(
             Ok((bytes, mime))
         }
     }
+}
+
+#[derive(Debug, Clone)]
+pub struct DownloadedImage {
+    pub bytes: Vec<u8>,
+    pub mime_type: String,
+    pub url: String,
+    pub alt: Option<String>,
+    pub title: Option<String>,
+}
+
+fn is_allowed_generated_image_host(host: &str) -> bool {
+    let h = host.to_ascii_lowercase();
+    h == "googleusercontent.com" || h.ends_with(".googleusercontent.com")
+}
+
+fn normalize_generated_image_url(raw_url: &str) -> Result<reqwest::Url, GeminiError> {
+    let mut parsed = reqwest::Url::parse(raw_url.trim())
+        .map_err(|e| GeminiError::Transport(format!("invalid generated image url: {e}")))?;
+    if parsed.scheme() != "https" {
+        return Err(GeminiError::Transport(
+            "generated image url must use https scheme".to_owned(),
+        ));
+    }
+    let host = parsed.host_str().unwrap_or_default().to_ascii_lowercase();
+    if !is_allowed_generated_image_host(&host) {
+        return Err(GeminiError::Transport(format!(
+            "disallowed generated image host: {host}"
+        )));
+    }
+    if host == "lh3.googleusercontent.com" {
+        let path = parsed.path().to_owned();
+        let last_seg = path.rsplit('/').next().unwrap_or_default();
+        let has_size_suffix = last_seg.contains("=s") || last_seg.contains("=w");
+        if !has_size_suffix && !last_seg.is_empty() {
+            let new_path = format!("{path}=s0");
+            parsed.set_path(&new_path);
+        }
+    }
+    Ok(parsed)
+}
+
+pub async fn download_generated_image(
+    client: &Client,
+    account: &AccountSession,
+    image: &GeneratedImage,
+    policy: Option<&omni_egress::EgressPolicy>,
+) -> Result<DownloadedImage, GeminiError> {
+    let _ = client;
+    let mut current_url = normalize_generated_image_url(&image.url)?;
+    if let Some(p) = policy {
+        omni_egress::validate_url(current_url.as_str(), p, false)
+            .map_err(|e| GeminiError::Transport(e.to_string()))?;
+    }
+
+    let dl_client = Client::builder()
+        .no_proxy()
+        .redirect(reqwest::redirect::Policy::none())
+        .timeout(Duration::from_secs(60))
+        .build()
+        .map_err(|e| GeminiError::Transport(e.to_string()))?;
+
+    const MAX_REDIRECTS: usize = 5;
+    const BROWSER_UA: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
+
+    for _hop in 0..=MAX_REDIRECTS {
+        let mut req = dl_client
+            .get(current_url.clone())
+            .header(reqwest::header::USER_AGENT, BROWSER_UA)
+            .header(reqwest::header::ACCEPT, "image/*,*/*;q=0.8");
+        if !account.cookie_str.trim().is_empty() {
+            req = req.header(reqwest::header::COOKIE, account.cookie_str.trim());
+        }
+        let resp = req
+            .send()
+            .await
+            .map_err(|e| GeminiError::Transport(format!("image download request failed: {e}")))?;
+
+        let status = resp.status();
+        if status.is_redirection() {
+            let Some(loc) = resp
+                .headers()
+                .get(reqwest::header::LOCATION)
+                .and_then(|v| v.to_str().ok())
+            else {
+                return Err(GeminiError::Transport(
+                    "image download redirect missing location header".to_owned(),
+                ));
+            };
+            let next = current_url
+                .join(loc)
+                .map_err(|e| GeminiError::Transport(format!("invalid redirect url: {e}")))?;
+            let next_norm = normalize_generated_image_url(next.as_str())?;
+            if let Some(p) = policy {
+                omni_egress::validate_url(next_norm.as_str(), p, false)
+                    .map_err(|e| GeminiError::Transport(e.to_string()))?;
+            }
+            current_url = next_norm;
+            continue;
+        }
+
+        if !status.is_success() {
+            return Err(GeminiError::Http {
+                status: status.as_u16(),
+                body: "failed to download generated image".to_owned(),
+            });
+        }
+
+        let content_type = resp
+            .headers()
+            .get(reqwest::header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("")
+            .split(';')
+            .next()
+            .unwrap_or("")
+            .trim()
+            .to_ascii_lowercase();
+        if !content_type.starts_with("image/") {
+            return Err(GeminiError::Transport(format!(
+                "unexpected content-type for generated image: {content_type}"
+            )));
+        }
+
+        if let Some(len) = resp.content_length() {
+            if len as usize > MAX_GENERATED_IMAGE_BYTES {
+                return Err(GeminiError::Transport(format!(
+                    "generated image exceeds max size of {} bytes",
+                    MAX_GENERATED_IMAGE_BYTES
+                )));
+            }
+        }
+
+        let mut bytes = Vec::new();
+        let mut stream = resp;
+        while let Some(chunk) = stream
+            .chunk()
+            .await
+            .map_err(|e| GeminiError::Transport(format!("failed reading image bytes: {e}")))?
+        {
+            if bytes.len().saturating_add(chunk.len()) > MAX_GENERATED_IMAGE_BYTES {
+                return Err(GeminiError::Transport(format!(
+                    "generated image exceeds max size of {} bytes",
+                    MAX_GENERATED_IMAGE_BYTES
+                )));
+            }
+            bytes.extend_from_slice(&chunk);
+        }
+
+        let mime_type = detect_image_mime(&bytes, &content_type);
+        return Ok(DownloadedImage {
+            bytes,
+            mime_type,
+            url: current_url.to_string(),
+            alt: image.alt.clone(),
+            title: image.title.clone(),
+        });
+    }
+
+    Err(GeminiError::Transport(
+        "too many redirects while downloading generated image".to_owned(),
+    ))
 }
 
 #[cfg(test)]

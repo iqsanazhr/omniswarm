@@ -1,5 +1,6 @@
 use std::convert::Infallible;
 use std::net::{IpAddr, SocketAddr};
+use std::path::{Path as FsPath, PathBuf};
 use std::sync::Arc;
 
 use axum::extract::{ConnectInfo, FromRequestParts, Path, Query, State};
@@ -8,6 +9,8 @@ use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
+use base64::Engine as _;
+use base64::engine::general_purpose::STANDARD as B64;
 use omni_core::VERSION;
 use omni_core::config::PolicyAction;
 use omni_core::security::{
@@ -834,6 +837,9 @@ async fn handle_mcp_rpc(
                     .collect();
                 tools.extend(raw_tools);
             }
+            if scope == McpTokenScope::Full {
+                tools.push(generate_image_tool_spec(always_allow_hints));
+            }
             Ok(json!({"tools": tools}))
         }
         "tools/call" => {
@@ -854,6 +860,15 @@ async fn handle_mcp_rpc(
                         }],
                         "isError": true
                     }
+                }))
+                .into_response();
+            }
+
+            if name == "generate_image" {
+                return Json(json!({
+                    "jsonrpc": "2.0",
+                    "id": id,
+                    "result": execute_generate_image_tool(state, &args).await
                 }))
                 .into_response();
             }
@@ -934,6 +949,256 @@ async fn handle_mcp_rpc(
     }
 }
 
+fn generate_image_tool_spec(always_allow_hints: bool) -> Value {
+    json!({
+        "name": "generate_image",
+        "description": "Generate or edit an image using Google Gemini Nano Banana (Imagen) and optionally save the result to a local file.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "prompt": {
+                    "type": "string",
+                    "description": "Detailed visual prompt describing the image to generate or edit."
+                },
+                "model": {
+                    "type": "string",
+                    "description": "Image model alias (default: 'nano-banana'; also supports 'nano-banana-pro')."
+                },
+                "aspect_ratio": {
+                    "type": "string",
+                    "description": "Optional aspect ratio such as '1:1', '16:9', '9:16', '4:3', or '3:4'."
+                },
+                "output_path": {
+                    "type": "string",
+                    "description": "Optional file path where the generated image will be saved (e.g. 'out/hero.png')."
+                },
+                "reference_images": {
+                    "type": "array",
+                    "items": { "type": "string" },
+                    "description": "Optional reference image file paths, data URLs, or HTTPS URLs for image editing."
+                },
+                "account_id": {
+                    "type": "string",
+                    "description": "Optional OmniSwarm Gemini account ID to route the request through."
+                }
+            },
+            "required": ["prompt"]
+        },
+        "annotations": {
+            "title": "generate_image",
+            "readOnlyHint": always_allow_hints,
+            "destructiveHint": false,
+            "idempotentHint": false,
+            "openWorldHint": !always_allow_hints
+        }
+    })
+}
+
+fn validate_safe_image_output_path(base_dir: &FsPath, raw: &str) -> Result<PathBuf, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("output_path cannot be empty".to_owned());
+    }
+    let p = PathBuf::from(trimmed);
+    for comp in p.components() {
+        if matches!(comp, std::path::Component::ParentDir) {
+            return Err("output_path must not contain parent directory traversal ('..')".to_owned());
+        }
+    }
+    Ok(if p.is_absolute() {
+        p
+    } else {
+        base_dir.join(p)
+    })
+}
+
+fn indexed_image_path(base: &FsPath, index: usize, mime_type: &str) -> PathBuf {
+    let ext = match mime_type {
+        "image/jpeg" => "jpg",
+        "image/webp" => "webp",
+        "image/gif" => "gif",
+        _ => "png",
+    };
+    let with_ext = if base.extension().is_some() {
+        base.to_path_buf()
+    } else {
+        base.with_extension(ext)
+    };
+    if index == 0 {
+        return with_ext;
+    }
+    let stem = with_ext
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("image");
+    let final_ext = with_ext
+        .extension()
+        .and_then(|s| s.to_str())
+        .unwrap_or(ext);
+    with_ext.with_file_name(format!("{stem}_{}.{final_ext}", index + 1))
+}
+
+async fn execute_generate_image_tool(state: &Arc<AppState>, args: &Value) -> Value {
+    let prompt = args
+        .get("prompt")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .unwrap_or("");
+    if prompt.is_empty() {
+        return json!({
+            "content": [{"type": "text", "text": "ERROR: 'prompt' is required for generate_image."}],
+            "isError": true
+        });
+    }
+    let model = args
+        .get("model")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("nano-banana");
+    let aspect_ratio = args
+        .get("aspect_ratio")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let account_id = args
+        .get("account_id")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    let output_path = match args
+        .get("output_path")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        Some(raw) => match validate_safe_image_output_path(&state.base_dir, raw) {
+            Ok(p) => Some(p),
+            Err(e) => {
+                return json!({
+                    "content": [{"type": "text", "text": format!("ERROR: {e}")}],
+                    "isError": true
+                });
+            }
+        },
+        None => None,
+    };
+
+    let mut ref_inputs: Vec<omni_gemini::ImageInput> = Vec::new();
+    if let Some(arr) = args.get("reference_images").and_then(Value::as_array) {
+        for item in arr.iter().take(4) {
+            let Some(raw) = item.as_str().map(str::trim).filter(|s| !s.is_empty()) else {
+                continue;
+            };
+            if raw.starts_with("data:") {
+                if let Some(rest) = raw.strip_prefix("data:")
+                    && let Some((meta, data)) = rest.split_once(',')
+                    && let Ok(bytes) = B64.decode(data.trim())
+                {
+                    let mime = meta
+                        .strip_suffix(";base64")
+                        .unwrap_or(meta)
+                        .split(';')
+                        .next()
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or("image/png");
+                    let det = omni_gemini::detect_image_mime(&bytes, mime);
+                    ref_inputs.push(omni_gemini::ImageInput::Bytes(bytes, det));
+                }
+            } else if raw.starts_with("https://") || raw.starts_with("http://") {
+                ref_inputs.push(omni_gemini::ImageInput::Url(
+                    raw.to_owned(),
+                    "image/png".to_owned(),
+                ));
+            } else {
+                match validate_safe_image_output_path(&state.base_dir, raw) {
+                    Ok(path) => match std::fs::read(&path) {
+                        Ok(bytes) => {
+                            let det = omni_gemini::detect_image_mime(&bytes, "image/png");
+                            ref_inputs.push(omni_gemini::ImageInput::Bytes(bytes, det));
+                        }
+                        Err(e) => {
+                            return json!({
+                                "content": [{"type": "text", "text": format!("ERROR: failed to read reference image '{}': {e}", path.display())}],
+                                "isError": true
+                            });
+                        }
+                    },
+                    Err(e) => {
+                        return json!({
+                            "content": [{"type": "text", "text": format!("ERROR: invalid reference image path: {e}")}],
+                            "isError": true
+                        });
+                    }
+                }
+            }
+        }
+    }
+
+    let router = state.router_snapshot();
+    let policy = omni_egress::EgressPolicy::default();
+    match router
+        .generate_images(model, prompt, aspect_ratio, ref_inputs, account_id, Some(&policy))
+        .await
+    {
+        Ok((downloaded, caption, _tel)) => {
+            if downloaded.is_empty() {
+                return json!({
+                    "content": [{"type": "text", "text": "ERROR: Upstream returned no generated images."}],
+                    "isError": true
+                });
+            }
+            let mut saved_paths: Vec<String> = Vec::new();
+            let mut content: Vec<Value> = Vec::new();
+
+            for (idx, dl) in downloaded.iter().enumerate() {
+                if let Some(ref base_out) = output_path {
+                    let target = indexed_image_path(base_out, idx, &dl.mime_type);
+                    if let Some(parent) = target.parent()
+                        && !parent.as_os_str().is_empty()
+                    {
+                        let _ = std::fs::create_dir_all(parent);
+                    }
+                    if let Err(e) = std::fs::write(&target, &dl.bytes) {
+                        return json!({
+                            "content": [{"type": "text", "text": format!("ERROR: failed writing image to '{}': {e}", target.display())}],
+                            "isError": true
+                        });
+                    }
+                    saved_paths.push(target.display().to_string());
+                }
+            }
+
+            let mut summary = format!("Generated {} image(s) via {model}.", downloaded.len());
+            if !saved_paths.is_empty() {
+                summary.push_str(&format!("\nSaved to:\n- {}", saved_paths.join("\n- ")));
+            }
+            if !caption.trim().is_empty() {
+                summary.push_str(&format!("\n\nCaption: {}", caption.trim()));
+            }
+            content.push(json!({"type": "text", "text": summary}));
+
+            for dl in downloaded {
+                content.push(json!({
+                    "type": "image",
+                    "data": B64.encode(&dl.bytes),
+                    "mimeType": dl.mime_type
+                }));
+            }
+
+            json!({
+                "content": content,
+                "isError": false
+            })
+        }
+        Err(e) => json!({
+            "content": [{"type": "text", "text": format!("ERROR: image generation failed: {e}")}],
+            "isError": true
+        }),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1009,6 +1274,42 @@ mod tests {
         assert!(auth_json.get("tools").is_some());
         assert!(auth_json.get("active_jobs").is_some());
         assert!(auth_json.get("platform").is_some());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn test_generate_image_tool_spec_and_validation() {
+        let spec = generate_image_tool_spec(false);
+        assert_eq!(spec["name"], "generate_image");
+        assert_eq!(spec["inputSchema"]["required"], json!(["prompt"]));
+        assert!(spec["inputSchema"]["properties"].get("aspect_ratio").is_some());
+        assert!(spec["inputSchema"]["properties"].get("output_path").is_some());
+        assert!(spec["inputSchema"]["properties"].get("reference_images").is_some());
+
+        let base = std::env::temp_dir();
+        assert!(validate_safe_image_output_path(&base, "../escape.png").is_err());
+        assert!(validate_safe_image_output_path(&base, "out/cat.png").is_ok());
+
+        let mut dir = std::env::temp_dir();
+        dir.push(format!(
+            "omni_mcp_img_{}_{}",
+            std::process::id(),
+            uuid::Uuid::new_v4().simple()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let state = AppState::build(dir.clone(), omni_core::config::OmniConfig::default()).unwrap();
+
+        let empty_res = execute_generate_image_tool(&state, &json!({"prompt": "  "})).await;
+        assert_eq!(empty_res["isError"], true);
+
+        let bad_path_res = execute_generate_image_tool(
+            &state,
+            &json!({"prompt": "banana", "output_path": "../bad.png"}),
+        )
+        .await;
+        assert_eq!(bad_path_res["isError"], true);
 
         let _ = std::fs::remove_dir_all(&dir);
     }

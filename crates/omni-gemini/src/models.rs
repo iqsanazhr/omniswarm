@@ -333,6 +333,19 @@ fn find_catalog_model<'a>(
         "4-hydrogen" | "hydrogen" | "everyday" => "gemini-4-hydrogen",
         "4-neon" | "neon" | "deeper" => "gemini-4-neon",
         "4-carbon" | "carbon" | "ultra" | "gemini-ultra" => "gemini-4-carbon",
+        "nano-banana" | "nano-banana-pro" | "gemini-image" | "imagen-3" => {
+            return catalog
+                .available_models
+                .iter()
+                .find(|m| !m.locked && m.id == "gemini-4-neon")
+                .or_else(|| {
+                    catalog
+                        .available_models
+                        .iter()
+                        .find(|m| !m.locked && m.id == "gemini-4-hydrogen")
+                })
+                .or_else(|| catalog.available_models.iter().find(|m| !m.locked));
+        }
         s if s.starts_with("gpt-5")
             || s.contains("codex")
             || s.starts_with("o1")
@@ -359,6 +372,25 @@ fn find_catalog_model<'a>(
         .available_models
         .iter()
         .find(|m| !m.locked && m.id == alias_id)
+}
+
+pub fn is_image_model(name: &str) -> bool {
+    let base = name
+        .trim()
+        .split('@')
+        .next()
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase();
+    matches!(
+        base.as_str(),
+        "nano-banana"
+            | "nano-banana-pro"
+            | "gemini-image"
+            | "imagen-3"
+            | "imagen-3.0"
+            | "imagen-3.0-generate-002"
+    )
 }
 
 pub fn resolve_model_with_catalog(
@@ -491,9 +523,15 @@ pub fn resolve_model_with_catalog(
         }
     }
 
-    let def = find_model(base_name)
-        .or_else(|| find_model(default))
-        .unwrap_or_else(|| find_model("gemini-4-hydrogen").unwrap_or(&MODELS[0]));
+    let def = if is_image_model(base_name) {
+        find_model("gemini-4-neon")
+            .or_else(|| find_model(default))
+            .unwrap_or_else(|| find_model("gemini-4-hydrogen").unwrap_or(&MODELS[0]))
+    } else {
+        find_model(base_name)
+            .or_else(|| find_model(default))
+            .unwrap_or_else(|| find_model("gemini-4-hydrogen").unwrap_or(&MODELS[0]))
+    };
 
     let mut extra_fields = BTreeMap::new();
     for &(k, v) in def.extra_fields {
@@ -664,5 +702,17 @@ mod tests {
         // Explicit @think= takes precedence over suffix
         let r_override = resolve_model("gemini-4-neon-high@think=low", "gemini-4-hydrogen").unwrap();
         assert_eq!(r_override.think_mode, 1);
+    }
+
+    #[test]
+    fn test_image_model_aliases() {
+        assert!(is_image_model("nano-banana"));
+        assert!(is_image_model("NANO-BANANA-PRO"));
+        assert!(is_image_model("gemini-image"));
+        assert!(is_image_model("imagen-3"));
+        assert!(!is_image_model("gemini-4-neon"));
+
+        let r = resolve_model("nano-banana", "gemini-4-hydrogen").unwrap();
+        assert_eq!(r.name, "gemini-4-neon");
     }
 }

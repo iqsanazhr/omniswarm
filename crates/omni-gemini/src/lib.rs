@@ -46,18 +46,19 @@ pub use graphql_chat::{
 };
 pub use header_525001261::BardAppMetadata;
 pub use models::{
-    MODELS, ModelDef, ModelError, ResolvedModel, mode_id_to_category_name, resolve_model,
-    resolve_model_with_catalog, split_model_and_effort_suffix, think_mode_to_level_name,
+    MODELS, ModelDef, ModelError, ResolvedModel, is_image_model, mode_id_to_category_name,
+    resolve_model, resolve_model_with_catalog, split_model_and_effort_suffix,
+    think_mode_to_level_name,
 };
 pub use multimodal::{
-    detect_file_mime, detect_image_mime, parse_page_tokens_from_html, resolve_image_input,
-    upload_file_scotty, upload_image_scotty,
+    DownloadedImage, detect_file_mime, detect_image_mime, download_generated_image,
+    parse_page_tokens_from_html, resolve_image_input, upload_file_scotty, upload_image_scotty,
 };
 pub use protocol::{
-    ConversationCursor, GeminiError, WrbStreamParser, clean_text, extract_response_text,
-    safe_stream_prefix_len, unwrap_google_search_custom_urls,
+    ConversationCursor, GeminiError, WrbStreamParser, clean_text, compute_incremental_delta,
+    extract_response_text, safe_stream_prefix_len, unwrap_google_search_custom_urls,
 };
-pub use types::ConfirmationCard;
+pub use types::{ConfirmationCard, GeneratedImage};
 pub use remy_protocol::{
     REMY_DEFAULT_PERSISTED_QUERY_ID, REMY_FEATURE_MODE, REMY_INTERACTION_MODE,
     REMY_STREAM_ENDPOINT, REMY_SUBSCRIPTION_OP, REMY_WEBCHANNEL_CVER, REMY_WEBCHANNEL_VER,
@@ -75,7 +76,7 @@ pub use tools_codec::{
     google_contents_to_prompt, map_reasoning_effort_to_suffix, messages_to_prompt,
     messages_to_prompt_with_nonce, parse_google_function_calls, parse_nonce_tool_calls,
     parse_tool_calls, response_format_instruction, strip_builtin_code_exec_tail,
-    unwrap_json_response,
+    strip_echoed_transcript_blocks, unwrap_json_response,
 };
 
 pub fn ready() -> bool {

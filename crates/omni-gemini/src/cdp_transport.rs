@@ -2307,6 +2307,135 @@ fn resolve_webchannel_image_tags(
 }
 
 /// Incremental streaming parser for Gemini Web 2026 `executeGraphqlStream` JSON frames.
+fn is_generated_image_url(url: &str) -> bool {
+    let trimmed = url.trim();
+    if !trimmed.starts_with("https://") {
+        return false;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    if !(lower.contains("googleusercontent.com/")) {
+        return false;
+    }
+    // Exclude non-image Gemini card/placeholder marker URLs
+    !lower.contains("googleusercontent.com/action_card_content/")
+        && !lower.contains("googleusercontent.com/card_content/")
+        && !lower.contains("googleusercontent.com/image_generation_content/")
+        && !lower.contains("googleusercontent.com/youtube_content/")
+        && !lower.contains("googleusercontent.com/map_content/")
+}
+
+fn collect_generated_images(
+    val: &Value,
+    out: &mut Vec<crate::types::GeneratedImage>,
+    depth: usize,
+) {
+    if depth > 12 {
+        return;
+    }
+    match val {
+        Value::Array(arr) => {
+            for item in arr {
+                collect_generated_images(item, out, depth + 1);
+            }
+        }
+        Value::Object(map) => {
+            if let Some(contents) = map.get("imageContents").and_then(Value::as_array) {
+                for ic in contents {
+                    let raw_url = ic
+                        .pointer("/image/url/rawUrl")
+                        .or_else(|| ic.pointer("/image/url"))
+                        .or_else(|| ic.pointer("/thumbnail/url/rawUrl"))
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .trim();
+                    if is_generated_image_url(raw_url)
+                        && !out.iter().any(|x| x.url == raw_url)
+                    {
+                        let title = ic
+                            .pointer("/contentMetadata/title")
+                            .and_then(Value::as_str)
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .map(str::to_owned);
+                        let alt = ic
+                            .get("altText")
+                            .or_else(|| ic.pointer("/image/altText"))
+                            .and_then(Value::as_str)
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .map(str::to_owned)
+                            .or_else(|| title.clone());
+                        let width = ic
+                            .pointer("/image/width")
+                            .and_then(Value::as_u64)
+                            .map(|v| v as u32);
+                        let height = ic
+                            .pointer("/image/height")
+                            .and_then(Value::as_u64)
+                            .map(|v| v as u32);
+                        out.push(crate::types::GeneratedImage {
+                            url: raw_url.to_owned(),
+                            alt,
+                            title,
+                            mime_type: None,
+                            width,
+                            height,
+                        });
+                    }
+                }
+            }
+            // Direct generated-image objects: `{ "url": "https://lh3.googleusercontent.com/...", ... }`
+            let candidate_url = map
+                .get("rawUrl")
+                .or_else(|| map.get("imageUrl"))
+                .or_else(|| map.get("url"))
+                .and_then(Value::as_str)
+                .map(str::trim);
+            if let Some(u) = candidate_url
+                && is_generated_image_url(u)
+                && !out.iter().any(|x| x.url == u)
+            {
+                let title = map
+                    .get("title")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned);
+                let alt = map
+                    .get("alt")
+                    .or_else(|| map.get("altText"))
+                    .or_else(|| map.get("prompt"))
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned)
+                    .or_else(|| title.clone());
+                let mime_type = map
+                    .get("mimeType")
+                    .or_else(|| map.get("mime_type"))
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned);
+                let width = map.get("width").and_then(Value::as_u64).map(|v| v as u32);
+                let height = map.get("height").and_then(Value::as_u64).map(|v| v as u32);
+                out.push(crate::types::GeneratedImage {
+                    url: u.to_owned(),
+                    alt,
+                    title,
+                    mime_type,
+                    width,
+                    height,
+                });
+            }
+            for v in map.values() {
+                collect_generated_images(v, out, depth + 1);
+            }
+        }
+        _ => {}
+    }
+}
+
 #[derive(Debug, Default)]
 pub struct WebChannelStreamParser {
     emitted_text: String,
@@ -2314,6 +2443,7 @@ pub struct WebChannelStreamParser {
     emitted_thoughts: Vec<String>,
     emitted_tool_states: Vec<String>,
     resolved_images: Vec<AstImageItem>,
+    emitted_image_urls: Vec<String>,
     pub last_cursor: Option<crate::protocol::ConversationCursor>,
     pub is_final: bool,
     pub signed_in_nudge_fallback: bool,
@@ -2738,6 +2868,17 @@ impl WebChannelStreamParser {
             }
         }
 
+        if let Some(r) = resp {
+            let mut found_gen_imgs = Vec::new();
+            collect_generated_images(r, &mut found_gen_imgs, 0);
+            for gi in found_gen_imgs {
+                if !self.emitted_image_urls.iter().any(|u| u == &gi.url) {
+                    self.emitted_image_urls.push(gi.url.clone());
+                    batch.images.push(gi);
+                }
+            }
+        }
+
         let will_be_final = phase_done || final_resp || state_complete;
 
         for th in found_thoughts {
@@ -2804,19 +2945,7 @@ impl WebChannelStreamParser {
         if cleaned == self.emitted_text || self.emitted_text.starts_with(&cleaned) {
             return None;
         }
-        let delta = if cleaned.starts_with(&self.emitted_text) {
-            cleaned[self.emitted_text.len()..].to_owned()
-        } else {
-            let common = self
-                .emitted_text
-                .char_indices()
-                .zip(cleaned.char_indices())
-                .take_while(|((_, a), (_, b))| a == b)
-                .map(|(_, (idx, ch))| idx + ch.len_utf8())
-                .last()
-                .unwrap_or(0);
-            cleaned[common..].to_owned()
-        };
+        let delta = crate::protocol::compute_incremental_delta(&self.emitted_text, &cleaned);
         self.emitted_text = cleaned;
         if delta.is_empty() {
             None
@@ -3256,5 +3385,109 @@ mod tests {
             Some("THINKING_LEVEL_EXTENDED")
         );
         assert_eq!(p.model_attribution.as_deref(), Some("Neon High"));
+    }
+
+    #[test]
+    fn test_webchannel_stream_parser_no_duplicate_on_leading_revision() {
+        let mut p = WebChannelStreamParser::new();
+        let make_frame = |txt: &str, final_resp: bool| {
+            json!({
+                "data": {
+                    "generate": {
+                        "phase": if final_resp { "COMPLETED" } else { "STREAMING" },
+                        "conversationId": "c_dedup",
+                        "requestId": "r_dedup",
+                        "turn": {
+                            "response": {
+                                "finalResponse": final_resp,
+                                "selectedResponseId": "rc_dedup",
+                                "modelResponses": [{
+                                    "responseId": "rc_dedup",
+                                    "textResponse": { "text": txt },
+                                    "completeness": { "state": if final_resp { "STATE_COMPLETE" } else { "STATE_PARTIAL" } }
+                                }]
+                            }
+                        }
+                    }
+                }
+            })
+            .to_string()
+        };
+
+        let mut out = String::new();
+        let b1 = p
+            .push_payload_json(&make_frame(
+                "Now let's edit gateway.rs to insert the Nano Banana helper functions cleanly.",
+                false,
+            ))
+            .unwrap();
+        out.push_str(&b1.text_deltas.concat());
+
+        // Cumulative frame slightly edits prefix (adds backticks / leading newline) + appends new sentence
+        let b2 = p
+            .push_payload_json(&make_frame(
+                "\nNow let's edit `gateway.rs` to insert the Nano Banana helper functions cleanly. Let's apply this edit now.",
+                true,
+            ))
+            .unwrap();
+        out.push_str(&b2.text_deltas.concat());
+
+        assert_eq!(
+            out.matches("insert the Nano Banana helper functions cleanly.").count(),
+            1,
+            "WebChannelStreamParser must not re-emit already streamed text: {out}"
+        );
+        assert!(out.ends_with("Let's apply this edit now."));
+    }
+
+    #[test]
+    fn test_webchannel_stream_parser_emits_generated_images_deduped() {
+        let mut p = WebChannelStreamParser::new();
+        let f1 = json!({
+            "data": {
+                "generate": {
+                    "phase": "STREAMING",
+                    "conversationId": "c_img",
+                    "requestId": "r_img",
+                    "turn": {
+                        "response": {
+                            "finalResponse": false,
+                            "selectedResponseId": "rc_img",
+                            "selectedParsedResponse": {
+                                "constrainedChildren": [{
+                                    "imageContents": [{
+                                        "image": {
+                                            "url": { "rawUrl": "https://lh3.googleusercontent.com/gg-dl/banana_001" },
+                                            "width": 1024,
+                                            "height": 1024
+                                        },
+                                        "contentMetadata": { "title": "Neon Banana" }
+                                    }]
+                                }]
+                            },
+                            "modelResponses": [{
+                                "responseId": "rc_img",
+                                "textResponse": { "text": "Here is your image." },
+                                "completeness": { "state": "STATE_PARTIAL" }
+                            }]
+                        }
+                    }
+                }
+            }
+        })
+        .to_string();
+
+        let b1 = p.push_payload_json(&f1).unwrap();
+        assert_eq!(b1.images.len(), 1);
+        assert_eq!(
+            b1.images[0].url,
+            "https://lh3.googleusercontent.com/gg-dl/banana_001"
+        );
+        assert_eq!(b1.images[0].title.as_deref(), Some("Neon Banana"));
+        assert_eq!(b1.images[0].width, Some(1024));
+
+        // Second cumulative frame repeating same URL must not duplicate
+        let b2 = p.push_payload_json(&f1).unwrap();
+        assert!(b2.images.is_empty());
     }
 }
