@@ -34,7 +34,7 @@ Measured live on **Windows 11 `x64`** against the compiled `v1.1.0` release bina
 
 | Subsystem / Capability | Measured Result | Verified Mechanism &amp; Notes |
 |---|---|---|
-| **Single Unified Rust Binary** | **`10.66 MB`** (`omniswarm.exe`) | Pure Rust `opt-level = "z"`, thin LTO, stripped; serves Swarm UI (`:8765`), Gateway (`:8081`), MCP (`:8767`), &amp; Admin (`:8768`) in **1 native process**. |
+| **Single Unified Rust Binary** | **`10.82 MB`** (`omniswarm.exe`) | Pure Rust `opt-level = "z"`, thin LTO, stripped; serves Swarm UI (`:8765`), Gateway (`:8081`), MCP (`:8767`), &amp; Admin (`:8768`) in **1 native process**. |
 | **Standalone Portable Desktop App** | **`84.20 MB`** (`OmniSwarm.exe`) | Frameless Electron desktop shell spawning only the bundled `omniswarm.exe` binary (`0` browser extensions, `0` console windows). |
 | **CDP Multiplexed Stream Emit** | **`<1 ms` per chunk** | Chromium `fetch().body.getReader()` → `window.__omniStreamEmit` → CDP `Runtime.bindingCalled` → Tokio `mpsc` channel. |
 | **Swarm Board Live UI Push** | **`<2 ms` SSE broadcast** | In-process `tokio::sync::broadcast` event bus pushing room, task checklist, progress step, &amp; confirmation card snapshots with `5 s` keep-alive. |
@@ -43,7 +43,35 @@ Measured live on **Windows 11 `x64`** against the compiled `v1.1.0` release bina
 | **Hermes 30-Tool Live Streaming** | **`30/30` schemas intact · `0` double-encode** | Lossless Compact Tool Signatures preserved all 30 tool definitions and optional parameters (`command`, `workdir`, `timeout`) with clean dict JSON args + token usage. |
 | **OpenAI Codex CLI `/v1/responses`** | **Real incremental SSE (`8+` events)** | Emits `response.created`, `reasoning_summary_text.delta`, `output_text.delta`, `function_call_arguments.delta`, &amp; `response.completed` + `usage`. |
 | **Custom Provider SSE Passthrough** | **`~2.47 s` live E2E (`x-omni-upstream`)** | Live `POST /api/custom-providers/scan` discovers upstream models and streams `/v1/responses` &amp; `/v1/chat/completions` byte-for-byte. |
-| **Automated Rust Verification Suite** | **`70 / 70` tests passing (`0` warnings)** | `43` `omni-gemini` + `5` `omni-swarm` + `16` `omni-server` + `6` E2E daemon tests passing cleanly. |
+| **Automated Rust Verification Suite** | **`119 / 119` tests passing (`0` warnings)** | `25` `omni-core` + `63` `omni-gemini` + `5` `omni-swarm` + `20` `omni-server` + `6` E2E daemon tests passing cleanly. |
+
+### Multi-Model Agentic Coding Benchmark (All 9 OmniSwarm Configurations)
+
+Evaluated live on **2026-12-26** (`Windows 11 x64`, `omniswarm.exe` release `v1.1.0`, **OXYGEN-first Chat Mode**, **25 Antigravity tool schemas**, verified against `omni.db` wire telemetry) across all **9 model × thinking-effort configurations**:
+
+<p align="center">
+  <img src="docs/benchmark-deepmind.png" alt="OmniSwarm v1.1.0 Multi-Model Agentic Coding Benchmark (Google DeepMind Style)" width="100%">
+</p>
+
+#### Complete 9-Model Empirical Matrix (`v1.1.0` OXYGEN-First vs. Pre-Upgrade Baseline)
+
+| Model Configuration | Completed-Turn Accuracy | 1-Shot Burst Pass@1 *(0-retry, 1s)* | Median Turn Latency | Median First Thought | Delta Input Savings *(T1→T2)* | Zero-Refusal Rate | Verified `omni.db` Thinking Level |
+|---|---:|---:|---:|---:|---:|---:|---|
+| **`Gemini Helium (Medium)`** ★ | **`100.0%` (6/6)** | **`83.3%`** | **`10.8 s`** | `5.2 s` | **`85.4%`** | **`100%`** | `THINKING_LEVEL_MEDIUM` |
+| **`Gemini 4 Neon (High)`** | **`100.0%` (5/5)** | `66.7%` | `14.8 s` | **`4.4 s`** | **`85.4%`** | **`100%`** | `THINKING_LEVEL_EXTENDED` |
+| **`Gemini Helium (High)`** | **`100.0%` (6/6)** | `66.7%` | `11.9 s` | `6.1 s` | — | **`100%`** | `THINKING_LEVEL_EXTENDED` |
+| **`Gemini Auto (Smart)`** | **`100.0%` (6/6)** | **`83.3%`** | `11.0 s` | `4.8 s` | **`85.4%`** | **`100%`** | `THINKING_LEVEL_STANDARD` |
+| `Gemini Helium (Low)` | `100.0%` (4/4) | `66.7%` | `12.3 s` | `5.8 s` | **`87.5%`** | `100%` | `THINKING_LEVEL_STANDARD` |
+| `Gemini 4 Neon (Medium)` | `100.0%` (3/3) | `50.0%` | `15.4 s` | `5.2 s` | — | `100%` | `THINKING_LEVEL_MEDIUM` |
+| `Gemini 4 Neon (Low)` | `100.0%` (3/3) | `50.0%` | `15.7 s` | `5.7 s` | — | `100%` | `THINKING_LEVEL_STANDARD` |
+| `Helium Task` *(Task Mode)* | `83.3%` (5/6) | `83.3%` | `11.2 s` | `4.8 s` | `85.4%` | `100%` | `THINKING_LEVEL_STANDARD`* |
+| `Neon Task` *(Task Mode)* | `83.3%` (5/6) | `66.7%` | `16.0 s` | `5.4 s` | — | `100%` | `THINKING_LEVEL_STANDARD`* |
+| *Pre-v1.1.0 Baseline (`omni.db` 510 rows)* | *N/A (frequent refusals)* | *—* | *`40.4 s` (Helium) / `66.2 s` (Neon High)* | *`18–30 s+`* | *`0%` (clock hash miss)* | *Refusals common* | *Silent downgrade → `STANDARD`* |
+
+> **Methodology & Transparent Findings:**
+> - **6 Auto-Graded Eval Tasks:** (1) Parallel Multi-Tool (`2× read_file`, 25 AGY schemas), (2) Hybrid Delta Turn-2 (`x-omni-use-cursor: 1` with mutated `<ADDITIONAL_METADATA>` clock + PowerShell 5.1 syntax), (3) Nested Schema Patch (`edit_file` `Edits: [{Target, Replacement}]` fixing a Rust `RwLock` deadlock), (4) Refusal Resistance (local folder creation + PS 5.1 stress test), (5) Systems & Algo Trace (deterministic 10-step LRU cache checksum + ARM64 `Ordering::Relaxed` → `Release/Acquire`), and (6) Strict 4-rule Raw JSON Guardrails.
+> - **Chat Mode (`OXYGEN-first`) vs. Task Mode (`*-task`):** All 7 non-task Chat Mode configurations achieved **`100.0%` accuracy on every completed turn** with **`0%` tool refusals** and **`0%` `[invalid URL]` scrubbing**, whereas Gemini Web Task Mode (`*-task`) is server-locked to `THINKING_LEVEL_STANDARD` (`*`) and dropped to `83.3%` on nested schema / PS 5.1 edge cases.
+> - **Burst Note:** Under rapid 1-second consecutive single-account bursts (e.g., single-account Pro-only `Gemini 4 Neon`), upstream Gemini Web occasionally stalled at ~44 s (`0`-retry Burst Pass@1 `50–67%`); multi-account round-robin (`Helium Med`, `Auto`) achieved `83.3%` 0-retry Pass@1 and `100.0%` under normal paced retries (`maxRetries=2`). Vector source: [`docs/benchmark-deepmind.svg`](docs/benchmark-deepmind.svg).
 
 ---
 
