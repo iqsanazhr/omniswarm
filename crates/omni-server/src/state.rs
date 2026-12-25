@@ -11,7 +11,7 @@ use omni_egress::EgressPolicy;
 use omni_gemini::{
     AccountCatalog, AccountPool, CdpRenewalManager, ConversationCursor, ExtensionRelayHub,
     GeminiWebClient, ModelCatalogStore, NativeBrowserEngine, ProviderBackend, ProviderRouter,
-    RoutingStrategy,
+    RoutingStrategy, WebChannelPolicy,
 };
 use omni_proc::ProcessSupervisor;
 use omni_tools::{ApprovalWaiters, ToolExecutor};
@@ -132,6 +132,23 @@ impl AppState {
             RoutingStrategy::from_str_lossy(&config.gateway.routing_strategy),
             config.gateway.pinned_account_id.clone(),
         );
+        web_client.set_webchannel_policy(WebChannelPolicy {
+            oxygen_first_chat: config.gateway.oxygen_first_chat,
+            disable_consumer_memory: config.gateway.disable_consumer_memory,
+            interface_locale: if config.gateway.interface_locale.trim().is_empty() {
+                "en".to_owned()
+            } else {
+                config.gateway.interface_locale.trim().to_owned()
+            },
+            coding_gem_id: config
+                .gateway
+                .coding_gem_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned),
+            disable_builtin_tools: config.gateway.disable_builtin_tools,
+        });
         let db_hook = Arc::clone(&db);
         let sse_hook = sse_tx.clone();
         web_client.set_usage_hook(Arc::new(move |ev| {

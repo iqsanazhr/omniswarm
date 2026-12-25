@@ -102,6 +102,17 @@ pub struct GatewayConfig {
     pub default_max_concurrency: usize,
     pub allow_unauthenticated_localhost: bool,
     pub custom_providers: Vec<CustomProviderConfig>,
+    /// Prefer OXYGEN WebChannel (`FEATURE_MODE_REMY`, non-task) first for Chat Mode
+    /// to eliminate the 18s GGRAPH stall penalty while keeping full Medium/High thinking.
+    pub oxygen_first_chat: bool,
+    /// Disable consumer chat memory (`RETRIEVAL_MODE_DISABLED`) & SIAN personal context on gateway turns.
+    pub disable_consumer_memory: bool,
+    /// Interface locale sent in WebChannel & 525001261-bin headers ("en" recommended for coding agents).
+    pub interface_locale: String,
+    /// Optional Gemini Web Gem (`botId`) to provide server-side system instruction authority.
+    pub coding_gem_id: Option<String>,
+    /// Optional flag to send `disableTools: true` on gateway turns when client supplies its own tools.
+    pub disable_builtin_tools: bool,
 }
 
 impl Default for GatewayConfig {
@@ -128,6 +139,11 @@ impl Default for GatewayConfig {
             default_max_concurrency: 2,
             allow_unauthenticated_localhost: false,
             custom_providers: Vec::new(),
+            oxygen_first_chat: true,
+            disable_consumer_memory: true,
+            interface_locale: "en".to_owned(),
+            coding_gem_id: None,
+            disable_builtin_tools: false,
         }
     }
 }

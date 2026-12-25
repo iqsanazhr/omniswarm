@@ -432,15 +432,20 @@ pub fn resolve_model_with_catalog(
             } else {
                 cm.default_think
             };
-            // Clamp unsupported thinking levels (e.g. Low on a model whose catalog only unlocks Medium/High)
-            // so Google WebChannel does not reject the request with a canned error.
+            // Clamp unsupported thinking levels (e.g. Deep Think on a model whose catalog only unlocks Low/Medium/High)
+            // toward the closest supported effort rather than dropping High/Deep all the way to Low.
             if cm.supports_thinking_level && !cm.thinking_options.is_empty() {
                 let is_valid = cm.thinking_options.iter().any(|o| o.value == tm);
                 if !is_valid {
-                    if let Some(fallback_opt) = cm
-                        .thinking_options
+                    let preferred_order: &[i64] = match tm {
+                        3 => &[2, 4, cm.default_think],
+                        2 => &[4, cm.default_think],
+                        4 => &[2, cm.default_think],
+                        _ => &[cm.default_think],
+                    };
+                    if let Some(fallback_opt) = preferred_order
                         .iter()
-                        .find(|o| o.value == cm.default_think)
+                        .find_map(|&v| cm.thinking_options.iter().find(|o| o.value == v))
                         .or_else(|| cm.thinking_options.first())
                     {
                         tm = fallback_opt.value;

@@ -41,8 +41,8 @@ pub use extension_relay::{
 pub use graphql_chat::{
     DEFAULT_CHAT_SUB_SIG, GraphqlChatOutput, GraphqlChatParsed, ResolvedTelemetry,
     discover_chat_sub_signature, execute_graphql_chat, execute_graphql_chat_detailed,
-    fetch_graphql_xsrf_token, is_canned_gemini_error, parse_graphql_chat_frames,
-    parse_graphql_chat_frames_detailed,
+    fetch_graphql_xsrf_token, is_canned_gemini_error, is_tool_refusal_response,
+    parse_graphql_chat_frames, parse_graphql_chat_frames_detailed,
 };
 pub use header_525001261::BardAppMetadata;
 pub use models::{
@@ -67,7 +67,7 @@ pub use remy_protocol::{
 pub use provider::{
     CookiePersistHook, GeminiOfficialConfig, GeminiWebClient, GeneratedResponse,
     GenerationRequest, OpenAiCompatConfig, ProviderBackend, ProviderRouter, StreamEvent,
-    UsageEventHook, UsageEventRecord,
+    UsageEventHook, UsageEventRecord, WebChannelPolicy,
 };
 pub use tools_codec::{
     AnthropicPromptPayload, ImageInput, NonceStreamingToolParser, StreamingToolFilter, ToolCall,

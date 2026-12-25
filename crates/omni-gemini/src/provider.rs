@@ -4,7 +4,7 @@ use std::time::{Duration, Instant};
 
 static DIRECT_H2_COOLDOWN_UNTIL: AtomicU64 = AtomicU64::new(0);
 static GGRAPH_NUDGE_COOLDOWN_UNTIL: AtomicU64 = AtomicU64::new(0);
-const GGRAPH_NUDGE_COOLDOWN_SECS: u64 = 180;
+const GGRAPH_NUDGE_COOLDOWN_SECS: u64 = 1800;
 
 use futures_util::StreamExt;
 use reqwest::Client;
@@ -162,6 +162,84 @@ pub struct GeminiOfficialConfig {
 
 pub type CookiePersistHook = Arc<dyn Fn(&str, &str) + Send + Sync>;
 
+#[derive(Debug, Clone)]
+pub struct WebChannelPolicy {
+    pub oxygen_first_chat: bool,
+    pub disable_consumer_memory: bool,
+    pub interface_locale: String,
+    pub coding_gem_id: Option<String>,
+    pub disable_builtin_tools: bool,
+}
+
+impl Default for WebChannelPolicy {
+    fn default() -> Self {
+        Self {
+            oxygen_first_chat: true,
+            disable_consumer_memory: true,
+            interface_locale: "en".to_owned(),
+            coding_gem_id: None,
+            disable_builtin_tools: false,
+        }
+    }
+}
+
+/// Builds the ordered WebChannel transport attempts `(thinking_level, think_num, feature_mode)`
+/// without silently downgrading explicit High/Medium thinking levels to Low (`STANDARD`).
+pub(crate) fn build_webchannel_attempts(
+    task_mode: bool,
+    is_mcp_or_confirm: bool,
+    initial_wc_thinking: &str,
+    think_num: i64,
+    ggraph_on_cooldown: bool,
+    policy: &WebChannelPolicy,
+) -> Vec<(String, i64, Option<String>)> {
+    if task_mode {
+        // Gemini Web Task Mode (`MODE_PICKER_HOST_REMY`) enforces `THINKING_LEVEL_STANDARD` server-side.
+        return vec![(
+            "THINKING_LEVEL_STANDARD".to_owned(),
+            1,
+            Some("FEATURE_MODE_REMY".to_owned()),
+        )];
+    }
+    if is_mcp_or_confirm {
+        return vec![(initial_wc_thinking.to_owned(), think_num, None)];
+    }
+    let has_ggraph_only_feature = policy
+        .coding_gem_id
+        .as_deref()
+        .is_some_and(|s| !s.trim().is_empty())
+        || policy.disable_builtin_tools;
+    if has_ggraph_only_feature {
+        return vec![
+            (initial_wc_thinking.to_owned(), think_num, None),
+            (
+                initial_wc_thinking.to_owned(),
+                think_num,
+                Some("FEATURE_MODE_REMY".to_owned()),
+            ),
+        ];
+    }
+    if policy.oxygen_first_chat || ggraph_on_cooldown {
+        vec![
+            (
+                initial_wc_thinking.to_owned(),
+                think_num,
+                Some("FEATURE_MODE_REMY".to_owned()),
+            ),
+            (initial_wc_thinking.to_owned(), think_num, None),
+        ]
+    } else {
+        vec![
+            (initial_wc_thinking.to_owned(), think_num, None),
+            (
+                initial_wc_thinking.to_owned(),
+                think_num,
+                Some("FEATURE_MODE_REMY".to_owned()),
+            ),
+        ]
+    }
+}
+
 pub struct GeminiWebClient {
     client: Client,
     pub pool: Arc<AccountPool>,
@@ -169,6 +247,7 @@ pub struct GeminiWebClient {
     pub chat_sub_sig: RwLock<String>,
     pub last_telemetry: RwLock<Option<ResolvedTelemetry>>,
     pub routing: RwLock<(RoutingStrategy, Option<String>)>,
+    pub webchannel_policy: RwLock<WebChannelPolicy>,
     pub usage_hook: RwLock<Option<UsageEventHook>>,
     pub cdp_renewer: RwLock<Option<Arc<CdpRenewalManager>>>,
     pub cookie_persist_hook: RwLock<Option<CookiePersistHook>>,
@@ -225,6 +304,7 @@ impl GeminiWebClient {
             chat_sub_sig: RwLock::new(DEFAULT_CHAT_SUB_SIG.to_owned()),
             last_telemetry: RwLock::new(None),
             routing: RwLock::new((RoutingStrategy::PriorityFailover, None)),
+            webchannel_policy: RwLock::new(WebChannelPolicy::default()),
             usage_hook: RwLock::new(None),
             cdp_renewer: RwLock::new(None),
             cookie_persist_hook: RwLock::new(None),
@@ -250,6 +330,19 @@ impl GeminiWebClient {
             .read()
             .map(|g| g.clone())
             .unwrap_or((RoutingStrategy::PriorityFailover, None))
+    }
+
+    pub fn set_webchannel_policy(&self, policy: WebChannelPolicy) {
+        if let Ok(mut g) = self.webchannel_policy.write() {
+            *g = policy;
+        }
+    }
+
+    pub fn get_webchannel_policy(&self) -> WebChannelPolicy {
+        self.webchannel_policy
+            .read()
+            .map(|g| g.clone())
+            .unwrap_or_default()
     }
 
     pub fn set_usage_hook(&self, hook: UsageEventHook) {
@@ -610,6 +703,7 @@ impl GeminiWebClient {
             }
         };
 
+        let wc_policy = self.get_webchannel_policy();
         tokio::spawn(async move {
             let mut excluded_ids: Vec<String> = Vec::new();
             let mut cdp_renewed_ids: Vec<String> = Vec::new();
@@ -807,6 +901,7 @@ impl GeminiWebClient {
                         gemini_bl: Some(bl.clone()),
                         mode_variant_id: active_resolved.mode_variant_id.clone(),
                         routing_variant_id: active_resolved.routing_variant_id.clone(),
+                        locale: Some(wc_policy.interface_locale.clone()),
                     };
                     let jspb_header = bard_meta.encode_525001261_jspb();
 
@@ -838,96 +933,20 @@ impl GeminiWebClient {
                             req.mcp_connector_name.is_some() || req.is_confirmation_response;
                         let ggraph_on_cooldown =
                             unix_now_secs() < GGRAPH_NUDGE_COOLDOWN_UNTIL.load(Ordering::Relaxed);
-                        // Each attempt is `(thinking_level_name, think_num, feature_mode_override)`.
-                        // On non-task chat, Google's GGRAPH backend can return `containsFallbackForSignedInNudge`
-                        // / canned refusal while OXYGEN (`FEATURE_MODE_REMY`) succeeds cleanly with the exact
-                        // requested model & thinking level (Auto, Helium, Neon Low/Medium/High).
-                        // We adaptively failover GGRAPH -> OXYGEN and keep a 180s cooldown so subsequent
-                        // non-task turns stay fast without paying a failed GGRAPH round-trip every turn.
-                        let mut wc_attempts: Vec<(String, i64, Option<String>)> = Vec::new();
-                        if active_resolved.task_mode {
-                            wc_attempts.push((
-                                initial_wc_thinking.clone(),
-                                active_resolved.think_mode,
-                                Some("FEATURE_MODE_REMY".to_owned()),
-                            ));
-                        } else if is_mcp_or_confirm {
-                            wc_attempts.push((
-                                initial_wc_thinking.clone(),
-                                active_resolved.think_mode,
-                                None,
-                            ));
-                        } else if ggraph_on_cooldown {
-                            wc_attempts.push((
-                                initial_wc_thinking.clone(),
-                                active_resolved.think_mode,
-                                Some("FEATURE_MODE_REMY".to_owned()),
-                            ));
-                            wc_attempts.push((
-                                initial_wc_thinking.clone(),
-                                active_resolved.think_mode,
-                                None,
-                            ));
-                        } else {
-                            wc_attempts.push((
-                                initial_wc_thinking.clone(),
-                                active_resolved.think_mode,
-                                None,
-                            ));
-                            wc_attempts.push((
-                                initial_wc_thinking.clone(),
-                                active_resolved.think_mode,
-                                Some("FEATURE_MODE_REMY".to_owned()),
-                            ));
-                        }
-                        // Secondary thinking-level fallback only if Google rejects the requested level itself.
-                        let fallback_fm = if active_resolved.task_mode || !is_mcp_or_confirm {
-                            Some("FEATURE_MODE_REMY".to_owned())
-                        } else {
-                            None
-                        };
-                        if active_resolved.name == "gemini-4-neon" && !active_resolved.task_mode {
-                            match initial_wc_thinking.as_str() {
-                                "THINKING_LEVEL_STANDARD" => {
-                                    wc_attempts.push((
-                                        "THINKING_LEVEL_MEDIUM".to_owned(),
-                                        4,
-                                        fallback_fm,
-                                    ));
-                                }
-                                "THINKING_LEVEL_MEDIUM" => {
-                                    wc_attempts.push((
-                                        "THINKING_LEVEL_STANDARD".to_owned(),
-                                        1,
-                                        fallback_fm,
-                                    ));
-                                }
-                                _ => {
-                                    wc_attempts.push((
-                                        "THINKING_LEVEL_MEDIUM".to_owned(),
-                                        4,
-                                        fallback_fm.clone(),
-                                    ));
-                                    wc_attempts.push((
-                                        "THINKING_LEVEL_STANDARD".to_owned(),
-                                        1,
-                                        fallback_fm,
-                                    ));
-                                }
-                            }
-                        } else if active_resolved.name == "gemini-helium"
-                            && !active_resolved.task_mode
-                            && initial_wc_thinking != "THINKING_LEVEL_STANDARD"
-                        {
-                            wc_attempts.push((
-                                "THINKING_LEVEL_STANDARD".to_owned(),
-                                1,
-                                fallback_fm,
-                            ));
-                        }
+                        let wc_attempts = build_webchannel_attempts(
+                            active_resolved.task_mode,
+                            is_mcp_or_confirm,
+                            &initial_wc_thinking,
+                            active_resolved.think_mode,
+                            ggraph_on_cooldown,
+                            &wc_policy,
+                        );
                         let wc_attempts_has_oxygen_fallback = !active_resolved.task_mode
                             && !is_mcp_or_confirm
                             && wc_attempts.iter().any(|(_, _, fm)| fm.is_some());
+                        let is_auto_model = active_resolved.name == "gemini-auto"
+                            || active_resolved.mode_category_name == "MODE_CATEGORY_AUTO"
+                            || active_resolved.mode_category_name == "MODE_CATEGORY_FLASH_LITE";
                         for (wc_thinking_level, wc_think_num, wc_feature_mode) in wc_attempts {
                             let attempt_start = Instant::now();
                             let is_ggraph_with_oxygen_fallback =
@@ -944,6 +963,18 @@ impl GeminiWebClient {
                                 mode_id: active_resolved.bard_mode_id.clone(),
                                 mode_category: active_resolved.mode_category_name.clone(),
                                 thinking_level: wc_thinking_level,
+                                mode_variant_id: active_resolved.mode_variant_id.clone(),
+                                routing_variant_id: active_resolved.routing_variant_id.clone(),
+                                interface_locale: wc_policy.interface_locale.clone(),
+                                disable_consumer_memory: wc_policy.disable_consumer_memory,
+                                smart_model_selection: is_auto_model,
+                                coding_gem_id: if wc_feature_mode.is_none() {
+                                    wc_policy.coding_gem_id.clone()
+                                } else {
+                                    None
+                                },
+                                disable_builtin_tools: wc_feature_mode.is_none()
+                                    && wc_policy.disable_builtin_tools,
                                 temporary_chat: req.temporary_chats,
                                 conversation_id: req.cursor.as_ref().map(|c| c.conversation_id.clone()),
                                 parent_request_id: req.cursor.as_ref().map(|c| c.response_id.clone()),
@@ -1210,7 +1241,10 @@ impl GeminiWebClient {
                                                                 &usage_hook,
                                                                 Some(acc),
                                                                 &active_resolved.name,
-                                                                thinking_label.clone(),
+                                                                wc_parser
+                                                                    .resolved_thinking_level
+                                                                    .clone()
+                                                                    .or_else(|| thinking_label.clone()),
                                                                 200,
                                                                 ms,
                                                                 chars_in,
@@ -1788,6 +1822,7 @@ impl GeminiWebClient {
                     gemini_bl: Some(bl.clone()),
                     mode_variant_id: active_resolved.mode_variant_id.clone(),
                     routing_variant_id: active_resolved.routing_variant_id.clone(),
+                    locale: None,
                 }
                 .encode_525001261_jspb();
 
@@ -2342,6 +2377,7 @@ impl GeminiWebClient {
                     gemini_bl: Some(bl.clone()),
                     mode_variant_id: active_resolved.mode_variant_id.clone(),
                     routing_variant_id: active_resolved.routing_variant_id.clone(),
+                    locale: None,
                 }
                 .encode_525001261_jspb();
 
@@ -3324,5 +3360,72 @@ mod tests {
             no_output_cap,
         );
         assert_eq!(d_streaming, after_170s + no_progress);
+    }
+
+    #[test]
+    fn test_oxygen_first_attempt_order_and_no_silent_thinking_downgrade() {
+        let policy = WebChannelPolicy::default();
+        assert!(policy.oxygen_first_chat);
+        assert!(policy.disable_consumer_memory);
+        assert_eq!(policy.interface_locale, "en");
+
+        // 1. Chat Mode Neon High: OXYGEN first, GGRAPH fallback, BOTH strictly at EXTENDED (no silent downgrade to STANDARD)
+        let attempts = build_webchannel_attempts(
+            false,
+            false,
+            "THINKING_LEVEL_EXTENDED",
+            2,
+            false,
+            &policy,
+        );
+        assert_eq!(attempts.len(), 2);
+        assert_eq!(
+            attempts[0],
+            (
+                "THINKING_LEVEL_EXTENDED".to_owned(),
+                2,
+                Some("FEATURE_MODE_REMY".to_owned())
+            )
+        );
+        assert_eq!(attempts[1], ("THINKING_LEVEL_EXTENDED".to_owned(), 2, None));
+        assert!(
+            attempts.iter().all(|(lvl, _, _)| lvl == "THINKING_LEVEL_EXTENDED"),
+            "must never silently downgrade High thinking to Low"
+        );
+
+        // 2. Task Mode (`*-task`): respects Gemini Web server lock to THINKING_LEVEL_STANDARD
+        let task_attempts = build_webchannel_attempts(
+            true,
+            false,
+            "THINKING_LEVEL_EXTENDED",
+            2,
+            false,
+            &policy,
+        );
+        assert_eq!(
+            task_attempts,
+            vec![(
+                "THINKING_LEVEL_STANDARD".to_owned(),
+                1,
+                Some("FEATURE_MODE_REMY".to_owned())
+            )]
+        );
+
+        // 3. Coding Gem (`botId`) routes GGRAPH first (since botId requires GGRAPH), OXYGEN fallback, preserving EXTENDED
+        let gem_policy = WebChannelPolicy {
+            coding_gem_id: Some("gem_coding_123".to_owned()),
+            ..policy
+        };
+        let gem_attempts = build_webchannel_attempts(
+            false,
+            false,
+            "THINKING_LEVEL_EXTENDED",
+            2,
+            false,
+            &gem_policy,
+        );
+        assert_eq!(gem_attempts[0].2, None);
+        assert_eq!(gem_attempts[1].2.as_deref(), Some("FEATURE_MODE_REMY"));
+        assert!(gem_attempts.iter().all(|(lvl, _, _)| lvl == "THINKING_LEVEL_EXTENDED"));
     }
 }

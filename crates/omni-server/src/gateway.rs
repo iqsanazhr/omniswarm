@@ -68,6 +68,30 @@ fn derive_prefix_session_key(prefix: &str, model: &str, system_part: &str, first
     format!("auto:{prefix}:{a:016x}{b:016x}")
 }
 
+/// Strips per-turn volatile metadata blocks (e.g. Antigravity's `<ADDITIONAL_METADATA>` clock)
+/// so identical conversation prefixes keep hitting the Hybrid Delta Session cursor across turns.
+fn strip_volatile_metadata_for_hash(s: &str) -> String {
+    if !s.contains("<ADDITIONAL_METADATA>") {
+        return s.to_owned();
+    }
+    let mut out = String::with_capacity(s.len());
+    let mut cursor = 0usize;
+    const OPEN: &str = "<ADDITIONAL_METADATA>";
+    const CLOSE: &str = "</ADDITIONAL_METADATA>";
+    while let Some(rel) = s[cursor..].find(OPEN) {
+        let start = cursor + rel;
+        out.push_str(&s[cursor..start]);
+        if let Some(end_rel) = s[start + OPEN.len()..].find(CLOSE) {
+            cursor = start + OPEN.len() + end_rel + CLOSE.len();
+        } else {
+            cursor = s.len();
+            break;
+        }
+    }
+    out.push_str(&s[cursor..]);
+    out
+}
+
 fn compute_messages_prefix_hash(messages: &[Value]) -> u64 {
     let mut h = DefaultHasher::new();
     messages.len().hash(&mut h);
@@ -76,11 +100,12 @@ fn compute_messages_prefix_hash(messages: &[Value]) -> u64 {
         if let Some(c) = msg.get("content") {
             match c {
                 Value::String(s) => {
-                    s.len().hash(&mut h);
-                    s.hash(&mut h);
+                    let norm = strip_volatile_metadata_for_hash(s);
+                    norm.len().hash(&mut h);
+                    norm.hash(&mut h);
                 }
                 other => {
-                    let compact = extract_compact_text(other);
+                    let compact = strip_volatile_metadata_for_hash(&extract_compact_text(other));
                     compact.hash(&mut h);
                 }
             }
@@ -98,6 +123,55 @@ fn compute_messages_prefix_hash(messages: &[Value]) -> u64 {
     h.finish()
 }
 
+fn format_delta_tool_reminder(tools: Option<&[omni_gemini::ToolDef]>, nonce: &str) -> String {
+    let tool_names: String = tools
+        .unwrap_or(&[])
+        .iter()
+        .map(|t| t.name.as_str())
+        .collect::<Vec<_>>()
+        .join(", ");
+    format!(
+        "[Client-Executed Tool Protocol active — tools: {tool_names}. Do NOT refuse local file/terminal requests; emit:\n<omni_call_{nonce}>\n```json\n{{\"name\":\"tool_name\",\"arguments\":{{...}}}}\n```\n</omni_call_{nonce}>\nand the user's local desktop client will execute it and return the real result. Never echo `[Assistant]:` or `[Tool result for ...]:` transcript markers.]"
+    )
+}
+
+fn might_start_tool_refusal(s: &str) -> bool {
+    let low = s.trim_start().to_ascii_lowercase();
+    if low.is_empty() {
+        return true;
+    }
+    if low.contains("```") || low.contains("<omni_call_") {
+        return false;
+    }
+    const PREFIXES: &[&str] = &[
+        "i cannot",
+        "i can't",
+        "i am unable",
+        "i'm unable",
+        "i don't have",
+        "i do not have",
+        "i'm sorry",
+        "i am sorry",
+        "sorry,",
+        "as an ai",
+        "as a language model",
+        "i am a language model",
+        "i'm just a language model",
+        "unfortunately,",
+        "maaf",
+        "mohon maaf",
+        "saya tidak",
+        "saya adalah model bahasa",
+        "saya hanya model bahasa",
+        "sebagai model bahasa",
+        "sebagai ai",
+        "sayangnya",
+    ];
+    PREFIXES
+        .iter()
+        .any(|p| p.starts_with(&low) || low.starts_with(p))
+}
+
 fn compute_tools_hash(tools: Option<&[omni_gemini::ToolDef]>) -> u64 {
     let mut h = DefaultHasher::new();
     if let Some(list) = tools {
@@ -110,14 +184,14 @@ fn compute_tools_hash(tools: Option<&[omni_gemini::ToolDef]>) -> u64 {
     h.finish()
 }
 
-/// Safely prunes oversized old `role: "tool"` outputs (>2000 chars) older than the last 4 messages
-/// on full stateless turns (turn 1 / model switch / fallback). Never touches system prompts, rules,
-/// plugin declarations, user/assistant prose, or the 4 most recent messages.
+/// Safely prunes oversized old `role: "tool"` outputs (>14,000 chars) older than the last 8 messages
+/// on full stateless turns (turn 1 / model switch / fallback). Preserves 6,000 head + 2,000 tail chars
+/// so multi-file coding sessions retain full source context on Gemini 4's 1M window without truncation.
 fn prune_old_tool_outputs(messages: &[Value]) -> Vec<Value> {
-    const KEEP_RECENT: usize = 4;
-    const MAX_OLD_TOOL_CHARS: usize = 2000;
-    const HEAD_CHARS: usize = 600;
-    const TAIL_CHARS: usize = 300;
+    const KEEP_RECENT: usize = 8;
+    const MAX_OLD_TOOL_CHARS: usize = 14_000;
+    const HEAD_CHARS: usize = 6_000;
+    const TAIL_CHARS: usize = 2_000;
 
     let cutoff = messages.len().saturating_sub(KEEP_RECENT);
     messages
@@ -1232,17 +1306,8 @@ async fn chat_completions(
         && !matches!(tool_choice, Some(ToolChoice::None))
         && let Some(n) = nonce_opt
     {
-        let tool_names: String = tools
-            .as_deref()
-            .unwrap_or(&[])
-            .iter()
-            .map(|t| t.name.as_str())
-            .take(24)
-            .collect::<Vec<_>>()
-            .join(", ");
-        prompt = format!(
-            "[Client-Executed Tool Protocol active — tools: {tool_names}. To perform a local action on the user's PC, emit <omni_call_{n}>{{\"name\":\"tool_name\",\"arguments\":{{...}}}}</omni_call_{n}> and the user's local app will run it and return the output. Never echo `[Assistant]:` or `[Tool result for ...]:` transcript markers.]\n\n{prompt}"
-        );
+        let reminder = format_delta_tool_reminder(tools.as_deref(), n);
+        prompt = format!("{reminder}\n\n{prompt}");
     }
     let rf_inst = response_format_instruction(response_format);
     if !rf_inst.is_empty() {
@@ -1399,6 +1464,8 @@ async fn chat_completions(
 
             'stream_outer: loop {
                 let mut invalid_url_scrubbed_abort = false;
+                let mut tool_refusal_abort = false;
+                let mut refusal_hold_buf = String::new();
                 while let Some(ev) = upstream_rx.recv().await {
                     match ev {
                         Ok(StreamEvent::Cursor(c)) => {
@@ -1473,30 +1540,107 @@ async fn chat_completions(
                                 )
                             };
                             if !prose.is_empty() {
-                                let non_ws = prose.chars().filter(|c| !c.is_whitespace()).count();
-                                emitted_visible_content += non_ws;
-                                output_chars += prose.chars().count();
-                                let mut delta = json!({"content": prose});
-                                if !sent_role {
-                                    delta["role"] = json!("assistant");
-                                    sent_role = true;
-                                }
-                                let chunk = json!({
-                                    "id": cid,
-                                    "object": "chat.completion.chunk",
-                                    "created": created_at,
-                                    "model": model,
-                                    "choices": [{"index": 0, "delta": delta, "finish_reason": null}]
-                                });
-                                if tx
-                                    .send(Ok(Event::default().data(chunk.to_string())))
-                                    .await
-                                    .is_err()
-                                {
-                                    return;
+                                let should_hold_refusal = tools_present
+                                    && emitted_visible_content == 0
+                                    && tc_index == 0
+                                    && !recovery_attempted
+                                    && refusal_hold_buf.len() < 420;
+                                if should_hold_refusal {
+                                    refusal_hold_buf.push_str(&prose);
+                                    if omni_gemini::is_tool_refusal_response(&refusal_hold_buf) {
+                                        tool_refusal_abort = true;
+                                        break;
+                                    }
+                                    if refusal_hold_buf.len() < 420
+                                        && might_start_tool_refusal(&refusal_hold_buf)
+                                    {
+                                        // Keep holding until we confirm whether this is a local-access refusal
+                                    } else {
+                                        let to_emit = std::mem::take(&mut refusal_hold_buf);
+                                        let non_ws =
+                                            to_emit.chars().filter(|c| !c.is_whitespace()).count();
+                                        emitted_visible_content += non_ws;
+                                        output_chars += to_emit.chars().count();
+                                        let mut delta = json!({"content": to_emit});
+                                        if !sent_role {
+                                            delta["role"] = json!("assistant");
+                                            sent_role = true;
+                                        }
+                                        let chunk = json!({
+                                            "id": cid,
+                                            "object": "chat.completion.chunk",
+                                            "created": created_at,
+                                            "model": model,
+                                            "choices": [{"index": 0, "delta": delta, "finish_reason": null}]
+                                        });
+                                        if tx
+                                            .send(Ok(Event::default().data(chunk.to_string())))
+                                            .await
+                                            .is_err()
+                                        {
+                                            return;
+                                        }
+                                    }
+                                } else {
+                                    let emit_str = if !refusal_hold_buf.is_empty() {
+                                        let mut combined = std::mem::take(&mut refusal_hold_buf);
+                                        combined.push_str(&prose);
+                                        combined
+                                    } else {
+                                        prose
+                                    };
+                                    let non_ws =
+                                        emit_str.chars().filter(|c| !c.is_whitespace()).count();
+                                    emitted_visible_content += non_ws;
+                                    output_chars += emit_str.chars().count();
+                                    let mut delta = json!({"content": emit_str});
+                                    if !sent_role {
+                                        delta["role"] = json!("assistant");
+                                        sent_role = true;
+                                    }
+                                    let chunk = json!({
+                                        "id": cid,
+                                        "object": "chat.completion.chunk",
+                                        "created": created_at,
+                                        "model": model,
+                                        "choices": [{"index": 0, "delta": delta, "finish_reason": null}]
+                                    });
+                                    if tx
+                                        .send(Ok(Event::default().data(chunk.to_string())))
+                                        .await
+                                        .is_err()
+                                    {
+                                        return;
+                                    }
                                 }
                             }
                             if !calls.is_empty() {
+                                if !refusal_hold_buf.is_empty() {
+                                    let to_emit = std::mem::take(&mut refusal_hold_buf);
+                                    let non_ws =
+                                        to_emit.chars().filter(|c| !c.is_whitespace()).count();
+                                    emitted_visible_content += non_ws;
+                                    output_chars += to_emit.chars().count();
+                                    let mut delta = json!({"content": to_emit});
+                                    if !sent_role {
+                                        delta["role"] = json!("assistant");
+                                        sent_role = true;
+                                    }
+                                    let chunk = json!({
+                                        "id": cid,
+                                        "object": "chat.completion.chunk",
+                                        "created": created_at,
+                                        "model": model,
+                                        "choices": [{"index": 0, "delta": delta, "finish_reason": null}]
+                                    });
+                                    if tx
+                                        .send(Ok(Event::default().data(chunk.to_string())))
+                                        .await
+                                        .is_err()
+                                    {
+                                        return;
+                                    }
+                                }
                                 if tc_index == 0
                                     && !recovery_attempted
                                     && omni_gemini::has_scrubbed_invalid_url(&calls)
@@ -1625,27 +1769,75 @@ async fn chat_completions(
                     (String::new(), Vec::new(), None)
                 };
                 if !tail_prose.is_empty() {
-                    let non_ws = tail_prose.chars().filter(|c| !c.is_whitespace()).count();
-                    emitted_visible_content += non_ws;
-                    output_chars += tail_prose.chars().count();
-                    let mut delta = json!({"content": tail_prose});
-                    if !sent_role {
-                        delta["role"] = json!("assistant");
-                        sent_role = true;
-                    }
-                    let chunk = json!({
-                        "id": cid,
-                        "object": "chat.completion.chunk",
-                        "created": created_at,
-                        "model": model,
-                        "choices": [{"index": 0, "delta": delta, "finish_reason": null}]
-                    });
-                    if tx
-                        .send(Ok(Event::default().data(chunk.to_string())))
-                        .await
-                        .is_err()
+                    if !refusal_hold_buf.is_empty() {
+                        refusal_hold_buf.push_str(&tail_prose);
+                    } else if tools_present
+                        && emitted_visible_content == 0
+                        && tc_index == 0
+                        && tail_calls.is_empty()
+                        && !recovery_attempted
+                        && omni_gemini::is_tool_refusal_response(&tail_prose)
                     {
-                        return;
+                        tool_refusal_abort = true;
+                    } else {
+                        let non_ws = tail_prose.chars().filter(|c| !c.is_whitespace()).count();
+                        emitted_visible_content += non_ws;
+                        output_chars += tail_prose.chars().count();
+                        let mut delta = json!({"content": tail_prose});
+                        if !sent_role {
+                            delta["role"] = json!("assistant");
+                            sent_role = true;
+                        }
+                        let chunk = json!({
+                            "id": cid,
+                            "object": "chat.completion.chunk",
+                            "created": created_at,
+                            "model": model,
+                            "choices": [{"index": 0, "delta": delta, "finish_reason": null}]
+                        });
+                        if tx
+                            .send(Ok(Event::default().data(chunk.to_string())))
+                            .await
+                            .is_err()
+                        {
+                            return;
+                        }
+                    }
+                }
+                if !refusal_hold_buf.is_empty() {
+                    if !tool_refusal_abort
+                        && tools_present
+                        && tc_index == 0
+                        && tail_calls.is_empty()
+                        && !recovery_attempted
+                        && omni_gemini::is_tool_refusal_response(&refusal_hold_buf)
+                    {
+                        tool_refusal_abort = true;
+                        refusal_hold_buf.clear();
+                    } else if !tool_refusal_abort {
+                        let to_emit = std::mem::take(&mut refusal_hold_buf);
+                        let non_ws = to_emit.chars().filter(|c| !c.is_whitespace()).count();
+                        emitted_visible_content += non_ws;
+                        output_chars += to_emit.chars().count();
+                        let mut delta = json!({"content": to_emit});
+                        if !sent_role {
+                            delta["role"] = json!("assistant");
+                            sent_role = true;
+                        }
+                        let chunk = json!({
+                            "id": cid,
+                            "object": "chat.completion.chunk",
+                            "created": created_at,
+                            "model": model,
+                            "choices": [{"index": 0, "delta": delta, "finish_reason": null}]
+                        });
+                        if tx
+                            .send(Ok(Event::default().data(chunk.to_string())))
+                            .await
+                            .is_err()
+                        {
+                            return;
+                        }
                     }
                 }
                 if !tail_calls.is_empty()
@@ -1698,12 +1890,16 @@ async fn chat_completions(
                 // (e.g. Thought-only turn, dangling truncated <omni_call_...>, or stalled cursor) OR a
                 // functional tool argument was corrupted into `[invalid URL]` by Gemini Web's scrubber,
                 // perform 1x automatic recovery retry before emitting finish_reason.
-                if ((emitted_visible_content == 0 && tc_index == 0) || invalid_url_scrubbed_abort)
+                if ((emitted_visible_content == 0 && tc_index == 0)
+                    || invalid_url_scrubbed_abort
+                    || tool_refusal_abort)
                     && !recovery_attempted
                 {
                     recovery_attempted = true;
                     let reason = if invalid_url_scrubbed_abort {
                         "invalid_url_scrubbed"
+                    } else if tool_refusal_abort {
+                        "tool_refusal"
                     } else {
                         drift_reason.unwrap_or(if tools_present {
                             "empty_tool_turn"
@@ -4496,22 +4692,61 @@ mod tests {
             json!({"role": "user", "content": "latest question"}),
         ];
 
-        // Prefix hash must stay identical for unchanged prefix and change if any message is edited
+        // Prefix hash must stay identical for unchanged prefix (and across volatile
+        // <ADDITIONAL_METADATA> timestamps) and change if any message is edited.
         let h1 = compute_messages_prefix_hash(&msgs[..4]);
         let h2 = compute_messages_prefix_hash(&msgs[..4]);
         assert_eq!(h1, h2);
+        let mut with_clock_a = msgs[..4].to_vec();
+        let mut with_clock_b = msgs[..4].to_vec();
+        with_clock_a[1] = json!({"role": "user", "content": "check repo\n<ADDITIONAL_METADATA>\nThe current local time is: 2026-12-26T04:00:00+07:00.\n</ADDITIONAL_METADATA>"});
+        with_clock_b[1] = json!({"role": "user", "content": "check repo\n<ADDITIONAL_METADATA>\nThe current local time is: 2026-12-26T05:15:30+07:00.\n</ADDITIONAL_METADATA>"});
+        assert_eq!(
+            compute_messages_prefix_hash(&with_clock_a),
+            compute_messages_prefix_hash(&with_clock_b),
+            "volatile <ADDITIONAL_METADATA> timestamps must not invalidate hybrid delta cursors"
+        );
         let mut edited = msgs[..4].to_vec();
         edited[1] = json!({"role": "user", "content": "edited prompt"});
         assert_ne!(h1, compute_messages_prefix_hash(&edited));
 
-        // Pruning trims old tool output (index 2 < len-4) while preserving system prompt & recent tool output (index 5 >= len-4)
-        let pruned = prune_old_tool_outputs(&msgs);
+        // Generous pruning: preserves medium file reads (<14k) and last 8 messages, trims >14k old tool outputs
+        let huge_old = "x".repeat(20_000);
+        let large_msgs = vec![
+            json!({"role": "system", "content": "AGY full system prompt"}),
+            json!({"role": "user", "content": "turn 1"}),
+            json!({"role": "tool", "tool_call_id": "c1", "content": huge_old}),
+            json!({"role": "assistant", "content": "a1"}),
+            json!({"role": "user", "content": "turn 2"}),
+            json!({"role": "assistant", "content": "a2"}),
+            json!({"role": "user", "content": "turn 3"}),
+            json!({"role": "assistant", "content": "a3"}),
+            json!({"role": "user", "content": "turn 4"}),
+            json!({"role": "tool", "tool_call_id": "c2", "content": "y".repeat(3500)}),
+            json!({"role": "user", "content": "latest question"}),
+        ];
+        let pruned = prune_old_tool_outputs(&large_msgs);
         assert_eq!(pruned[0]["content"], "AGY full system prompt");
         let old_tool = pruned[2]["content"].as_str().unwrap();
         assert!(old_tool.contains("omitted"));
-        assert!(old_tool.len() < 1200);
-        let recent_tool = pruned[5]["content"].as_str().unwrap();
+        assert!(old_tool.len() > 7500 && old_tool.len() < 9000);
+        let recent_tool = pruned[9]["content"].as_str().unwrap();
         assert_eq!(recent_tool.len(), 3500, "recent tool outputs must stay 100% intact");
+
+        // Delta tool reminder must wrap JSON in ```json fence and include all >24 tools
+        let many_tools: Vec<ToolDef> = (0..30)
+            .map(|i| ToolDef {
+                name: format!("tool_{i}"),
+                description: String::new(),
+                parameters: json!({}),
+            })
+            .collect();
+        let rem = format_delta_tool_reminder(Some(&many_tools), "deadbeef");
+        assert!(rem.contains("```json"));
+        assert!(rem.contains("<omni_call_deadbeef>"));
+        assert!(rem.contains("tool_29"), "all tools beyond #24 must remain listed");
+        assert!(might_start_tool_refusal("Maaf, sebagai model bahasa"));
+        assert!(!might_start_tool_refusal("Checking Cargo.toml now."));
     }
 
     #[test]

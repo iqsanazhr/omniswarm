@@ -11,6 +11,7 @@ pub struct BardAppMetadata {
     pub gemini_bl: Option<String>,
     pub mode_variant_id: Option<String>,
     pub routing_variant_id: Option<String>,
+    pub locale: Option<String>,
 }
 
 fn push_varint(buf: &mut Vec<u8>, mut v: u64) {
@@ -52,7 +53,13 @@ impl BardAppMetadata {
         {
             push_pb_str(&mut buf, 5, mid.trim());
         }
-        push_pb_str(&mut buf, 7, "id");
+        let loc = self
+            .locale
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("en");
+        push_pb_str(&mut buf, 7, loc);
         push_pb_varint(&mut buf, 8, u64::from(self.is_temporary_chat));
 
         let mut caps = Vec::with_capacity(16);
@@ -157,6 +164,7 @@ mod tests {
             gemini_bl: Some("boq_test_bl".to_owned()),
             mode_variant_id: None,
             routing_variant_id: None,
+            locale: None,
         };
         let b64 = meta.encode_525001261_bin();
         let raw = B64.decode(&b64).expect("valid base64");

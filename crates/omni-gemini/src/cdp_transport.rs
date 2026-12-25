@@ -66,6 +66,13 @@ pub struct NativeWebChannelRequest {
     pub mode_id: Option<String>,
     pub mode_category: String,
     pub thinking_level: String,
+    pub mode_variant_id: Option<String>,
+    pub routing_variant_id: Option<String>,
+    pub interface_locale: String,
+    pub disable_consumer_memory: bool,
+    pub smart_model_selection: bool,
+    pub coding_gem_id: Option<String>,
+    pub disable_builtin_tools: bool,
     pub temporary_chat: bool,
     pub conversation_id: Option<String>,
     pub parent_request_id: Option<String>,
@@ -485,6 +492,13 @@ impl NativeBrowserEngine {
             "modeId": req.mode_id,
             "modeCategory": req.mode_category,
             "thinkingLevel": req.thinking_level,
+            "modeVariantId": req.mode_variant_id,
+            "routingVariantId": req.routing_variant_id,
+            "interfaceLocale": req.interface_locale,
+            "disableConsumerMemory": req.disable_consumer_memory,
+            "smartModelSelection": req.smart_model_selection,
+            "codingGemId": req.coding_gem_id,
+            "disableBuiltinTools": req.disable_builtin_tools,
             "temporaryChat": req.temporary_chat,
             "conversationId": req.conversation_id,
             "parentRequestId": req.parent_request_id,
@@ -1208,7 +1222,7 @@ async fn ensure_gemini_page_target(port: u16, auth_user: &str) -> Result<(String
 }
 
 const HELPER_BOOTSTRAP_JS: &str = r#"(() => {
-  if (window.__omniNativeHelperVersion === 9) return true;
+  if (window.__omniNativeHelperVersion === 10) return true;
   window.__omniControllers = window.__omniControllers || new Map();
   window.__omniAbort = (jobId) => {
     const ctrl = window.__omniControllers.get(jobId);
@@ -1413,16 +1427,18 @@ const HELPER_BOOTSTRAP_JS: &str = r#"(() => {
           }
         }
 
+        const effLocale = String(cfg.interfaceLocale || 'en').trim() || 'en';
+        const disableMem = Boolean(cfg.disableConsumerMemory);
         const reqObj = {
-          interfaceLocale: { languageCode: 'id' },
+          interfaceLocale: { languageCode: effLocale },
           enableTokenStreaming: true,
-          disableQuiz: false,
+          disableQuiz: true,
           clientCapabilities: caps,
           requestedModeCategory: effModeCat,
           requestedThinkingLevel: effThinking,
-          smartModelSelectionEnabled: true,
-          memoryOptions: { retrievalMode: 'RETRIEVAL_MODE_ENABLED' },
-          isPersonalContextDisabled: false,
+          smartModelSelectionEnabled: Boolean(cfg.smartModelSelection),
+          memoryOptions: { retrievalMode: disableMem ? 'RETRIEVAL_MODE_DISABLED' : 'RETRIEVAL_MODE_ENABLED' },
+          isPersonalContextDisabled: disableMem,
           clientTheme: 'CLIENT_THEME_LIGHT',
           uiProperties: { darkModeEnabled: false },
           query: { text: '', isZeroStatePrompt: false },
@@ -1431,6 +1447,10 @@ const HELPER_BOOTSTRAP_JS: &str = r#"(() => {
         };
         if (cfg.temporaryChat) reqObj.isTemporaryChat = true;
         if (cfg.modeId && !omitModeIdForMcp) reqObj.requestedModeId = cfg.modeId;
+        if (cfg.modeVariantId) reqObj.requestedModeVariantId = cfg.modeVariantId;
+        if (cfg.routingVariantId) reqObj.requestedRoutingVariantId = cfg.routingVariantId;
+        if (cfg.codingGemId && !cfg.taskMode) reqObj.botId = String(cfg.codingGemId).trim();
+        if (cfg.disableBuiltinTools && !cfg.taskMode && !cfg.mcpConnectorName) reqObj.disableTools = true;
         if (effFeatureMode) reqObj.userSelectedFeatureMode = effFeatureMode;
         if (cfg.taskMode) {
           reqObj.isAgentChat = true;
@@ -1446,27 +1466,46 @@ const HELPER_BOOTSTRAP_JS: &str = r#"(() => {
           reqPrompt.toolMentions = [{ toolName: mcpMention.toolName, appName: mcpMention.appName }];
         }
 
-        // Sequential BotGuard attestation when native botguardBridge is available (Islands UI)
+        // Parallel BotGuard attestation + Bidi session metadata to cut pre-flight latency
         let bgSeed = null;
         let bgPrompt = null;
-        if (bbx.botguardBridge && typeof bbx.botguardBridge.attestTurn === 'function') {
-          try {
-            bgSeed = await bbx.botguardBridge.attestTurn({
-              queryText: '',
-              conversationId: cfg.conversationId || '',
-              parentRequestId: cfg.parentRequestId || '',
-              parentResponseId: cfg.parentResponseId || ''
-            });
-            if (ctrl.signal.aborted) return;
-            bgPrompt = await bbx.botguardBridge.attestTurn({
-              queryText: promptText,
-              conversationId: cfg.conversationId || '',
-              parentRequestId: cfg.parentRequestId || '',
-              parentResponseId: cfg.parentResponseId || ''
-            });
-            if (ctrl.signal.aborted) return;
-          } catch {}
-        }
+        let bridgeMeta = null;
+        const attestTask = (bbx.botguardBridge && typeof bbx.botguardBridge.attestTurn === 'function')
+          ? Promise.all([
+              bbx.botguardBridge.attestTurn({
+                queryText: '',
+                conversationId: cfg.conversationId || '',
+                parentRequestId: cfg.parentRequestId || '',
+                parentResponseId: cfg.parentResponseId || ''
+              }).catch(() => null),
+              bbx.botguardBridge.attestTurn({
+                queryText: promptText,
+                conversationId: cfg.conversationId || '',
+                parentRequestId: cfg.parentRequestId || '',
+                parentResponseId: cfg.parentResponseId || ''
+              }).catch(() => null)
+            ])
+          : Promise.resolve([null, null]);
+        const metaTask = (bbx.googleApiBridge && typeof bbx.googleApiBridge.getBardBidiSessionMetadata === 'function')
+          ? (() => {
+              const metaReq = {
+                modeCategory: effModeCat,
+                thinkingLevel: effThinking,
+                isTemporaryChat: Boolean(cfg.temporaryChat),
+                clientTurnId: turnId,
+                userSelectedFeatureMode: effFeatureMode || 'FEATURE_MODE_UNSPECIFIED'
+              };
+              if (cfg.modeId && !omitModeIdForMcp) metaReq.modeId = cfg.modeId;
+              if (cfg.modeVariantId) metaReq.modeVariantId = cfg.modeVariantId;
+              if (cfg.routingVariantId) metaReq.routingVariantId = cfg.routingVariantId;
+              return Promise.resolve(bbx.googleApiBridge.getBardBidiSessionMetadata(metaReq)).catch(() => null);
+            })()
+          : Promise.resolve(null);
+        const [attestPair, resolvedMeta] = await Promise.all([attestTask, metaTask]);
+        if (ctrl.signal.aborted) return;
+        bgSeed = attestPair && attestPair[0] ? attestPair[0] : null;
+        bgPrompt = attestPair && attestPair[1] ? attestPair[1] : null;
+        bridgeMeta = resolvedMeta || null;
 
         const reqTemplate = Object.assign(
           {},
@@ -1480,25 +1519,8 @@ const HELPER_BOOTSTRAP_JS: &str = r#"(() => {
           reqPrompt.botguardSalt = bgPrompt.botguardSalt;
         }
 
-        // Query live Bard Bidi metadata headers when googleApiBridge is available
-        let bridgeMeta = null;
-        if (bbx.googleApiBridge && typeof bbx.googleApiBridge.getBardBidiSessionMetadata === 'function') {
-          try {
-            const metaReq = {
-              modeCategory: effModeCat,
-              thinkingLevel: effThinking,
-              isTemporaryChat: Boolean(cfg.temporaryChat),
-              clientTurnId: turnId,
-              userSelectedFeatureMode: effFeatureMode || 'FEATURE_MODE_UNSPECIFIED'
-            };
-            if (cfg.modeId && !omitModeIdForMcp) metaReq.modeId = cfg.modeId;
-            bridgeMeta = await bbx.googleApiBridge.getBardBidiSessionMetadata(metaReq);
-            if (ctrl.signal.aborted) return;
-          } catch {}
-        }
-
         const clientMeta = Object.assign(
-          { locale: 'id', requestSource: 1, turnId },
+          { locale: effLocale, requestSource: 1, turnId },
           bridgeMeta && bridgeMeta.clientMetadata ? bridgeMeta.clientMetadata : {}
         );
         if (cfg.modeId && !omitModeIdForMcp && !clientMeta.modeId) {
@@ -1740,7 +1762,7 @@ const HELPER_BOOTSTRAP_JS: &str = r#"(() => {
     return true;
   };
   window.__omniNativeHelperInstalled = true;
-  window.__omniNativeHelperVersion = 9;
+  window.__omniNativeHelperVersion = 10;
   return true;
 })()"#;
 
@@ -1952,7 +1974,7 @@ async fn spawn_page_ws_worker(
                         Some(PageCmd::DispatchWebChannel { job_id, cfg_json, tx }) => {
                             pending_jobs.insert(job_id.clone(), tx);
                             let call_expr = format!(
-                                "(() => {{ if (window.__omniNativeHelperVersion !== 9 || typeof window.__omniWebChannelFetch !== 'function') {{ {HELPER_BOOTSTRAP_JS}; }} return window.__omniWebChannelFetch({}, {}); }})()",
+                                "(() => {{ if (window.__omniNativeHelperVersion !== 10 || typeof window.__omniWebChannelFetch !== 'function') {{ {HELPER_BOOTSTRAP_JS}; }} return window.__omniWebChannelFetch({}, {}); }})()",
                                 serde_json::to_string(&job_id).unwrap_or_else(|_| "\"\"".to_owned()),
                                 cfg_json,
                             );

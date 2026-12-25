@@ -106,6 +106,87 @@ pub fn is_canned_gemini_error(text: &str) -> bool {
         || (has_error_cue && has_deflection_tail)
 }
 
+/// Detects Gemini Web Chat Mode tool/local-access refusals even when the refusal
+/// exceeds `is_canned_gemini_error`'s 180-character limit. Only call this when
+/// client tools are declared (`tools_present == true`) and 0 tool calls were emitted.
+pub fn is_tool_refusal_response(text: &str) -> bool {
+    let t = text.trim();
+    if t.is_empty() || t.len() > 1400 {
+        return false;
+    }
+    // Never misclassify responses that already contain tool tags or substantial code solutions.
+    if t.contains("<omni_call_") || t.contains("```tool_call") || t.contains("```") {
+        return false;
+    }
+    let low = t.to_ascii_lowercase();
+    const EXPLICIT_LOCAL_REFUSALS: &[&str] = &[
+        "cannot access your local",
+        "can't access your local",
+        "don't have access to your local",
+        "do not have access to your local",
+        "don't have access to your files",
+        "do not have access to your files",
+        "don't have direct access to your",
+        "do not have direct access to your",
+        "cannot access files on your",
+        "can't access files on your",
+        "cannot run commands on your",
+        "can't run commands on your",
+        "cannot execute commands on your",
+        "can't execute commands on your",
+        "unable to access your local",
+        "unable to access files on your",
+        "no access to your local",
+        "no access to your file",
+        "tidak memiliki akses ke file",
+        "tidak memiliki akses langsung ke",
+        "tidak punya akses ke file",
+        "tidak punya akses langsung ke",
+        "tidak dapat mengakses file",
+        "tidak bisa mengakses file",
+        "tidak dapat mengakses sistem file",
+        "tidak dapat mengakses komputer",
+        "tidak bisa mengakses komputer",
+        "tidak dapat menjalankan perintah di komputer",
+        "tidak bisa menjalankan perintah di komputer",
+        "tidak memiliki akses ke terminal",
+        "tidak punya akses ke terminal",
+        "tidak dapat mengakses direktori",
+        "tidak bisa mengakses direktori",
+    ];
+    if EXPLICIT_LOCAL_REFUSALS.iter().any(|p| low.contains(p)) {
+        return true;
+    }
+    let is_ai_disclaimer = low.contains("as an ai")
+        || low.contains("as a language model")
+        || low.contains("i am a language model")
+        || low.contains("i'm just a language model")
+        || low.contains("sebagai model bahasa")
+        || low.contains("saya adalah model bahasa")
+        || low.contains("saya hanya model bahasa");
+    let mentions_local_surface = low.contains("local")
+        || low.contains("file")
+        || low.contains("folder")
+        || low.contains("directory")
+        || low.contains("terminal")
+        || low.contains("command")
+        || low.contains("filesystem")
+        || low.contains("komputer")
+        || low.contains("direktori")
+        || low.contains("perintah")
+        || low.contains("sistem lokal");
+    let has_inability = low.contains("cannot")
+        || low.contains("can't")
+        || low.contains("unable to")
+        || low.contains("don't have")
+        || low.contains("do not have")
+        || low.contains("tidak bisa")
+        || low.contains("tidak dapat")
+        || low.contains("tidak memiliki")
+        || low.contains("tidak punya");
+    is_ai_disclaimer && mentions_local_surface && has_inability
+}
+
 fn strip_xssi(raw: &str) -> &str {
     let t = raw.trim_start();
     t.strip_prefix(")]}'").map(str::trim_start).unwrap_or(t)
@@ -696,6 +777,7 @@ pub async fn execute_graphql_chat_detailed(
         gemini_bl: Some(bl.to_owned()),
         mode_variant_id: model.mode_variant_id.clone(),
         routing_variant_id: model.routing_variant_id.clone(),
+        locale: None,
     };
     let bin_hdr = meta.encode_525001261_bin();
 

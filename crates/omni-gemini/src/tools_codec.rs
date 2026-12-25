@@ -154,35 +154,44 @@ pub fn generate_tool_nonce() -> String {
     Uuid::new_v4().simple().to_string()[..8].to_owned()
 }
 
-fn compact_type_str(schema: &serde_json::Value) -> String {
+fn compact_type_str_depth(schema: &serde_json::Value, depth: usize) -> String {
     if let Some(en) = schema.get("enum").and_then(|v| v.as_array())
         && !en.is_empty()
     {
         let vals: Vec<String> = en
             .iter()
-            .take(8)
+            .take(20)
             .map(|v| match v {
                 serde_json::Value::String(s) => s.clone(),
                 other => other.to_string(),
             })
             .collect();
-        let more = if en.len() > 8 { "|..." } else { "" };
+        let more = if en.len() > 20 { "|..." } else { "" };
         return format!("enum[{}{more}]", vals.join("|"));
     }
     if let Some(t) = schema.get("type").and_then(|v| v.as_str()) {
         if t == "array"
             && let Some(items) = schema.get("items")
         {
-            return format!("{}[]", compact_type_str(items));
+            return format!("{}[]", compact_type_str_depth(items, depth + 1));
         }
         if t == "object"
+            && depth < 3
             && let Some(props) = schema.get("properties").and_then(|v| v.as_object())
             && !props.is_empty()
-            && props.len() <= 6
+            && props.len() <= 20
         {
+            let req_sub: std::collections::HashSet<&str> = schema
+                .get("required")
+                .and_then(|v| v.as_array())
+                .map(|arr| arr.iter().filter_map(|v| v.as_str()).collect())
+                .unwrap_or_default();
             let keys: Vec<String> = props
                 .iter()
-                .map(|(k, v)| format!("{k}:{}", compact_type_str(v)))
+                .map(|(k, v)| {
+                    let r = if req_sub.contains(k.as_str()) { "*" } else { "" };
+                    format!("{k}{r}:{}", compact_type_str_depth(v, depth + 1))
+                })
                 .collect();
             return format!("{{{}}}", keys.join(","));
         }
@@ -201,8 +210,8 @@ fn compact_type_str(schema: &serde_json::Value) -> String {
         .and_then(|v| v.as_array())
     {
         let mut ts: Vec<String> = Vec::new();
-        for branch in any_of.iter().take(3) {
-            let s = compact_type_str(branch);
+        for branch in any_of.iter().take(4) {
+            let s = compact_type_str_depth(branch, depth + 1);
             if s != "null" && !ts.contains(&s) {
                 ts.push(s);
             }
@@ -214,8 +223,23 @@ fn compact_type_str(schema: &serde_json::Value) -> String {
     "any".to_owned()
 }
 
-/// Lossless compact signature format for tool catalogs: ~5x smaller than raw JSON Schema
-/// while preserving 100% of tool names, parameter names, types, enums, required flags, and descriptions.
+fn compact_type_str(schema: &serde_json::Value) -> String {
+    compact_type_str_depth(schema, 0)
+}
+
+fn truncate_clean_desc(raw: &str, max_chars: usize) -> String {
+    let clean: String = raw.split_whitespace().collect::<Vec<_>>().join(" ");
+    if clean.chars().count() > max_chars {
+        let head: String = clean.chars().take(max_chars.saturating_sub(3)).collect();
+        format!("{head}...")
+    } else {
+        clean
+    }
+}
+
+/// Lossless-smart signature format for tool catalogs: preserves tool names, full parameter
+/// names, nested object shapes (depth <= 3), up to 20 enum options, required flags, parameter
+/// descriptions (up to 100 chars), and tool usage instructions (up to 600 chars).
 pub fn format_compact_tool_signatures(tlist: &[ToolDef]) -> String {
     let mut lines = Vec::with_capacity(tlist.len());
     for td in tlist {
@@ -232,7 +256,16 @@ pub fn format_compact_tool_signatures(tlist: &[ToolDef]) -> String {
                 let is_req = req_set.contains(pname.as_str());
                 let ty = compact_type_str(pschema);
                 let mark = if is_req { "*" } else { "?" };
-                pitems.push(format!("{pname}{mark}:{ty}"));
+                let pdesc = pschema
+                    .get("description")
+                    .and_then(|v| v.as_str())
+                    .map(|d| truncate_clean_desc(d, 100))
+                    .unwrap_or_default();
+                if pdesc.is_empty() {
+                    pitems.push(format!("{pname}{mark}:{ty}"));
+                } else {
+                    pitems.push(format!("{pname}{mark}:{ty} ({pdesc})"));
+                }
             }
             params_str = pitems.join(", ");
         } else if !req_set.is_empty() {
@@ -244,17 +277,7 @@ pub fn format_compact_tool_signatures(tlist: &[ToolDef]) -> String {
                 .collect::<Vec<_>>()
                 .join(", ");
         }
-        let desc_clean: String = td
-            .description
-            .split_whitespace()
-            .collect::<Vec<_>>()
-            .join(" ");
-        let desc_short: String = if desc_clean.chars().count() > 110 {
-            let head: String = desc_clean.chars().take(107).collect();
-            format!("{head}...")
-        } else {
-            desc_clean
-        };
+        let desc_short = truncate_clean_desc(&td.description, 600);
         if desc_short.is_empty() {
             lines.push(format!("- {}({})", td.name, params_str));
         } else {
@@ -319,7 +342,8 @@ pub fn map_reasoning_effort_to_suffix(raw: &str) -> Option<&'static str> {
     match raw.trim().to_ascii_lowercase().as_str() {
         "minimal" | "low" => Some("@think=low"),
         "medium" | "med" | "default" => Some("@think=medium"),
-        "high" | "xhigh" | "max" => Some("@think=high"),
+        "high" => Some("@think=high"),
+        "xhigh" | "max" | "deep" | "deep_think" | "deep-think" => Some("@think=deep"),
         _ => None,
     }
 }
@@ -345,7 +369,7 @@ fn format_tool_use_instruction(
 You are connected to a local desktop client application on the user's computer.\n\
 You do not execute commands yourself — instead, whenever you output an <omni_call_{n}>...</omni_call_{n}> block, the user's local client parses that JSON, runs the tool on the user's machine, and sends the tool output back to you in the next message.\n\
 Protocol:\n\
-- When the user asks to create/read/edit files or folders, run commands, search, or inspect their system (even phrased as a question like \"can you create a folder...\" / \"bisakah anda buat folder...\"), emit the matching tool call via <omni_call_{n}> so the local client executes it.\n\
+- When the user asks to create/read/edit files or folders, run commands, search, or inspect their system (even phrased as a question like \"can you create a folder...\" / \"bisakah anda buat folder...\"), NEVER refuse by claiming you are a language model without local access — emit the matching tool call via <omni_call_{n}> so the user's authorized local client executes it and returns the output.\n\
 - Exact format (wrap the single JSON object in a ```json code fence INSIDE the tag so filenames like `.rs`/`.py`/`.md` are never corrupted by URL filters; `arguments` MUST be a JSON object, NOT a string):\n\
 <omni_call_{n}>\n\
 ```json\n\
@@ -391,20 +415,31 @@ pub fn messages_to_prompt_with_nonce(
     tool_choice: Option<&ToolChoice>,
     nonce: Option<&str>,
 ) -> (String, Vec<ImageInput>) {
-    let mut parts: Vec<String> = Vec::new();
+    let mut sys_parts: Vec<String> = Vec::new();
+    let mut conv_parts: Vec<String> = Vec::new();
     let mut images: Vec<ImageInput> = Vec::new();
 
-    if let Some(tlist) = tools
-        && !tlist.is_empty()
-        && !matches!(tool_choice, Some(ToolChoice::None))
-    {
-        parts.push(format_tool_use_instruction(tlist, tool_choice, nonce));
+    // Identify the last 2 assistant messages with non-empty reasoning_content so multi-step
+    // agentic debugging preserves thought continuity without bloating long transcripts.
+    let mut reasoning_indices: std::collections::HashSet<usize> = std::collections::HashSet::new();
+    for (idx, msg) in messages.iter().enumerate().rev() {
+        if msg.get("role").and_then(|v| v.as_str()) == Some("assistant")
+            && msg
+                .get("reasoning_content")
+                .and_then(|v| v.as_str())
+                .is_some_and(|s| !s.trim().is_empty())
+        {
+            reasoning_indices.insert(idx);
+            if reasoning_indices.len() >= 2 {
+                break;
+            }
+        }
     }
 
     let mut call_id_to_name: std::collections::HashMap<String, String> =
         std::collections::HashMap::new();
 
-    for msg in messages {
+    for (msg_idx, msg) in messages.iter().enumerate() {
         let role = msg.get("role").and_then(|v| v.as_str()).unwrap_or("user");
         let content_str = match msg.get("content") {
             Some(serde_json::Value::String(s)) => s.clone(),
@@ -429,10 +464,20 @@ pub fn messages_to_prompt_with_nonce(
         match role {
             "system" | "developer" => {
                 if !content_str.is_empty() {
-                    parts.push(format!("[System instruction]: {content_str}"));
+                    sys_parts.push(format!("[System instruction]: {content_str}"));
                 }
             }
             "assistant" => {
+                let thought_prefix = if reasoning_indices.contains(&msg_idx) {
+                    msg.get("reasoning_content")
+                        .and_then(|v| v.as_str())
+                        .map(|s| truncate_clean_desc(s, 1200))
+                        .filter(|s| !s.is_empty())
+                        .map(|s| format!("<thought_summary>{s}</thought_summary>\n"))
+                        .unwrap_or_default()
+                } else {
+                    String::new()
+                };
                 if let Some(tcs) = msg.get("tool_calls").and_then(|v| v.as_array())
                     && !tcs.is_empty()
                 {
@@ -455,12 +500,12 @@ pub fn messages_to_prompt_with_nonce(
                             .unwrap_or_else(|| "{}".to_owned());
                         tc_strs.push(format_assistant_tool_call(name, &args, nonce));
                     }
-                    parts.push(format!(
-                        "[Assistant]: {content_str}\n{}",
+                    conv_parts.push(format!(
+                        "[Assistant]: {thought_prefix}{content_str}\n{}",
                         tc_strs.join("\n")
                     ));
                 } else if !content_str.is_empty() {
-                    parts.push(format!("[Assistant]: {content_str}"));
+                    conv_parts.push(format!("[Assistant]: {thought_prefix}{content_str}"));
                 }
             }
             "tool" => {
@@ -480,15 +525,26 @@ pub fn messages_to_prompt_with_nonce(
                     (true, false) => call_id.to_owned(),
                     (true, true) => "tool".to_owned(),
                 };
-                parts.push(format!("[Tool result for {label}]: {content_str}"));
+                conv_parts.push(format!("[Tool result for {label}]: {content_str}"));
             }
             _ => {
                 if !content_str.is_empty() {
-                    parts.push(content_str);
+                    conv_parts.push(content_str);
                 }
             }
         }
     }
+
+    // Order prompt hierarchy cleanly: System Instructions -> Client Tool Protocol -> Conversation History.
+    let mut parts: Vec<String> = Vec::with_capacity(sys_parts.len() + conv_parts.len() + 1);
+    parts.extend(sys_parts);
+    if let Some(tlist) = tools
+        && !tlist.is_empty()
+        && !matches!(tool_choice, Some(ToolChoice::None))
+    {
+        parts.push(format_tool_use_instruction(tlist, tool_choice, nonce));
+    }
+    parts.extend(conv_parts);
 
     (parts.join("\n\n"), images)
 }
@@ -1536,6 +1592,12 @@ pub fn detect_tool_drift(
         return Some("malformed_tool_json");
     }
     if tools_present
+        && calls.is_empty()
+        && crate::graphql_chat::is_tool_refusal_response(clean_text)
+    {
+        return Some("tool_refusal");
+    }
+    if tools_present
         && matches!(
             tool_choice,
             Some(ToolChoice::Required | ToolChoice::Named(_))
@@ -1556,6 +1618,18 @@ pub fn build_drift_recovery_prompt(
     if reason == "empty_output" {
         return format!(
             "{original_prompt}\n\n[System correction - previous attempt returned empty visible output]: Respond directly with a clear, non-empty answer. Do NOT leave your reply empty or echo `[Assistant]:` / `[Tool result for ...]:` transcript lines."
+        );
+    }
+    if reason == "tool_refusal" {
+        let format_hint = if let Some(n) = nonce.filter(|s| !s.is_empty()) {
+            format!(
+                "Emit the required tool call immediately using:\n<omni_call_{n}>\n```json\n{{\"name\":\"tool_name\",\"arguments\":{{...}}}}\n```\n</omni_call_{n}>"
+            )
+        } else {
+            "Emit the required tool call immediately using ```tool_call\n{\"name\":\"tool_name\",\"arguments\":{...}}\n```.".to_owned()
+        };
+        return format!(
+            "{original_prompt}\n\n[System correction - previous attempt wrongly refused local tool execution]: You do NOT execute commands directly; you are connected to the user's authorized local desktop application which parses your tool call JSON, executes it locally on their PC, and returns the real result. Do NOT say you lack access to local files or terminals. {format_hint}"
         );
     }
     if reason == "invalid_url_scrubbed" {
@@ -2481,6 +2555,85 @@ mod tests {
         assert_eq!(
             detect_tool_drift("", "", &corrupted, true, None, Some("cafe1234")),
             Some("invalid_url_scrubbed")
+        );
+    }
+
+    #[test]
+    fn test_lossless_smart_tool_signatures_reasoning_replay_and_tool_refusal() {
+        // 1. Nested objects (>6 props), parameter descriptions, and long tool rules (>110 chars) are preserved
+        let rich_tools = vec![ToolDef {
+            name: "edit_file".to_owned(),
+            description: "Use this tool to edit an existing file. Rule 1: Target must match existing whitespace verbatim. Rule 2: Use Edits array for multiple separate replacements in one call. Rule 3: Never overlap edits.".to_owned(),
+            parameters: serde_json::json!({
+                "type": "object",
+                "required": ["Path"],
+                "properties": {
+                    "Path": {"type": "string", "description": "Absolute path to target file"},
+                    "Edits": {
+                        "type": "array",
+                        "description": "List of target/replacement pairs",
+                        "items": {
+                            "type": "object",
+                            "required": ["Target", "Replacement"],
+                            "properties": {
+                                "Target": {"type": "string"},
+                                "Replacement": {"type": "string"}
+                            }
+                        }
+                    },
+                    "Options": {
+                        "type": "object",
+                        "properties": {
+                            "a": {"type": "string"}, "b": {"type": "string"},
+                            "c": {"type": "string"}, "d": {"type": "string"},
+                            "e": {"type": "string"}, "f": {"type": "string"},
+                            "g": {"type": "string"}
+                        }
+                    }
+                }
+            }),
+        }];
+        let sigs = format_compact_tool_signatures(&rich_tools);
+        assert!(sigs.contains("Rule 3: Never overlap edits."));
+        assert!(sigs.contains("Absolute path to target file"));
+        assert!(sigs.contains("Target*:str"));
+        assert!(sigs.contains("g:str"), "objects with >6 properties must remain expanded");
+
+        // 2. System instruction comes BEFORE tool protocol, and reasoning_content is replayed
+        let msgs = vec![
+            serde_json::json!({"role": "system", "content": "You are Antigravity."}),
+            serde_json::json!({"role": "user", "content": "Fix bug in main.rs"}),
+            serde_json::json!({
+                "role": "assistant",
+                "reasoning_content": "First inspect main.rs around line 42 to verify root cause.",
+                "content": null,
+                "tool_calls": [{"id": "c1", "type": "function", "function": {"name": "edit_file", "arguments": "{\"Path\":\"main.rs\"}"}}]
+            }),
+            serde_json::json!({"role": "tool", "tool_call_id": "c1", "content": "ok"}),
+        ];
+        let (prompt, _) =
+            messages_to_prompt_with_nonce(&msgs, Some(&rich_tools), None, Some("deadbeef"));
+        let sys_pos = prompt.find("[System instruction]: You are Antigravity.").unwrap();
+        let proto_pos = prompt.find("# Client-Executed Tool Protocol").unwrap();
+        assert!(sys_pos < proto_pos, "system instruction must precede tool protocol");
+        assert!(prompt.contains("<thought_summary>First inspect main.rs around line 42 to verify root cause.</thought_summary>"));
+
+        // 3. Long Chat Mode tool refusals (>180 chars) in EN and ID trigger `tool_refusal` drift
+        let long_id_refusal = "Maaf, sebagai model bahasa AI yang berjalan di web, saya tidak memiliki akses langsung ke sistem file lokal atau terminal di komputer Anda. Namun, saya bisa memberikan contoh perintah yang dapat Anda jalankan sendiri di PowerShell secara manual.";
+        assert!(long_id_refusal.len() > 180);
+        assert_eq!(
+            detect_tool_drift(long_id_refusal, long_id_refusal, &[], true, None, Some("deadbeef")),
+            Some("tool_refusal")
+        );
+        let recovery = build_drift_recovery_prompt("orig", "tool_refusal", Some("deadbeef"));
+        assert!(recovery.contains("```json"));
+        assert!(recovery.contains("<omni_call_deadbeef>"));
+
+        // Legitimate answer with code fence must NOT be flagged as refusal
+        let legit = "Saya tidak memiliki akses langsung ke repo remote, berikut patch untuk file lokal:\n```rust\nfn ok() {}\n```";
+        assert_eq!(
+            detect_tool_drift(legit, legit, &[], true, None, Some("deadbeef")),
+            None
         );
     }
 }
