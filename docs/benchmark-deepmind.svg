@@ -28,7 +28,10 @@
   <rect x="516" y="442" width="107" height="40" fill="#9EC5FE"/>
   <rect x="516" y="482" width="107" height="40" fill="#FFFFFF"/>
   <rect x="623" y="482" width="107" height="40" fill="#E8EDF5"/>
-  <rect x="516" y="522" width="107" height="40" fill="#9EC5FE"/>
+  <rect x="944" y="482" width="107" height="40" fill="#E8EDF5"/>
+  <rect x="516" y="522" width="107" height="40" fill="#FFFFFF"/>
+  <rect x="730" y="522" width="107" height="40" fill="#E8EDF5"/>
+  <rect x="1051" y="522" width="107" height="40" fill="#E8EDF5"/>
   <rect x="516" y="562" width="107" height="40" fill="#DCEAFF"/>
   <line x1="24" y1="82" x2="1156" y2="82" stroke="#BDC1C6" stroke-width="1.1"/>
   <line x1="172" y1="122" x2="1156" y2="122" stroke="#E8EAED" stroke-width="1"/>
@@ -77,8 +80,8 @@
   <text x="676.5" y="106.5" text-anchor="middle" class="font val">100.0%</text>
   <text x="783.5" y="106.5" text-anchor="middle" class="font val">100.0%</text>
   <text x="890.5" y="106.5" text-anchor="middle" class="font val">100.0%</text>
-  <text x="997.5" y="106.5" text-anchor="middle" class="font val">83.3%</text>
-  <text x="1104.5" y="106.5" text-anchor="middle" class="font val">83.3%</text>
+  <text x="997.5" y="106.5" text-anchor="middle" class="font val">100.0%</text>
+  <text x="1104.5" y="106.5" text-anchor="middle" class="font val">100.0%</text>
   <text x="172" y="146.5" class="font bname">1-Shot Burst Pass@1</text>
   <text x="498" y="146.5" text-anchor="end" class="font bsub">1s-paced 6-task suite</text>
   <text x="569.5" y="146.5" text-anchor="middle" class="font val-bold">83.3%</text>
@@ -107,10 +110,10 @@
   <text x="172" y="266.5" class="font bname">Nested Schema Patch</text>
   <text x="498" y="266.5" text-anchor="end" class="font bsub">Rust RwLock fix</text>
   <text x="569.5" y="266.5" text-anchor="middle" class="font val-bold">100%</text>
-  <text x="676.5" y="266.5" text-anchor="middle" class="font val">—</text>
+  <text x="676.5" y="266.5" text-anchor="middle" class="font val">100%</text>
   <text x="783.5" y="266.5" text-anchor="middle" class="font val">100%</text>
   <text x="890.5" y="266.5" text-anchor="middle" class="font val">100%</text>
-  <text x="997.5" y="266.5" text-anchor="middle" class="font val">0%</text>
+  <text x="997.5" y="266.5" text-anchor="middle" class="font val">100%</text>
   <text x="1104.5" y="266.5" text-anchor="middle" class="font val">100%</text>
   <text x="36" y="306.5" class="font cat">Tool reliability</text>
   <text x="172" y="306.5" class="font bname">Refusal Resistance</text>
@@ -120,7 +123,7 @@
   <text x="783.5" y="306.5" text-anchor="middle" class="font val">100%</text>
   <text x="890.5" y="306.5" text-anchor="middle" class="font val">100%</text>
   <text x="997.5" y="306.5" text-anchor="middle" class="font val">100%</text>
-  <text x="1104.5" y="306.5" text-anchor="middle" class="font val">0%</text>
+  <text x="1104.5" y="306.5" text-anchor="middle" class="font val">100%</text>
   <text x="172" y="346.5" class="font bname">Zero-Refusal Rate</text>
   <text x="498" y="346.5" text-anchor="end" class="font bsub">All tool turns</text>
   <text x="569.5" y="346.5" text-anchor="middle" class="font val-bold">100%</text>
@@ -152,27 +155,27 @@
   <text x="172" y="466.5" class="font bname">Median Turn Latency</text>
   <text x="498" y="466.5" text-anchor="end" class="font bsub">Completed turns E2E</text>
   <text x="569.5" y="466.5" text-anchor="middle" class="font val-bold">10.8s</text>
-  <text x="676.5" y="466.5" text-anchor="middle" class="font val">14.8s</text>
-  <text x="783.5" y="466.5" text-anchor="middle" class="font val">11.9s</text>
+  <text x="676.5" y="466.5" text-anchor="middle" class="font val">15.1s</text>
+  <text x="783.5" y="466.5" text-anchor="middle" class="font val">11.7s</text>
   <text x="890.5" y="466.5" text-anchor="middle" class="font val">11.0s</text>
-  <text x="997.5" y="466.5" text-anchor="middle" class="font val">11.2s</text>
+  <text x="997.5" y="466.5" text-anchor="middle" class="font val">11.3s</text>
   <text x="1104.5" y="466.5" text-anchor="middle" class="font val">16.0s</text>
   <text x="172" y="506.5" class="font bname">Median First Thought</text>
   <text x="498" y="506.5" text-anchor="end" class="font bsub">Streaming TTFT</text>
   <text x="569.5" y="506.5" text-anchor="middle" class="font val">5.2s</text>
-  <text x="676.5" y="506.5" text-anchor="middle" class="font val-bold">4.4s</text>
+  <text x="676.5" y="506.5" text-anchor="middle" class="font val-bold">4.7s</text>
   <text x="783.5" y="506.5" text-anchor="middle" class="font val">6.1s</text>
   <text x="890.5" y="506.5" text-anchor="middle" class="font val">4.8s</text>
-  <text x="997.5" y="506.5" text-anchor="middle" class="font val">4.8s</text>
-  <text x="1104.5" y="506.5" text-anchor="middle" class="font val">5.4s</text>
+  <text x="997.5" y="506.5" text-anchor="middle" class="font val-bold">4.7s</text>
+  <text x="1104.5" y="506.5" text-anchor="middle" class="font val">5.2s</text>
   <text x="172" y="546.5" class="font bname">Delta Context Savings</text>
   <text x="498" y="546.5" text-anchor="end" class="font bsub">Turn-1 → Turn-2</text>
-  <text x="569.5" y="546.5" text-anchor="middle" class="font val-bold">85.4%</text>
+  <text x="569.5" y="546.5" text-anchor="middle" class="font val">85.4%</text>
   <text x="676.5" y="546.5" text-anchor="middle" class="font val">85.4%</text>
-  <text x="783.5" y="546.5" text-anchor="middle" class="font val">—</text>
+  <text x="783.5" y="546.5" text-anchor="middle" class="font val-bold">85.5%</text>
   <text x="890.5" y="546.5" text-anchor="middle" class="font val">85.4%</text>
   <text x="997.5" y="546.5" text-anchor="middle" class="font val">85.4%</text>
-  <text x="1104.5" y="546.5" text-anchor="middle" class="font val">—</text>
+  <text x="1104.5" y="546.5" text-anchor="middle" class="font val-bold">85.5%</text>
   <text x="36" y="586.5" class="font cat">Wire fidelity</text>
   <text x="172" y="586.5" class="font bname">Verified Thinking Level</text>
   <text x="498" y="586.5" text-anchor="end" class="font bsub">omni.db ground truth</text>

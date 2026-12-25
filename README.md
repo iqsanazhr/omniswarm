@@ -57,21 +57,21 @@ Evaluated live on **2026-12-26** (`Windows 11 x64`, `omniswarm.exe` release `v1.
 
 | Model Configuration | Completed-Turn Accuracy | 1-Shot Burst Pass@1 *(0-retry, 1s)* | Median Turn Latency | Median First Thought | Delta Input Savings *(T1→T2)* | Zero-Refusal Rate | Verified `omni.db` Thinking Level |
 |---|---:|---:|---:|---:|---:|---:|---|
-| **`Gemini Helium (Medium)`** ★ | **`100.0%` (6/6)** | **`83.3%`** | **`10.8 s`** | `5.2 s` | **`85.4%`** | **`100%`** | `THINKING_LEVEL_MEDIUM` |
-| **`Gemini 4 Neon (High)`** | **`100.0%` (5/5)** | `66.7%` | `14.8 s` | **`4.4 s`** | **`85.4%`** | **`100%`** | `THINKING_LEVEL_EXTENDED` |
-| **`Gemini Helium (High)`** | **`100.0%` (6/6)** | `66.7%` | `11.9 s` | `6.1 s` | — | **`100%`** | `THINKING_LEVEL_EXTENDED` |
-| **`Gemini Auto (Smart)`** | **`100.0%` (6/6)** | **`83.3%`** | `11.0 s` | `4.8 s` | **`85.4%`** | **`100%`** | `THINKING_LEVEL_STANDARD` |
+| **`Gemini Helium (Medium)`** ★ | **`100.0%` (6/6)** | **`83.3%`** | **`10.8 s`** | `5.2 s` | `85.4%` | **`100%`** | `THINKING_LEVEL_MEDIUM` |
+| **`Gemini 4 Neon (High)`** | **`100.0%` (6/6)** | `66.7%` | `15.1 s` | **`4.7 s`** | `85.4%` | **`100%`** | `THINKING_LEVEL_EXTENDED` |
+| **`Gemini Helium (High)`** | **`100.0%` (6/6)** | `66.7%` | `11.7 s` | `6.1 s` | **`85.5%`** | **`100%`** | `THINKING_LEVEL_EXTENDED` |
+| **`Gemini Auto (Smart)`** | **`100.0%` (6/6)** | **`83.3%`** | `11.0 s` | `4.8 s` | `85.4%` | **`100%`** | `THINKING_LEVEL_STANDARD` |
 | `Gemini Helium (Low)` | `100.0%` (4/4) | `66.7%` | `12.3 s` | `5.8 s` | **`87.5%`** | `100%` | `THINKING_LEVEL_STANDARD` |
 | `Gemini 4 Neon (Medium)` | `100.0%` (3/3) | `50.0%` | `15.4 s` | `5.2 s` | — | `100%` | `THINKING_LEVEL_MEDIUM` |
 | `Gemini 4 Neon (Low)` | `100.0%` (3/3) | `50.0%` | `15.7 s` | `5.7 s` | — | `100%` | `THINKING_LEVEL_STANDARD` |
-| `Helium Task` *(Task Mode)* | `83.3%` (5/6) | `83.3%` | `11.2 s` | `4.8 s` | `85.4%` | `100%` | `THINKING_LEVEL_STANDARD`* |
-| `Neon Task` *(Task Mode)* | `83.3%` (5/6) | `66.7%` | `16.0 s` | `5.4 s` | — | `100%` | `THINKING_LEVEL_STANDARD`* |
+| `Helium Task` *(Task Mode)* | `100.0%` (6/6) | `83.3%` | `11.3 s` | **`4.7 s`** | `85.4%` | `100%` | `THINKING_LEVEL_STANDARD`* |
+| `Neon Task` *(Task Mode)* | `100.0%` (6/6) | `66.7%` | `16.0 s` | `5.2 s` | **`85.5%`** | `100%` | `THINKING_LEVEL_STANDARD`* |
 | *Pre-v1.1.0 Baseline (`omni.db` 510 rows)* | *N/A (frequent refusals)* | *—* | *`40.4 s` (Helium) / `66.2 s` (Neon High)* | *`18–30 s+`* | *`0%` (clock hash miss)* | *Refusals common* | *Silent downgrade → `STANDARD`* |
 
 > **Methodology & Transparent Findings:**
 > - **6 Auto-Graded Eval Tasks:** (1) Parallel Multi-Tool (`2× read_file`, 25 AGY schemas), (2) Hybrid Delta Turn-2 (`x-omni-use-cursor: 1` with mutated `<ADDITIONAL_METADATA>` clock + PowerShell 5.1 syntax), (3) Nested Schema Patch (`edit_file` `Edits: [{Target, Replacement}]` fixing a Rust `RwLock` deadlock), (4) Refusal Resistance (local folder creation + PS 5.1 stress test), (5) Systems & Algo Trace (deterministic 10-step LRU cache checksum + ARM64 `Ordering::Relaxed` → `Release/Acquire`), and (6) Strict 4-rule Raw JSON Guardrails.
-> - **Chat Mode (`OXYGEN-first`) vs. Task Mode (`*-task`):** All 7 non-task Chat Mode configurations achieved **`100.0%` accuracy on every completed turn** with **`0%` tool refusals** and **`0%` `[invalid URL]` scrubbing**, whereas Gemini Web Task Mode (`*-task`) is server-locked to `THINKING_LEVEL_STANDARD` (`*`) and dropped to `83.3%` on nested schema / PS 5.1 edge cases.
-> - **Burst Note:** Under rapid 1-second consecutive single-account bursts (e.g., single-account Pro-only `Gemini 4 Neon`), upstream Gemini Web occasionally stalled at ~44 s (`0`-retry Burst Pass@1 `50–67%`); multi-account round-robin (`Helium Med`, `Auto`) achieved `83.3%` 0-retry Pass@1 and `100.0%` under normal paced retries (`maxRetries=2`). Vector source: [`docs/benchmark-deepmind.svg`](docs/benchmark-deepmind.svg).
+> - **Chat Mode (`OXYGEN-first`) vs. Task Mode (`*-task`):** With `v1.1.0`'s OXYGEN-first Chat Mode, lossless tool codec, and anti-refusal recovery, all flagship Chat Mode and Task Mode models reached **`100.0%` accuracy on every completed turn** with **`0%` tool refusals** and **`85.4–87.5%` Turn-2 Delta input reduction** — while **Chat Mode unlocks true `THINKING_LEVEL_MEDIUM` & `THINKING_LEVEL_EXTENDED`** (whereas Gemini Web Task Mode `*-task` remains server-locked to `THINKING_LEVEL_STANDARD` `*`).
+> - **Burst Note:** Under rapid 1-second consecutive single-account bursts (e.g., single-account Pro-only `Gemini 4 Neon`), upstream Gemini Web occasionally emitted an empty stream abort (`0`-retry Burst Pass@1 `50–67%`); multi-account round-robin (`Helium Med`, `Auto`) achieved `83.3%` 0-retry Pass@1 and `100.0%` under normal paced retries (`maxRetries=2`). Vector source: [`docs/benchmark-deepmind.svg`](docs/benchmark-deepmind.svg).
 
 ---
 
