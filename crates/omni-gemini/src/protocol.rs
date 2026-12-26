@@ -233,10 +233,82 @@ pub fn unwrap_google_search_custom_urls(text: &str) -> String {
     .into_owned()
 }
 
+/// Holds back the trailing prefix of any in-progress Gemini Web internal XML/cite tag
+/// (`<ElicitationsGroup ...>`, `<Elicitation .../>`, `<FollowUp .../>`, `<Steps>`, `<Step ...>`,
+/// `[cite: ...]`) during streaming so half-written tags never leak into emitted SSE deltas.
+fn internal_tag_safe_prefix_len(text: &str) -> usize {
+    const INTERNAL_TAG_PREFIXES: &[&str] = &[
+        "<elicitationsgroup",
+        "</elicitationsgroup",
+        "<elicitation",
+        "</elicitation",
+        "<followup",
+        "</followup",
+        "<steps",
+        "</steps",
+        "<step",
+        "</step",
+    ];
+
+    let lower = text.to_ascii_lowercase();
+    let mut safe_end = text.len();
+
+    // 1. Hold back an entire unclosed `<ElicitationsGroup ...` block until `</ElicitationsGroup>` arrives.
+    if let Some(open_pos) = lower.rfind("<elicitationsgroup") {
+        let after_open = &lower[open_pos..];
+        let is_word_boundary = after_open
+            .as_bytes()
+            .get("<elicitationsgroup".len())
+            .is_none_or(|b| !b.is_ascii_alphanumeric());
+        if is_word_boundary && !after_open.contains("</elicitationsgroup>") {
+            safe_end = safe_end.min(open_pos);
+        }
+    }
+
+    // 2. Hold back an unclosed `<...` internal tag or partial prefix (e.g. `<Elic`, `<FollowU`) at the tail.
+    let scan_slice = &lower[..safe_end];
+    if let Some(last_lt) = scan_slice.rfind('<') {
+        let tail = &scan_slice[last_lt..];
+        if !tail.contains('>') {
+            let matches_internal = INTERNAL_TAG_PREFIXES.iter().any(|prefix| {
+                if prefix.starts_with(tail) {
+                    true
+                } else if tail.starts_with(prefix) {
+                    tail.as_bytes()
+                        .get(prefix.len())
+                        .is_none_or(|b| !b.is_ascii_alphanumeric())
+                } else {
+                    false
+                }
+            });
+            if matches_internal {
+                safe_end = safe_end.min(last_lt);
+            }
+        }
+    }
+
+    // 3. Hold back an unclosed `[cite: ...` suffix at the tail.
+    let cite_slice = &lower[..safe_end];
+    if let Some(last_lb) = cite_slice.rfind('[') {
+        let tail = &cite_slice[last_lb..];
+        if !tail.contains(']')
+            && ("[cite:".starts_with(tail) || tail.starts_with("[cite:"))
+        {
+            safe_end = safe_end.min(last_lb);
+        }
+    }
+
+    safe_end
+}
+
 /// Returns the safe UTF-8 byte boundary prefix length of `text` that can be
 /// emitted during streaming without splitting an in-progress Google Search
-/// wrapper around a `sidecar://`, `file://`, or `conversation://` URL.
+/// wrapper around a `sidecar://`, `file://`, or `conversation://` URL, or an
+/// in-progress Gemini Web internal tag (`<ElicitationsGroup>`, `<FollowUp>`, `[cite: ...]`).
 pub fn safe_stream_prefix_len(text: &str) -> usize {
+    let tag_limit = internal_tag_safe_prefix_len(text);
+    let text = &text[..tag_limit];
+
     const GOOGLE_SEARCH_PREFIXES: &[&str] = &[
         "https://www.google.com/search?q=",
         "http://www.google.com/search?q=",
@@ -318,7 +390,9 @@ pub fn clean_text(text: &str, strip: bool) -> String {
     static CODE_REF_RE: OnceLock<Regex> = OnceLock::new();
     static CARD_RE: OnceLock<Regex> = OnceLock::new();
     static ELICIT_GROUP_RE: OnceLock<Regex> = OnceLock::new();
+    static ELICIT_UNCLOSED_RE: OnceLock<Regex> = OnceLock::new();
     static ELICIT_TAG_RE: OnceLock<Regex> = OnceLock::new();
+    static ELICIT_PARTIAL_TAIL_RE: OnceLock<Regex> = OnceLock::new();
     static STEP_OPEN_RE: OnceLock<Regex> = OnceLock::new();
     static STEPS_WRAP_RE: OnceLock<Regex> = OnceLock::new();
     static CITE_RE: OnceLock<Regex> = OnceLock::new();
@@ -337,9 +411,17 @@ pub fn clean_text(text: &str, strip: bool) -> String {
         Regex::new(r"(?is)<ElicitationsGroup\b[^>]*>.*?</ElicitationsGroup>\s*")
             .expect("valid elicitations group regex")
     });
+    let elicit_unclosed_re = ELICIT_UNCLOSED_RE.get_or_init(|| {
+        Regex::new(r"(?is)<ElicitationsGroup\b.*$")
+            .expect("valid unclosed elicitations group regex")
+    });
     let elicit_tag_re = ELICIT_TAG_RE.get_or_init(|| {
         Regex::new(r"(?i)</?Elicitations?(?:Group)?\b[^>]*/?>")
             .expect("valid elicitation tag regex")
+    });
+    let elicit_partial_tail_re = ELICIT_PARTIAL_TAIL_RE.get_or_init(|| {
+        Regex::new(r"(?is)<(?:Elicitations?(?:Group)?|FollowUp)\b[^>]*$")
+            .expect("valid partial elicitation/followup tail regex")
     });
     let step_open_re = STEP_OPEN_RE.get_or_init(|| {
         Regex::new(r#"(?i)<Step\b[^>]*\btitle="([^"]+)"[^>]*>"#)
@@ -365,8 +447,10 @@ pub fn clean_text(text: &str, strip: bool) -> String {
     let step1 = code_re.replace_all(text, "");
     let step2 = card_re.replace_all(&step1, "");
     let step3 = elicit_group_re.replace_all(&step2, "");
-    let step4 = elicit_tag_re.replace_all(&step3, "");
-    let step5 = step_open_re.replace_all(&step4, "\n#### $1\n");
+    let step3b = elicit_unclosed_re.replace_all(&step3, "");
+    let step4 = elicit_tag_re.replace_all(&step3b, "");
+    let step4b = elicit_partial_tail_re.replace_all(&step4, "");
+    let step5 = step_open_re.replace_all(&step4b, "\n#### $1\n");
     let step6 = steps_wrap_re.replace_all(&step5, "");
     let step7 = cite_re.replace_all(&step6, "");
     let step7b = followup_re.replace_all(&step7, "");
@@ -902,6 +986,26 @@ mod tests {
         let with_steps = "<Steps><Step title=\"Langkah 1\">Jalankan build</Step></Steps>";
         let cleaned_steps = clean_text(with_steps, true);
         assert_eq!(cleaned_steps, "#### Langkah 1\nJalankan build");
+
+        // Unclosed/truncated ElicitationsGroup at end of stream must also be stripped cleanly
+        let truncated = "Berita chip AI.\n\n<ElicitationsGroup message=\"Topik mana?\">\n<Elicitation label=\"Detail\" query=\"detail";
+        assert_eq!(clean_text(truncated, true), "Berita chip AI.");
+    }
+
+    #[test]
+    fn test_streaming_holds_back_partial_elicitations_and_cite_tags() {
+        let s1 = "Ringkasan berita.<Elic";
+        assert_eq!(&s1[..safe_stream_prefix_len(s1)], "Ringkasan berita.");
+
+        let s2 = "Ringkasan berita.\n\n<ElicitationsGroup message=\"Topik mana?\"><Elicitation label=\"A\" query=\"a\"";
+        assert_eq!(&s2[..safe_stream_prefix_len(s2)], "Ringkasan berita.\n\n");
+
+        let s3 = "Ringkasan berita [cite: 1, 2";
+        assert_eq!(&s3[..safe_stream_prefix_len(s3)], "Ringkasan berita ");
+
+        // Normal HTML/code `<` must not be held back
+        let normal = "if a < b { return <div>ok</div>; }";
+        assert_eq!(safe_stream_prefix_len(normal), normal.len());
     }
 
     #[test]
