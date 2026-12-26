@@ -1047,8 +1047,15 @@ async fn spawn_headless_chromium(
         let _ = std::fs::remove_file(&port_file);
 
         let mut cmd = Command::new(&bin);
-        cmd.arg("--headless=new")
-            .arg("--disable-gpu")
+        let use_headless = std::env::var("GEMINI_OMNI_CHROME_HEADLESS")
+            .map(|v| !matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "false" | "off"))
+            .unwrap_or(true);
+        if use_headless {
+            cmd.arg("--headless=new");
+        }
+        #[cfg(target_os = "linux")]
+        cmd.arg("--password-store=basic");
+        cmd.arg("--disable-gpu")
             .arg("--disable-blink-features=AutomationControlled")
             .arg("--window-size=1280,800")
             .arg("--disable-background-timer-throttling")

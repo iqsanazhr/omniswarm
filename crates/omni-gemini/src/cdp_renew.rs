@@ -493,6 +493,8 @@ impl CdpRenewalManager {
         if headless {
             cmd.arg("--headless=new").arg("--disable-gpu");
         }
+        #[cfg(target_os = "linux")]
+        cmd.arg("--password-store=basic");
         cmd.arg("--remote-debugging-port=0")
             .arg("--remote-debugging-address=127.0.0.1")
             .arg(format!("--user-data-dir={}", profile_dir.display()))
