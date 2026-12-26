@@ -1,0 +1,80 @@
+name: Build Linux Binary
+
+on:
+  workflow_dispatch:
+    inputs:
+      upload_to_tag:
+        description: 'Optional release tag to attach omniswarm-linux-x86_64 (e.g. v1.1.1)'
+        required: false
+        default: ''
+
+permissions:
+  contents: write
+
+jobs:
+  build-linux-x86_64:
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install Linux build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            build-essential \
+            pkg-config \
+            libclang-dev \
+            libpipewire-0.3-dev \
+            libspa-0.2-dev \
+            libxcb1-dev \
+            libxcb-randr0-dev \
+            libxcb-shm0-dev \
+            libxcb-xfixes0-dev \
+            libx11-dev \
+            libxtst-dev \
+            libxdo-dev \
+            libxkbcommon-dev \
+            libdbus-1-dev \
+            libgbm-dev \
+            libdrm-dev
+
+      - name: Setup Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo
+        uses: Swatinem/rust-cache@v2
+
+      - name: Build headless Linux binary
+        run: |
+          cargo build --release --no-default-features --features cdp-browser --bin omniswarm
+          ls -lh target/release/omniswarm
+          ./target/release/omniswarm status --json || true
+
+      - name: Package binary
+        run: |
+          mkdir -p dist
+          cp target/release/omniswarm dist/omniswarm-linux-x86_64
+          chmod +x dist/omniswarm-linux-x86_64
+          (cd dist && sha256sum omniswarm-linux-x86_64 > SHA256SUMS-linux-x86_64.txt)
+          cat dist/SHA256SUMS-linux-x86_64.txt
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: omniswarm-linux-x86_64
+          path: |
+            dist/omniswarm-linux-x86_64
+            dist/SHA256SUMS-linux-x86_64.txt
+          retention-days: 14
+
+      - name: Attach to release (optional)
+        if: ${{ github.event.inputs.upload_to_tag != '' }}
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          UPLOAD_TO_TAG: ${{ github.event.inputs.upload_to_tag }}
+        run: |
+          gh release upload "$UPLOAD_TO_TAG" \
+            dist/omniswarm-linux-x86_64 \
+            dist/SHA256SUMS-linux-x86_64.txt \
+            --clobber
