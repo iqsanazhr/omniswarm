@@ -19,6 +19,9 @@
   <b>100% Pure Rust Unified Multi-Agent Swarm Board, OXYGEN-first / WebChannel &amp; Binary Protobuf Gemini Gateway, Native Gemini Task Mode (<code>FEATURE_MODE_REMY</code>) &amp; Official MCP Connector Runtime, Custom OpenAI-Compatible Provider Router, Lossless 50-Tool Agent Codec &amp; Zero-Trust Local MCP Server — Packed in One Standalone Desktop App (<code>OmniSwarm.exe</code>).</b>
 </p>
 
+> [!WARNING]
+> **Unofficial Integration &amp; Account Risk Notice:** OmniSwarm is an independent open-source research tool and is **not affiliated with or endorsed by Google**. Routing consumer `gemini.google.com` web sessions programmatically may violate Google Terms of Service, trigger automated-behavior detection (structured tool payloads, rapid multi-turn cadence, multi-account IP pooling), or result in cooldowns/account restrictions. **Use at your own risk** with a dedicated secondary account only — see [ToS Risks &amp; Risk Mitigation](#%EF%B8%8F-google-terms-of-service-tos-risks--risk-mitigation) below.
+
 ---
 
 **OmniSwarm** (`v1.1.0`) unifies the entire AI engineering stack into **one single `10.66 MB` Pure Rust binary (`omniswarm.exe`)** and **one standalone frameless Electron desktop app (`OmniSwarm.exe`)**. Built natively on Tokio, Axum, SQLite FTS5, and an embedded CDP Chromium transport, OmniSwarm runs two tightly coupled native planes inside one low-RAM runtime:
@@ -384,6 +387,7 @@ model:
 | **Google ToS / Automated Access Policy** | Programmatic or automated access to consumer `gemini.google.com` sessions may violate Google's Terms of Service or Generative AI Additional Terms of Service. |
 | **Temporary Soft-Blocks &amp; Canned Refusals** | High-frequency bursts or API-like traffic patterns can trigger server-side soft-blocks (`containsFallbackForSignedInNudge`), rate-limit throttling, or temporary refusal responses. |
 | **Quota Depletion (5-Hour &amp; Weekly Windows)** | Heavy agent loops (large system prompts + multi-step tool calling) can rapidly exhaust consumer 5-hour or weekly Pro/Plus usage allowances. |
+| **Behavioral &amp; Automated-Pattern Detection** | Even over real browser TLS/HTTP2, large structured JSON tool schemas, sub-second multi-turn loops, and multi-account failover from the same IP/device remain distinguishable from manual browsing. |
 | **Account Restriction or Suspension** | Abusive concurrency, reselling access, or sharing session cookies across IPs/users carries a real risk of Gemini feature restrictions or Google account suspension. |
 | **Upstream Protocol Drift** | Google can rotate internal GraphQL `persistedQueryId` hashes, WebChannel headers, or rollout flags without notice, temporarily breaking web transport until updated. |
 
@@ -399,8 +403,9 @@ model:
 4. **Never Bypass Challenges or Share Sessions:**
    - OmniSwarm runs on your own local loopback (`127.0.0.1`) using your authenticated browser profile and **does not** attempt to bypass CAPTCHAs or verification gates. If Google requests manual verification, complete it directly in a normal browser.
    - Never share, publish, or commit `cookies.json`, `cdp-profiles/`, `admin-token.txt`, or `secret-token.txt`.
-5. **Keep Usage Strictly Personal / Local Research — Use Official APIs for Production:**
+5. **Keep Usage Strictly Personal / Local Research — Use Authorized or Local Backends for Production:**
    - Limit Gemini Web transport strictly to local personal development, learning, and research.
+   - For **zero-API-key, ToS-compliant alternatives**, consider **official Google OAuth developer flows** (e.g., **Gemini CLI / Gemini Code Assist**) or **local open-weights models** via **Ollama / LM Studio** (e.g., `gemma4`, `qwen3-coder:30b`) connected through OmniSwarm's Custom Provider Router (`http://127.0.0.1:11434/v1`).
    - For **production workloads, commercial products, team deployments, or guaranteed SLA &amp; ToS compliance**, configure OmniSwarm's **Custom Provider Router** (`System → Custom Provider`) with official APIs (**Google AI Studio / Gemini Developer API**, **Vertex AI**, **OpenAI API**, **Anthropic API**, or **OpenRouter**).
 
 ---
