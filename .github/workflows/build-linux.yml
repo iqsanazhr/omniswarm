@@ -38,6 +38,12 @@ jobs:
             libxdo-dev \
             libxkbcommon-dev \
             libwayland-dev \
+            libegl-dev \
+            libgl-dev \
+            libgles-dev \
+            libxrandr-dev \
+            libxfixes-dev \
+            libxi-dev \
             libdbus-1-dev \
             libgbm-dev \
             libdrm-dev
