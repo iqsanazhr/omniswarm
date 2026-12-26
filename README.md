@@ -7,7 +7,7 @@
 <p align="center">
   <a href="https://github.com/iqsanazhr/omniswarm"><img src="https://img.shields.io/badge/Rust-2024_Pure_Native_(10.7_MB)-CE422B?logo=rust&logoColor=white" alt="Pure Rust 2024 Native"></a>
   <a href="https://github.com/iqsanazhr/omniswarm/releases/tag/v1.1.0"><img src="https://img.shields.io/badge/Version-v1.1.0_Unified_Swarm-0EA5E9" alt="OmniSwarm v1.1.0"></a>
-  <img src="https://img.shields.io/badge/Transport-GraphQL_%2B_WebChannel_%2B_Protobuf-2563EB" alt="GraphQL WebChannel Protobuf Transport">
+  <img src="https://img.shields.io/badge/Transport-OXYGEN--first_%2B_WebChannel_%2B_Protobuf-2563EB" alt="OXYGEN-first WebChannel Protobuf Transport">
   <img src="https://img.shields.io/badge/Gemini_MCP-Task_Mode_(Remy)_%2B_Allow%2FDeny-7C3AED" alt="Gemini Task Mode & MCP Connector">
   <img src="https://img.shields.io/badge/Engine-NativeBrowserEngine_(0_Extensions)-10B981" alt="Extensionless NativeBrowserEngine">
   <img src="https://img.shields.io/badge/Gateway-Responses_%7C_Chat_%7C_Messages_%7C_v1beta-6366F1" alt="Multi-Protocol Gateway">
@@ -16,14 +16,14 @@
 </p>
 
 <p align="center">
-  <b>100% Pure Rust Unified Multi-Agent Swarm Board, Google GraphQL / WebChannel &amp; Binary Protobuf Gemini Gateway, Native Gemini Task Mode (<code>FEATURE_MODE_REMY</code>) &amp; Official MCP Connector Runtime, Custom OpenAI-Compatible Provider Router, Lossless 50-Tool Agent Codec &amp; Zero-Trust Local MCP Server — Packed in One Standalone Desktop App (<code>OmniSwarm.exe</code>).</b>
+  <b>100% Pure Rust Unified Multi-Agent Swarm Board, OXYGEN-first / WebChannel &amp; Binary Protobuf Gemini Gateway, Native Gemini Task Mode (<code>FEATURE_MODE_REMY</code>) &amp; Official MCP Connector Runtime, Custom OpenAI-Compatible Provider Router, Lossless 50-Tool Agent Codec &amp; Zero-Trust Local MCP Server — Packed in One Standalone Desktop App (<code>OmniSwarm.exe</code>).</b>
 </p>
 
 ---
 
 **OmniSwarm** (`v1.1.0`) unifies the entire AI engineering stack into **one single `10.66 MB` Pure Rust binary (`omniswarm.exe`)** and **one standalone frameless Electron desktop app (`OmniSwarm.exe`)**. Built natively on Tokio, Axum, SQLite FTS5, and an embedded CDP Chromium transport, OmniSwarm runs two tightly coupled native planes inside one low-RAM runtime:
 
-- **Plane 1 — High-Velocity GraphQL / WebChannel, Task Mode &amp; Custom Provider Gateway (`:8081`):** Speaks **Google GraphQL Subscriptions + WebChannel RPC** with **Binary Protobuf wire header encoding (`x-goog-ext-525001261-bin` &amp; JSPB)**, **Gemini Task Mode (`FEATURE_MODE_REMY`)**, **Dynamic `@connector` MCP `toolMentions` discovery**, interactive **`RemyConfirmationActionCardVariant` (Allow / Deny)** round-trips, and real-time **`remyProcessingState`** progress streaming over a built-in extensionless **`NativeBrowserEngine`** (persistent warm headless Chromium/Edge multiplexed via CDP `Runtime.addBinding`, `<1 ms` chunk emit), alongside a **Custom Provider Router** with live `/models` scanning and byte-for-byte SSE passthrough.
+- **Plane 1 — High-Velocity OXYGEN-first, Task Mode &amp; Custom Provider Gateway (`:8081`):** Speaks **OXYGEN-first Chat Mode + WebChannel RPC / GraphQL fallback** with **Binary Protobuf wire header encoding (`x-goog-ext-525001261-bin` &amp; JSPB)**, **Gemini Task Mode (`FEATURE_MODE_REMY`)**, **Dynamic `@connector` MCP `toolMentions` discovery**, interactive **`RemyConfirmationActionCardVariant` (Allow / Deny)** round-trips, and real-time **`remyProcessingState`** progress streaming over a built-in extensionless **`NativeBrowserEngine`** (persistent warm headless Chromium/Edge multiplexed via CDP `Runtime.addBinding`, `<1 ms` chunk emit), alongside a **Custom Provider Router** with live `/models` scanning and byte-for-byte SSE passthrough.
 - **Plane 2 — Pure Rust Multi-Agent Swarm Board, Developer Harness &amp; Zero-Trust MCP (`:8765` / `:8767` / `:8768`):** Serves an embedded SPA (`rust-embed`) backed by `<2 ms` Tokio broadcast SSE, **dual tool execution modes** (Local `<omni_call>` vs Official Gemini MCP Connector + Auto-Ngrok Gateway with anti-collision guard), **per-agent task checklists**, in-process async workers with `CancellationToken` instant stop, direct **P2P `@mention` agent mesh**, advisory file locks, Workspace Explorer, Git Diff/Revert, Async Terminal, Local-Timezone Automations Scheduler, and SQLite FTS5 + Trigram skill search.
 
 ---
