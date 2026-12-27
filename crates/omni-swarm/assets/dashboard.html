@@ -3211,7 +3211,7 @@
           <div class="view-head">
             <div>
               <h2 style="margin:0;">Accounts</h2>
-              <div class="muted" style="font-size:12px;margin-top:2px;">Kelola akun Google terhubung, status engine lokal, dan kuota real-time.</div>
+              <div class="muted" style="font-size:12px;margin-top:2px;">Kelola akun AI terhubung (Gemini, OpenAI, Muse), status engine lokal, dan kuota real-time.</div>
             </div>
             <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;">
               <button class="pill-btn primary" id="nativeLoginAccountBtn">+ Tambah Akun</button>
@@ -3892,7 +3892,7 @@
           </div>
 
           <div style="display:flex;align-items:center;justify-content:space-between;margin:16px 0 8px;">
-            <div class="sm-sec-title" style="margin:0;">Daftar Akun Google</div>
+            <div class="sm-sec-title" style="margin:0;">Daftar Akun AI (Gemini / OpenAI / Muse)</div>
             <div style="display:flex;gap:6px;">
               <button type="button" class="pill-btn primary" id="sysAddAccBtn">+ Tambah Akun</button>
               <button type="button" class="pill-btn" id="sysRefreshQuotaBtn">Refresh Kuota</button>
@@ -6280,7 +6280,7 @@
             </div>
           ` : ''}
         </div>`;
-    }).join('') : '<div class="empty-state">Belum ada akun Google terhubung. Klik "+ Tambah Akun" di atas untuk login.</div>';
+    }).join('') : '<div class="empty-state">Belum ada akun AI terhubung. Klik "+ Tambah Akun" di atas untuk memilih Gemini, OpenAI, atau Muse.</div>';
 
     $('accountsViewList').querySelectorAll('[data-acc-sync]').forEach((b) => {
       b.onclick = async () => {
@@ -6620,18 +6620,21 @@
       $('smFootAvatar').textContent = String(p0.label || 'G').trim().charAt(0).toUpperCase();
     }
     if (!accs.length) {
-      box.innerHTML = '<div class="empty-state">Belum ada akun Google terhubung. Klik + Add Account di atas.</div>';
+      box.innerHTML = '<div class="empty-state">Belum ada akun AI terhubung. Klik + Add Account untuk memilih Gemini, OpenAI, atau Muse.</div>';
       return;
     }
     box.innerHTML = accs.map((a) => {
       const rq = a.realtime_quota || null;
       const p5 = rq && typeof rq.five_hourly_pct === 'number' ? rq.five_hourly_pct : null;
       const pw = rq && typeof rq.weekly_pct === 'number' ? rq.weekly_pct : null;
+      const prov = String(a.provider || 'gemini').toLowerCase();
+      const provColor = prov === 'openai' ? '#10A37F' : (prov === 'muse' ? '#7C3AED' : '#2563EB');
+      const provLabel = prov === 'openai' ? 'OPENAI' : (prov === 'muse' ? 'MUSE' : 'GEMINI');
       return `
         <div class="card" style="display:flex;flex-direction:column;gap:8px;">
           <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;">
             <div>
-              <div style="font-weight:600;font-size:12.5px;">${esc(a.label || a.account_id)} <span class="sys-badge accent" style="margin-left:4px;text-transform:uppercase;">${esc(a.tier || 'free')}</span></div>
+              <div style="font-weight:600;font-size:12.5px;">${esc(a.label || a.account_id)} <span class="prov-badge" style="margin-left:4px;background:${provColor};">${provLabel}</span> <span class="sys-badge accent" style="margin-left:4px;text-transform:uppercase;">${esc(a.tier || 'free')}</span></div>
               <div class="muted mono tabular" style="font-size:11px;margin-top:2px;">24h: ${a.requests_24h || 0} req · 429: ${a.rate_limited_range || 0} · ${a.avg_latency_ms || 0}ms</div>
             </div>
             <span class="sys-badge ${a.status === 'active' ? 'ok' : (a.status === 'auth_error' ? 'err' : 'warn')}">${esc(a.status || 'active')}</span>
@@ -7039,7 +7042,7 @@
   /* ==================== COMPLETE SYSTEM PANEL CONTROLLER (100% NATIVE, ZERO DUMMY) ==================== */
   const SYSTEM_META = {
     overview: { title: 'Dasbor', sub: 'Telemetri host real-time, kesehatan daemon, engine WebChannel, dan layanan lokal.' },
-    accounts: { title: 'Akun & Routing', sub: 'Kelola akun Google terhubung, strategi distribusi, limit per akun, dan kuota real-time.' },
+    accounts: { title: 'Akun & Routing', sub: 'Kelola akun AI terhubung (Gemini, OpenAI, Muse), strategi distribusi, limit per akun, dan kuota real-time.' },
     usage: { title: 'Usage & Limit', sub: 'Statistik panggilan API, distribusi akun, rate-limit 429, latensi, dan ekspor CSV.' },
     tools: { title: 'Plugin & Tool', sub: 'Mode eksposur MCP, plugin lokal, MCP server eksternal, dan kebijakan per tool daemon.' },
     workspace: { title: 'Ruang Kerja', sub: 'Edit Global Agent Rules (AGENT_RULES.md) dan Persistent Memory (memory.md) daemon.' },
