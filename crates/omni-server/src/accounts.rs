@@ -447,13 +447,21 @@ pub fn deduplicate_accounts_in_db(db: &OmniDb) -> Result<usize, String> {
     let mut stmt = db
         .conn()
         .prepare(
-            "SELECT id, cookie_str, auth_user, cookie_hash
+            "SELECT id, cookie_str, auth_user, cookie_hash, COALESCE(provider, 'gemini')
              FROM accounts
              ORDER BY priority ASC, updated_at DESC, created_at ASC",
         )
         .map_err(|e| e.to_string())?;
-    let rows: Vec<(String, String, Option<String>, String)> = stmt
-        .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))
+    let rows: Vec<(String, String, Option<String>, String, String)> = stmt
+        .query_map([], |r| {
+            Ok((
+                r.get(0)?,
+                r.get(1)?,
+                r.get(2)?,
+                r.get(3)?,
+                r.get::<_, String>(4).unwrap_or_else(|_| "gemini".to_owned()),
+            ))
+        })
         .map_err(|e| e.to_string())?
         .flatten()
         .collect();
@@ -461,7 +469,19 @@ pub fn deduplicate_accounts_in_db(db: &OmniDb) -> Result<usize, String> {
 
     let mut seen_by_stable: HashMap<String, String> = HashMap::new();
     let mut removed = 0usize;
-    for (id, cstr, au, stored_hash) in rows {
+    for (id, cstr, au, stored_hash, provider) in rows {
+        // Non-Gemini CDP accounts (OpenAI, Muse) store sessions inside isolated Chrome profiles
+        // with an empty cookie_str; never deduplicate them against each other by empty cookie hash.
+        if !provider.eq_ignore_ascii_case("gemini") || cstr.trim().is_empty() {
+            let expected_hash = format!("{}:{}", provider.to_ascii_lowercase(), id);
+            if stored_hash.is_empty() || stored_hash == compute_cookie_hash("", None) {
+                let _ = db.conn().execute(
+                    "UPDATE accounts SET cookie_hash = ?2 WHERE id = ?1",
+                    params![&id, &expected_hash],
+                );
+            }
+            continue;
+        }
         let stable_hash = compute_cookie_hash(&cstr, au.as_deref());
         if let Some(keep_id) = seen_by_stable.get(&stable_hash) {
             let _ = db.conn().execute(

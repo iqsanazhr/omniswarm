@@ -1007,6 +1007,7 @@ async fn list_openai_models(
     let mut data: Vec<Value> = cat
         .available_models
         .iter()
+        .chain(cat.locked_models.iter())
         .map(|m| {
             let low = m.id.to_ascii_lowercase();
             let (owned_by, provider) = if m.mode_category.eq_ignore_ascii_case("MUSE")
@@ -1024,6 +1025,15 @@ async fn list_openai_models(
             } else {
                 ("google", "gemini")
             };
+            let required_tier = if m.locked {
+                if provider == "openai" {
+                    Some("Plus")
+                } else {
+                    Some("Pro")
+                }
+            } else {
+                None
+            };
             json!({
                 "id": m.id,
                 "display_name": m.display_name,
@@ -1031,6 +1041,9 @@ async fn list_openai_models(
                 "created": 1700000000,
                 "owned_by": owned_by,
                 "provider": provider,
+                "locked": m.locked,
+                "upsell": m.upsell,
+                "required_tier": required_tier,
                 "mode_label": m.mode_label,
                 "supports_thinking_level": m.supports_thinking_level,
                 "thinking_options": m.thinking_options,
