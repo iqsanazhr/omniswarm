@@ -577,7 +577,7 @@ impl TunnelManager {
             }
         };
 
-        let (tx, rx) = oneshot::channel::<String>();
+        let (tx, rx) = oneshot::channel::<Result<String, String>>();
         let tx_shared = std::sync::Arc::new(std::sync::Mutex::new(Some(tx)));
         static CF_URL_RE: OnceLock<Option<Regex>> = OnceLock::new();
         let url_re = CF_URL_RE
@@ -595,7 +595,7 @@ impl TunnelManager {
                         && let Ok(mut g) = tx_c.lock()
                         && let Some(sender) = g.take()
                     {
-                        let _ = sender.send(m.as_str().to_owned());
+                        let _ = sender.send(Ok(m.as_str().to_owned()));
                     }
                 }
             });
@@ -611,14 +611,26 @@ impl TunnelManager {
                         && let Ok(mut g) = tx_c.lock()
                         && let Some(sender) = g.take()
                     {
-                        let _ = sender.send(m.as_str().to_owned());
+                        let _ = sender.send(Ok(m.as_str().to_owned()));
+                    } else if (line.contains("status 429") || line.contains("Too Many Requests"))
+                        && let Ok(mut g) = tx_c.lock()
+                        && let Some(sender) = g.take()
+                    {
+                        let _ = sender.send(Err(
+                            "Cloudflare Quick Tunnel rate-limited (HTTP 429). Wait a few minutes or switch Tunnel Transport to ngrok / Custom Public URL.".to_owned(),
+                        ));
+                    } else if line.contains("provisioning failed")
+                        && let Ok(mut g) = tx_c.lock()
+                        && let Some(sender) = g.take()
+                    {
+                        let _ = sender.send(Err(format!("Cloudflare Quick Tunnel failed: {}", line.trim())));
                     }
                 }
             });
         }
 
         match tokio::time::timeout(Duration::from_secs(25), rx).await {
-            Ok(Ok(pub_url)) => {
+            Ok(Ok(Ok(pub_url))) => {
                 *self.cf_child.lock().await = Some(child);
                 let (mcp_url, sse_url, health_url) = build_urls(&pub_url, mcp_token);
                 write_public_url_file(data_dir, &mcp_url);
@@ -627,6 +639,10 @@ impl TunnelManager {
                 st.mcp_url = Some(mcp_url);
                 st.sse_url = Some(sse_url);
                 st.health_url = Some(health_url);
+            }
+            Ok(Ok(Err(cf_err))) => {
+                let _ = child.kill().await;
+                st.error = Some(cf_err);
             }
             _ => {
                 let _ = child.kill().await;

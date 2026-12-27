@@ -798,23 +798,165 @@ const MUSE_WARM_JS: &str = r#"
   function countCopyButtons() {
     return document.querySelectorAll('button[aria-label="Copy response"]').length;
   }
+  function shouldSkipNode(el) {
+    if (!el || el.nodeType !== 1) return false;
+    const tag = el.tagName;
+    if (tag === 'BUTTON' || tag === 'SVG' || tag === 'STYLE' || tag === 'SCRIPT' || tag === 'NOSCRIPT' || tag === 'TEMPLATE') {
+      return true;
+    }
+    if (el.getAttribute('data-copy-exclude') === 'true') return true;
+    const role = (el.getAttribute('role') || '').toLowerCase();
+    if (role === 'button' || role === 'menu' || role === 'menuitem' || role === 'tooltip') return true;
+    const tid = (el.getAttribute('data-testid') || '').toLowerCase();
+    if (tid.includes('suggestion') || tid.includes('quick-reply') || tid.includes('follow-up') || tid.includes('action-rail')) {
+      return true;
+    }
+    const cls = typeof el.className === 'string' ? el.className : '';
+    if (/\bborder-dashed\b/.test(cls)) return true;
+    return false;
+  }
+
+  function extractCodeBlockMarkdown(codeWrap) {
+    const pre = codeWrap.tagName === 'PRE' ? codeWrap : codeWrap.querySelector('pre');
+    if (!pre) return '';
+    let lang = (codeWrap.getAttribute && codeWrap.getAttribute('data-lang')) || '';
+    const codeEl = pre.querySelector('code');
+    if (!lang && codeEl && codeEl.className) {
+      const m = String(codeEl.className).match(/language-([a-z0-9_+-]+)/i);
+      if (m) lang = m[1];
+    }
+    const lineEls = pre.querySelectorAll('.chl-line');
+    let rawCode = '';
+    if (lineEls.length > 0) {
+      rawCode = [...lineEls].map((l) => (l.textContent || '').replace(/\r?\n$/, '')).join('\n');
+    } else {
+      rawCode = (codeEl ? codeEl.textContent : pre.textContent) || '';
+    }
+    rawCode = rawCode.replace(/^\n+|\n+$/g, '');
+    return '\n\n```' + lang + '\n' + rawCode + '\n```\n\n';
+  }
+
+  function domToMarkdown(node, listDepth = 0) {
+    if (!node) return '';
+    if (node.nodeType === 3) {
+      return (node.nodeValue || '').replace(/\u00A0/g, ' ');
+    }
+    if (node.nodeType !== 1) return '';
+    if (shouldSkipNode(node)) return '';
+
+    const tag = node.tagName;
+    if (node.classList && node.classList.contains('ur-sm-code')) {
+      return extractCodeBlockMarkdown(node);
+    }
+    // Muse wraps `.ur-sm-code` together with a language-label/copy header sibling inside one container.
+    // Detect that direct container and emit ONLY the clean fenced code block (omitting the stray header label).
+    if (tag === 'DIV' && node.children.length <= 3) {
+      const directCode = [...node.children].find((ch) => ch.classList && ch.classList.contains('ur-sm-code'));
+      if (directCode) {
+        return extractCodeBlockMarkdown(directCode);
+      }
+    }
+    if (tag === 'PRE') {
+      return extractCodeBlockMarkdown(node);
+    }
+    if (tag === 'BR') return '\n';
+    if (tag === 'HR') return '\n\n---\n\n';
+    if (tag === 'CODE') {
+      const txt = (node.textContent || '').trim();
+      if (!txt) return '';
+      const delim = txt.includes('`') ? '``' : '`';
+      return delim + txt + delim;
+    }
+    if (tag === 'STRONG' || tag === 'B') {
+      const inner = [...node.childNodes].map((c) => domToMarkdown(c, listDepth)).join('').trim();
+      return inner ? '**' + inner + '**' : '';
+    }
+    if (tag === 'EM' || tag === 'I') {
+      const inner = [...node.childNodes].map((c) => domToMarkdown(c, listDepth)).join('').trim();
+      return inner ? '*' + inner + '*' : '';
+    }
+    if (tag === 'A') {
+      const inner = [...node.childNodes].map((c) => domToMarkdown(c, listDepth)).join('').trim();
+      const href = node.getAttribute('href') || '';
+      if (!inner) return '';
+      if (href && /^https?:\/\//i.test(href) && inner !== href) {
+        return '[' + inner + '](' + href + ')';
+      }
+      return inner;
+    }
+    if (/^H[1-6]$/.test(tag)) {
+      const lvl = Number(tag[1]);
+      const inner = [...node.childNodes].map((c) => domToMarkdown(c, listDepth)).join('').trim();
+      return inner ? '\n\n' + '#'.repeat(lvl) + ' ' + inner + '\n\n' : '';
+    }
+    if (tag === 'UL' || tag === 'OL') {
+      const ordered = tag === 'OL';
+      let idx = 1;
+      const items = [];
+      for (const ch of node.children) {
+        if (ch.tagName !== 'LI' || shouldSkipNode(ch)) continue;
+        const inner = [...ch.childNodes].map((c) => domToMarkdown(c, listDepth + 1)).join('').trim();
+        if (!inner) continue;
+        const indent = '  '.repeat(listDepth);
+        const marker = ordered ? (idx++ + '. ') : '- ';
+        const indented = inner.replace(/\n(?!$)/g, '\n' + indent + '  ');
+        items.push(indent + marker + indented);
+      }
+      if (!items.length) return '';
+      return (listDepth === 0 ? '\n\n' : '\n') + items.join('\n') + (listDepth === 0 ? '\n\n' : '');
+    }
+    if (tag === 'BLOCKQUOTE') {
+      const inner = [...node.childNodes].map((c) => domToMarkdown(c, listDepth)).join('').trim();
+      if (!inner) return '';
+      return '\n\n' + inner.split('\n').map((l) => '> ' + l).join('\n') + '\n\n';
+    }
+    if (tag === 'TABLE') {
+      const rows = [...node.querySelectorAll('tr')].map((tr) =>
+        [...tr.querySelectorAll('th, td')].map((cell) =>
+          [...cell.childNodes].map((c) => domToMarkdown(c, listDepth)).join('').replace(/\s+/g, ' ').trim()
+        )
+      ).filter((r) => r.length > 0);
+      if (!rows.length) return '';
+      const header = '| ' + rows[0].join(' | ') + ' |';
+      const sep = '| ' + rows[0].map(() => '---').join(' | ') + ' |';
+      const body = rows.slice(1).map((r) => '| ' + r.join(' | ') + ' |');
+      return '\n\n' + [header, sep, ...body].join('\n') + '\n\n';
+    }
+    if (tag === 'P') {
+      const inner = [...node.childNodes].map((c) => domToMarkdown(c, listDepth)).join('').trim();
+      return inner ? '\n\n' + inner + '\n\n' : '';
+    }
+    const inner = [...node.childNodes].map((c) => domToMarkdown(c, listDepth)).join('');
+    if (tag === 'DIV' || tag === 'SECTION' || tag === 'ARTICLE') {
+      // Preserve block boundary if this div directly contains block-level text or sits among sibling message parts
+      const t = inner.trim();
+      if (!t) return '';
+      return inner;
+    }
+    return inner;
+  }
+
+  function cleanMarkdown(raw) {
+    if (!raw) return '';
+    return raw
+      .replace(/\r\n/g, '\n')
+      .replace(/[ \t]+\n/g, '\n')
+      .replace(/\n{3,}/g, '\n\n')
+      .trim();
+  }
+
+  function getAssistantMessageEls() {
+    const thread = getThreadEl();
+    const scope = thread || document;
+    const byRole = [...scope.querySelectorAll('[data-message-item="true"][data-message-role="assistant"]')];
+    if (byRole.length > 0) return byRole;
+    return [...scope.querySelectorAll('[data-message-item="true"][data-message-side="agent"]')];
+  }
+
   function extractThreadText() {
     const thread = getThreadEl();
     if (!thread) return '';
-    const clone = thread.cloneNode(true);
-    clone.querySelectorAll('pre').forEach((pre) => {
-      const codeEl = pre.querySelector('code');
-      const rawCode = (codeEl ? codeEl.innerText : pre.innerText) || '';
-      let lang = '';
-      if (codeEl && codeEl.className) {
-        const m = String(codeEl.className).match(/language-([a-z0-9_+-]+)/i);
-        if (m) lang = m[1];
-      }
-      const fence = '\n```' + lang + '\n' + rawCode.replace(/\n$/, '') + '\n```\n';
-      pre.replaceWith(document.createTextNode(fence));
-    });
-    clone.querySelectorAll('button, [role="button"], svg').forEach((n) => n.remove());
-    return (clone.innerText || '').trim();
+    return cleanMarkdown(domToMarkdown(thread, 0));
   }
   function getComposer() {
     return document.querySelector('textarea[placeholder="Message"]')
@@ -882,6 +1024,11 @@ const MUSE_WARM_JS: &str = r#"
       }
       const baselineText = extractThreadText();
       const baselineCopyCount = countCopyButtons();
+      const baselineMsgIds = new Set(
+        [...document.querySelectorAll('[data-message-item="true"]')]
+          .map((el) => el.getAttribute('data-message-id') || '')
+          .filter(Boolean)
+      );
       const promptNeedle = prompt.trim();
 
       async function fillAndSend() {
@@ -910,6 +1057,8 @@ const MUSE_WARM_JS: &str = r#"
       }
 
       let lastEmitted = '';
+      const emittedByBubble = new Map(); // msgId -> string already emitted for that bubble
+      let emittedBubbleCount = 0;
       let sawStart = false;
       let lastChangeAt = Date.now();
       let lastApproveAttemptAt = 0;
@@ -989,7 +1138,20 @@ const MUSE_WARM_JS: &str = r#"
         return lines.join('\n').trim();
       }
 
-      function computeReply() {
+      function computeNewAssistantBubbles() {
+        const els = getAssistantMessageEls();
+        const fresh = [];
+        for (let i = 0; i < els.length; i++) {
+          const el = els[i];
+          const id = el.getAttribute('data-message-id') || ('idx-' + i);
+          if (baselineMsgIds.has(id)) continue;
+          const md = stripTransientMuseStatus(cleanMarkdown(domToMarkdown(el, 0)));
+          if (md) fresh.push({ id, md });
+        }
+        return fresh;
+      }
+
+      function computeReplyFallback() {
         const full = extractThreadText();
         if (!full || full === baselineText) return '';
         let tail = (baselineText && full.startsWith(baselineText)) ? full.slice(baselineText.length).trim() : full;
@@ -1013,36 +1175,68 @@ const MUSE_WARM_JS: &str = r#"
         }
         const idle = isAgentIdle();
         const copyDone = countCopyButtons() > baselineCopyCount;
-        const reply = computeReply();
-        if (reply && reply !== lastEmitted) {
-          sawStart = true;
-          let delta = '';
-          if (reply.startsWith(lastEmitted)) {
-            delta = reply.slice(lastEmitted.length);
-            lastEmitted = reply;
-          } else if (lastEmitted && reply.includes(lastEmitted)) {
-            const idx = reply.indexOf(lastEmitted);
-            delta = reply.slice(idx + lastEmitted.length);
-            lastEmitted = reply;
-          } else if (!lastEmitted) {
-            delta = reply;
-            lastEmitted = reply;
-          } else {
-            // Re-formatted block (e.g. inline code upgraded to fenced code block): compute common prefix
-            let p = 0;
-            const maxP = Math.min(lastEmitted.length, reply.length);
-            while (p < maxP && lastEmitted[p] === reply[p]) p++;
-            if (reply.length > lastEmitted.length + 2) {
-              delta = reply.slice(p);
-              lastEmitted = reply;
+
+        // Primary path: per-bubble assistant message extraction (preserves Markdown, separates multiple bubbles cleanly with \n\n, never merges or scrambles text).
+        const freshBubbles = computeNewAssistantBubbles();
+        if (freshBubbles.length > 0) {
+          for (const b of freshBubbles) {
+            const prev = emittedByBubble.get(b.id) || '';
+            if (b.md === prev) continue;
+            let delta = '';
+            if (!prev) {
+              delta = (emittedBubbleCount > 0 ? '\n\n' : '') + b.md;
+              emittedByBubble.set(b.id, b.md);
+              emittedBubbleCount += 1;
+            } else if (b.md.startsWith(prev)) {
+              delta = b.md.slice(prev.length);
+              emittedByBubble.set(b.id, b.md);
+            } else if (b.md.includes(prev)) {
+              const idx = b.md.indexOf(prev);
+              delta = b.md.slice(idx + prev.length);
+              emittedByBubble.set(b.id, b.md);
+            } else {
+              // Handle minor inline markdown upgrade (e.g. plain text wrapped in `code` or **bold**)
+              // Only emit genuinely new trailing lines/content so we never scramble mid-sentence.
+              const prevLines = prev.split('\n');
+              const curLines = b.md.split('\n');
+              if (curLines.length > prevLines.length) {
+                const extra = curLines.slice(prevLines.length).join('\n');
+                if (extra.trim()) {
+                  delta = '\n' + extra;
+                }
+                emittedByBubble.set(b.id, b.md);
+              }
+            }
+            if (delta) {
+              sawStart = true;
+              lastChangeAt = now;
+              emit({ job_id: jobId, t: 'delta', text: delta });
             }
           }
-          lastChangeAt = now;
-          if (delta) emit({ job_id: jobId, t: 'delta', text: delta });
+        } else if (emittedBubbleCount === 0) {
+          // Fallback if Muse ever changes `data-message-item` attributes
+          const reply = computeReplyFallback();
+          if (reply && reply !== lastEmitted) {
+            sawStart = true;
+            let delta = '';
+            if (reply.startsWith(lastEmitted)) {
+              delta = reply.slice(lastEmitted.length);
+              lastEmitted = reply;
+            } else if (lastEmitted && reply.includes(lastEmitted)) {
+              const idx = reply.indexOf(lastEmitted);
+              delta = reply.slice(idx + lastEmitted.length);
+              lastEmitted = reply;
+            } else if (!lastEmitted) {
+              delta = reply;
+              lastEmitted = reply;
+            }
+            lastChangeAt = now;
+            if (delta) emit({ job_id: jobId, t: 'delta', text: delta });
+          }
         }
         const quietMs = now - lastChangeAt;
         const hardQuietMs = approvedBridgeHost ? 55000 : 18000;
-        if (sawStart && ((copyDone && idle && quietMs >= 400) || (idle && quietMs >= 1200) || quietMs >= hardQuietMs)) {
+        if (sawStart && ((copyDone && idle && quietMs >= 450) || (idle && quietMs >= 1300) || quietMs >= hardQuietMs)) {
           this.cancelActive();
           emit({ job_id: jobId, t: 'done', status: 200 });
           return;
