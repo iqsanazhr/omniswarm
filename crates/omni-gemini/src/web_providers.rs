@@ -821,15 +821,33 @@ const MUSE_WARM_JS: &str = r#"
       let sawStart = false;
       let lastChangeAt = Date.now();
 
+      function stripTransientMuseStatus(raw) {
+        if (!raw) return '';
+        const transientRe = /^(?:still\s+sending\.{0,3}|sending\.{0,3}|sent|delivered|just\s+now|thinking\.{0,3}|working\.{0,3}|typing\.{0,3}|generating\.{0,3}|searching\.{0,3})$/i;
+        const lines = raw.split(/\r?\n/);
+        while (lines.length && (!lines[0].trim() || transientRe.test(lines[0].trim()))) {
+          lines.shift();
+        }
+        while (lines.length && (!lines[lines.length - 1].trim() || transientRe.test(lines[lines.length - 1].trim()))) {
+          lines.pop();
+        }
+        return lines.join('\n').trim();
+      }
+
       function computeReply() {
         const full = extractThreadText();
         if (!full || full === baselineText) return '';
         let tail = (baselineText && full.startsWith(baselineText)) ? full.slice(baselineText.length).trim() : full;
         const idx = tail.lastIndexOf(promptNeedle);
-        if (idx >= 0) return tail.slice(idx + promptNeedle.length).trim();
-        const shortN = promptNeedle.slice(0, 40);
-        const sIdx = shortN ? tail.lastIndexOf(shortN) : -1;
-        return sIdx >= 0 ? tail.slice(sIdx + shortN.length).trim() : '';
+        let raw = '';
+        if (idx >= 0) {
+          raw = tail.slice(idx + promptNeedle.length).trim();
+        } else {
+          const shortN = promptNeedle.slice(0, 40);
+          const sIdx = shortN ? tail.lastIndexOf(shortN) : -1;
+          raw = sIdx >= 0 ? tail.slice(sIdx + shortN.length).trim() : '';
+        }
+        return stripTransientMuseStatus(raw);
       }
 
       const tick = () => {
@@ -844,7 +862,7 @@ const MUSE_WARM_JS: &str = r#"
           if (delta) emit({ job_id: jobId, t: 'delta', text: delta });
         }
         const quietMs = now - lastChangeAt;
-        if (sawStart && ((idle && quietMs >= 1200) || quietMs >= 3200)) {
+        if (sawStart && ((idle && quietMs >= 1400) || quietMs >= 5000)) {
           this.cancelActive();
           emit({ job_id: jobId, t: 'done', status: 200 });
           return;
