@@ -242,6 +242,16 @@ fn prune_old_tool_outputs(messages: &[Value]) -> Vec<Value> {
         .collect()
 }
 
+fn is_muse_model(model: &str) -> bool {
+    let low = model
+        .trim()
+        .split('@')
+        .next()
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    low.starts_with("muse-") || low == "muse" || low == "atlas"
+}
+
 fn is_omniai_passthrough_model(model: &str) -> bool {
     let m = model.trim().to_ascii_lowercase();
     m.starts_with("omniai/") || m == "gpt-6.3-astra" || m == "gpt-6-3-astra"
@@ -1218,7 +1228,13 @@ async fn chat_completions(
         .and_then(Value::as_array)
         .cloned()
         .unwrap_or_default();
-    let (tools, _ns_map) = extract_openai_tools(req.get("tools"));
+    let (tools, _ns_map) = if is_muse_model(&model) {
+        // Muse (Meta Hatch) enforces an anti-tool-proxy guardrail and indexes pasted XML tool
+        // protocols into persistent memory; keep Muse prompts clean without <omni_call> wrappers.
+        (None, HashMap::new())
+    } else {
+        extract_openai_tools(req.get("tools"))
+    };
     let tool_choice = parse_openai_tool_choice(req.get("tool_choice"));
     let tools_present = tools
         .as_ref()
@@ -2999,7 +3015,11 @@ async fn responses_api(
     let (session_cursor, session_account, existing_nonce, existing_sent_count) = existing_entry
         .map(|e| (Some(e.cursor), e.account_id, e.tool_nonce, e.sent_msg_count))
         .unwrap_or((None, None, None, 0));
-    let (tools, ns_map) = extract_openai_tools(req.get("tools"));
+    let (tools, ns_map) = if is_muse_model(&model) {
+        (None, HashMap::new())
+    } else {
+        extract_openai_tools(req.get("tools"))
+    };
     let tool_choice = parse_openai_tool_choice(req.get("tool_choice"));
     let tools_present = tools
         .as_ref()

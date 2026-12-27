@@ -737,13 +737,32 @@ const MUSE_WARM_JS: &str = r#"
     return (el?.innerText || '').trim();
   }
   function isAgentIdle() {
-    const st = getStatusText().toLowerCase();
-    return st.includes('idle') || st === '';
+    if (document.querySelector('button[aria-label*="Stop" i], button[aria-label*="Cancel" i]')) {
+      return false;
+    }
+    const lines = getStatusText().split(/\r?\n/).map((s) => s.trim().toLowerCase()).filter(Boolean);
+    if (!lines.length) return true;
+    const head = lines.slice(0, 2).join(' ');
+    return head.includes('idle') || head.includes('connected');
+  }
+  function countCopyButtons() {
+    return document.querySelectorAll('button[aria-label="Copy response"]').length;
   }
   function extractThreadText() {
     const thread = getThreadEl();
     if (!thread) return '';
     const clone = thread.cloneNode(true);
+    clone.querySelectorAll('pre').forEach((pre) => {
+      const codeEl = pre.querySelector('code');
+      const rawCode = (codeEl ? codeEl.innerText : pre.innerText) || '';
+      let lang = '';
+      if (codeEl && codeEl.className) {
+        const m = String(codeEl.className).match(/language-([a-z0-9_+-]+)/i);
+        if (m) lang = m[1];
+      }
+      const fence = '\n```' + lang + '\n' + rawCode.replace(/\n$/, '') + '\n```\n';
+      pre.replaceWith(document.createTextNode(fence));
+    });
     clone.querySelectorAll('button, [role="button"], svg').forEach((n) => n.remove());
     return (clone.innerText || '').trim();
   }
@@ -769,13 +788,19 @@ const MUSE_WARM_JS: &str = r#"
       if (activeTimer) { clearInterval(activeTimer); activeTimer = null; }
     },
     async openNewSideChat() {
-      let newBtn = [...document.querySelectorAll('[data-testid="hatch-side-chats-panel-content"] button, button')]
-        .find((b) => /^new side chat$/i.test((b.innerText || '').trim()));
+      let newBtn = document.querySelector('[data-testid="hatch-chat-compose"]')
+        || document.querySelector('button[aria-label="New side chat"]')
+        || [...document.querySelectorAll('[data-testid="hatch-side-chats-panel-content"] button, button')]
+          .find((b) => /^new side chat$/i.test((b.getAttribute('aria-label') || b.innerText || '').trim()));
       if (!newBtn) {
+        const chatNav = document.querySelector('[data-testid="hatch-nav-chat"]');
+        if (chatNav) { chatNav.click(); await sleep(500); }
         const trigger = document.querySelector('[data-testid="hatch-chat-switcher-trigger"]');
         if (trigger) { trigger.click(); await sleep(450); }
-        newBtn = [...document.querySelectorAll('button')]
-          .find((b) => /^new side chat$/i.test((b.innerText || '').trim()));
+        newBtn = document.querySelector('[data-testid="hatch-chat-compose"]')
+          || document.querySelector('button[aria-label="New side chat"]')
+          || [...document.querySelectorAll('button')]
+            .find((b) => /^new side chat$/i.test((b.getAttribute('aria-label') || b.innerText || '').trim()));
       }
       if (newBtn) { newBtn.click(); await sleep(650); }
     },
@@ -790,6 +815,7 @@ const MUSE_WARM_JS: &str = r#"
         return;
       }
       const baselineText = extractThreadText();
+      const baselineCopyCount = countCopyButtons();
       const promptNeedle = prompt.trim();
 
       async function fillAndSend() {
@@ -853,6 +879,7 @@ const MUSE_WARM_JS: &str = r#"
       const tick = () => {
         const now = Date.now();
         const idle = isAgentIdle();
+        const copyDone = countCopyButtons() > baselineCopyCount;
         const reply = computeReply();
         if (reply && reply !== lastEmitted) {
           sawStart = true;
@@ -862,7 +889,7 @@ const MUSE_WARM_JS: &str = r#"
           if (delta) emit({ job_id: jobId, t: 'delta', text: delta });
         }
         const quietMs = now - lastChangeAt;
-        if (sawStart && ((idle && quietMs >= 1400) || quietMs >= 5000)) {
+        if (sawStart && ((copyDone && quietMs >= 350) || (idle && quietMs >= 1100) || quietMs >= 3500)) {
           this.cancelActive();
           emit({ job_id: jobId, t: 'done', status: 200 });
           return;
