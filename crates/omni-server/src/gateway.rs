@@ -1228,6 +1228,12 @@ async fn chat_completions(
         .and_then(Value::as_array)
         .cloned()
         .unwrap_or_default();
+    let muse_bridge_active = is_muse_model(&model) && state.muse_bridge.is_enabled();
+    if muse_bridge_active
+        && let Some(raw_tools) = req.get("tools").and_then(Value::as_array)
+    {
+        state.muse_bridge.register_ide_tools(raw_tools);
+    }
     let (tools, _ns_map) = extract_openai_tools(if is_muse_model(&model) {
         None
     } else {
@@ -1479,10 +1485,44 @@ async fn chat_completions(
         Ok(refs) => refs,
         Err(resp) => return resp,
     };
+    if muse_bridge_active
+        && req
+            .get("tools")
+            .and_then(Value::as_array)
+            .is_some_and(|a| !a.is_empty())
+    {
+        let cfg = state.muse_bridge.config();
+        let mode_hint = if cfg.execution_mode == "native_ide_relay" {
+            "Native IDE Relay (tool calls are executed by the user's local Antigravity IDE)"
+        } else {
+            "Direct Bridge + Live Progress"
+        };
+        prompt.push_str(&format!(
+            "\n\n[AGY Omni Muse Bridge] Custom MCP connector 'agy-omni-bridge' is active in {mode_hint}. Use its MCP tools when local workspace files or commands are needed, and prefer agy_batch to bundle multiple reads/searches into a single round-trip."
+        ));
+    }
+
     let router = state.router_snapshot();
     let cid = format!("chatcmpl-{}", &Uuid::new_v4().simple().to_string()[..12]);
 
     if stream {
+        let muse_session_key = session_id
+            .clone()
+            .unwrap_or_else(|| format!("muse_default:{model}"));
+        let muse_resolved_count = if muse_bridge_active {
+            state
+                .muse_bridge
+                .resolve_tool_messages_from_openai(&messages)
+                .await
+        } else {
+            0
+        };
+        let parked_muse_turn = if muse_bridge_active && muse_resolved_count > 0 {
+            state.muse_bridge.take_parked_turn(&muse_session_key).await
+        } else {
+            None
+        };
+
         // Prepare a stateless full-context fallback prompt when running a cursor delta turn,
         // so if Gemini Web rejects/stalls the continuation cursor, we evict the stale cursor and
         // seamlessly auto-recover in stateless mode on the exact same SSE stream.
@@ -1503,25 +1543,29 @@ async fn chat_completions(
         } else {
             None
         };
-        let mut upstream_rx = match router
-            .stream_generate_with_options(
-                &model,
-                &prompt,
-                file_refs.clone(),
-                account_id.clone(),
-                session_cursor.clone(),
-                mcp_connector_name.clone(),
-                is_confirmation_response,
-            )
-            .await
-        {
-            Ok(rx) => rx,
-            Err(e) => {
-                return (
-                    StatusCode::BAD_GATEWAY,
-                    Json(json!({"error": {"message": format!("upstream error: {e}")}})),
+        let mut upstream_rx = if let Some(parked) = parked_muse_turn {
+            parked.upstream_rx
+        } else {
+            match router
+                .stream_generate_with_options(
+                    &model,
+                    &prompt,
+                    file_refs.clone(),
+                    account_id.clone(),
+                    session_cursor.clone(),
+                    mcp_connector_name.clone(),
+                    is_confirmation_response,
                 )
-                    .into_response();
+                .await
+            {
+                Ok(rx) => rx,
+                Err(e) => {
+                    return (
+                        StatusCode::BAD_GATEWAY,
+                        Json(json!({"error": {"message": format!("upstream error: {e}")}})),
+                    )
+                        .into_response();
+                }
             }
         };
         let (tx, rx) = tokio::sync::mpsc::channel::<Result<Event, Infallible>>(32);
@@ -1536,6 +1580,26 @@ async fn chat_completions(
         let active_prompt = prompt.clone();
         let mut active_nonce = nonce.clone();
         tokio::spawn(async move {
+            struct MuseIdeStreamGuard(Option<Arc<crate::muse_bridge::MuseBridgeState>>);
+            impl Drop for MuseIdeStreamGuard {
+                fn drop(&mut self) {
+                    if let Some(ref b) = self.0 {
+                        b.leave_ide_stream();
+                    }
+                }
+            }
+            let _muse_guard = if muse_bridge_active {
+                state_for_stream.muse_bridge.enter_ide_stream();
+                Some(MuseIdeStreamGuard(Some(Arc::clone(&state_for_stream.muse_bridge))))
+            } else {
+                None
+            };
+            let mut muse_ev_rx = if muse_bridge_active {
+                Some(state_for_stream.muse_bridge.subscribe())
+            } else {
+                None
+            };
+
             let mut parser = NonceStreamingToolParser::new(&active_nonce);
             let mut sent_role = false;
             let mut tc_index: usize = 0;
@@ -1548,7 +1612,119 @@ async fn chat_completions(
                 let mut invalid_url_scrubbed_abort = false;
                 let mut tool_refusal_abort = false;
                 let mut refusal_hold_buf = String::new();
-                while let Some(ev) = upstream_rx.recv().await {
+                loop {
+                    let next_ev = if let Some(ref mut mrx) = muse_ev_rx {
+                        tokio::select! {
+                            ev_opt = upstream_rx.recv() => ev_opt,
+                            mev_res = mrx.recv() => {
+                                if let Ok(mev) = mev_res {
+                                    let is_relay_mode = state_for_stream.muse_bridge.config().execution_mode == "native_ide_relay";
+                                    if mev.kind == "tool_call_pending" && is_relay_mode {
+                                        // Coalesce parallel / agy_batch calls arriving within 150ms
+                                        let mut batched = vec![mev];
+                                        let deadline = tokio::time::Instant::now() + std::time::Duration::from_millis(150);
+                                        while tokio::time::Instant::now() < deadline {
+                                            match tokio::time::timeout_at(deadline, mrx.recv()).await {
+                                                Ok(Ok(extra)) if extra.kind == "tool_call_pending" => batched.push(extra),
+                                                Ok(Ok(_)) => continue,
+                                                _ => break,
+                                            }
+                                        }
+                                        let tc_json: Vec<Value> = batched
+                                            .iter()
+                                            .filter_map(|item| {
+                                                let call_id = item.call_id.clone()?;
+                                                let tname = item.tool_name.clone()?;
+                                                let args_s = item
+                                                    .arguments
+                                                    .as_ref()
+                                                    .map(|v| v.to_string())
+                                                    .unwrap_or_else(|| "{}".to_owned());
+                                                let idx = tc_index;
+                                                tc_index += 1;
+                                                output_chars += tname.len() + args_s.chars().count();
+                                                Some(json!({
+                                                    "index": idx,
+                                                    "id": call_id,
+                                                    "type": "function",
+                                                    "function": {
+                                                        "name": tname,
+                                                        "arguments": args_s
+                                                    }
+                                                }))
+                                            })
+                                            .collect();
+                                        if !tc_json.is_empty() {
+                                            let mut delta = json!({"tool_calls": tc_json});
+                                            if !sent_role {
+                                                delta["role"] = json!("assistant");
+                                            }
+                                            let chunk = json!({
+                                                "id": cid,
+                                                "object": "chat.completion.chunk",
+                                                "created": created_at,
+                                                "model": model,
+                                                "choices": [{"index": 0, "delta": delta, "finish_reason": null}]
+                                            });
+                                            if tx.send(Ok(Event::default().data(chunk.to_string()))).await.is_err() {
+                                                return;
+                                            }
+                                            // Park active Muse upstream stream so the next IDE turn with role="tool" resumes seamlessly
+                                            state_for_stream.muse_bridge.park_turn(
+                                                muse_session_key.clone(),
+                                                crate::muse_bridge::ParkedMuseTurn {
+                                                    upstream_rx,
+                                                    model: model_for_stream.clone(),
+                                                    account_id: acc_for_stream.clone(),
+                                                    parked_at_ms: crate::muse_bridge::unix_now_ms(),
+                                                },
+                                            ).await;
+                                            let done_chunk = json!({
+                                                "id": cid,
+                                                "object": "chat.completion.chunk",
+                                                "created": created_at,
+                                                "model": model,
+                                                "choices": [{"index": 0, "delta": {}, "finish_reason": "tool_calls"}]
+                                            });
+                                            let _ = tx.send(Ok(Event::default().data(done_chunk.to_string()))).await;
+                                            let _ = tx.send(Ok(Event::default().data("[DONE]"))).await;
+                                            return;
+                                        }
+                                    } else if matches!(
+                                        mev.kind.as_str(),
+                                        "session_initialized"
+                                            | "tools_listed"
+                                            | "tool_call_received"
+                                            | "tool_call_resolved"
+                                            | "tool_call_completed"
+                                    ) {
+                                        let progress_line = format!("[Muse MCP] {}\n", mev.summary);
+                                        let mut delta = json!({"reasoning_content": progress_line});
+                                        if !sent_role {
+                                            delta["role"] = json!("assistant");
+                                            sent_role = true;
+                                        }
+                                        let chunk = json!({
+                                            "id": cid,
+                                            "object": "chat.completion.chunk",
+                                            "created": created_at,
+                                            "model": model,
+                                            "choices": [{"index": 0, "delta": delta, "finish_reason": null}]
+                                        });
+                                        if tx.send(Ok(Event::default().data(chunk.to_string()))).await.is_err() {
+                                            return;
+                                        }
+                                    }
+                                }
+                                continue;
+                            }
+                        }
+                    } else {
+                        upstream_rx.recv().await
+                    };
+                    let Some(ev) = next_ev else {
+                        break;
+                    };
                     match ev {
                         Ok(StreamEvent::Cursor(c)) => {
                             let conv_id_str = c.conversation_id.clone();

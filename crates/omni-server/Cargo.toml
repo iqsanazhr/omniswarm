@@ -34,6 +34,7 @@ sha2.workspace = true
 subtle.workspace = true
 tokio.workspace = true
 tokio-stream.workspace = true
+tokio-tungstenite.workspace = true
 tray-icon = { workspace = true, optional = true }
 url.workspace = true
 uuid.workspace = true

@@ -424,10 +424,10 @@ const CLAUDE_DIRECT_WIRE_JS: &str = r#"
           body.create_conversation_params = {
             name: '',
             model,
-            include_conversation_preferences: true,
+            include_conversation_preferences: false,
             paprika_mode: null,
             compass_mode: null,
-            tool_search_mode: 'auto',
+            tool_search_mode: 'off',
             is_temporary: Boolean(cfg.temporaryChat),
           };
         }

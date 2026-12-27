@@ -2271,6 +2271,7 @@ dependencies = [
  "subtle",
  "tokio",
  "tokio-stream",
+ "tokio-tungstenite",
  "tray-icon",
  "url",
  "uuid",

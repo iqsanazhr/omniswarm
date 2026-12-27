@@ -73,10 +73,43 @@ pub fn find_cloudflared_bin() -> Option<PathBuf> {
         for raw in &[
             r"C:\Program Files (x86)\cloudflared\cloudflared.exe",
             r"C:\Program Files\cloudflared\cloudflared.exe",
+            "/usr/local/bin/cloudflared",
+            "/usr/bin/cloudflared",
         ] {
             let p = PathBuf::from(raw);
             if p.is_file() {
                 return Some(p);
+            }
+        }
+        if let Ok(local_app) = std::env::var("LOCALAPPDATA") {
+            let p = PathBuf::from(local_app)
+                .join("cloudflared")
+                .join("cloudflared.exe");
+            if p.is_file() {
+                return Some(p);
+            }
+        }
+        if let Ok(home) = std::env::var("USERPROFILE").or_else(|_| std::env::var("HOME")) {
+            let home_p = PathBuf::from(&home);
+            let local_bin = home_p.join(".local").join("bin").join("cloudflared");
+            if local_bin.is_file() {
+                return Some(local_bin);
+            }
+            // Check ~/.t3/tools/cloudflared/<version>/<arch>/cloudflared(.exe)
+            let t3_root = home_p.join(".t3").join("tools").join("cloudflared");
+            if let Ok(vers) = std::fs::read_dir(&t3_root) {
+                for ver in vers.flatten() {
+                    if let Ok(arches) = std::fs::read_dir(ver.path()) {
+                        for arch in arches.flatten() {
+                            for name in &["cloudflared.exe", "cloudflared"] {
+                                let cand = arch.path().join(name);
+                                if cand.is_file() {
+                                    return Some(cand);
+                                }
+                            }
+                        }
+                    }
+                }
             }
         }
         None

@@ -24,6 +24,7 @@ use crate::accounts::{
     update_account_cookies_in_db,
 };
 use crate::auth::{LoginLimiter, load_or_create_admin_token, load_or_create_token, random_hex_token, unix_now};
+use crate::muse_bridge::MuseBridgeState;
 use crate::tunnel::TunnelManager;
 
 #[derive(Debug, Clone)]
@@ -61,6 +62,7 @@ pub struct AppState {
     pub web_provider_engine: Arc<omni_gemini::WebProviderEngine>,
     pub session_cursors: RwLock<HashMap<String, SessionCursorEntry>>,
     pub tunnel: Arc<TunnelManager>,
+    pub muse_bridge: Arc<MuseBridgeState>,
 }
 
 impl AppState {
@@ -191,6 +193,7 @@ impl AppState {
         );
 
         let tunnel = Arc::new(TunnelManager::new(&config.tunnel, config.server.port));
+        let muse_bridge = Arc::new(MuseBridgeState::new(&base_dir));
         let fail2ban = Arc::new(Fail2BanStore::new());
 
         Ok(Arc::new(Self {
@@ -217,6 +220,7 @@ impl AppState {
             web_provider_engine,
             session_cursors: RwLock::new(HashMap::new()),
             tunnel,
+            muse_bridge,
         }))
     }
 

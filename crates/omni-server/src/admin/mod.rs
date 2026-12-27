@@ -15,6 +15,7 @@ mod accounts_routes;
 mod auth_routes;
 mod common;
 mod gateway_routes;
+mod muse_bridge_routes;
 mod plugins_tunnel_routes;
 mod relay_routes;
 mod security_routes;
@@ -24,6 +25,7 @@ use accounts_routes::*;
 use auth_routes::*;
 use common::with_security_headers;
 use gateway_routes::*;
+use muse_bridge_routes::*;
 use plugins_tunnel_routes::*;
 use relay_routes::*;
 use security_routes::*;
@@ -114,6 +116,11 @@ pub fn admin_router(state: Arc<AppState>) -> Router {
         .route("/api/tunnel/status", get(api_tunnel_status))
         .route("/api/tunnel/start", post(api_tunnel_start))
         .route("/api/tunnel/stop", post(api_tunnel_stop))
+        .route("/api/muse-bridge/status", get(api_muse_bridge_status))
+        .route("/api/muse-bridge/config", post(api_muse_bridge_config))
+        .route("/api/muse-bridge/enable", post(api_muse_bridge_enable))
+        .route("/api/muse-bridge/disable", post(api_muse_bridge_disable))
+        .route("/api/muse-bridge/events", get(api_muse_bridge_events))
         .route("/api/plugins", get(api_plugins_list))
         .route("/api/plugins/sync", post(api_plugins_sync))
         .route("/api/plugins/{id}/enable", post(api_plugin_enable))

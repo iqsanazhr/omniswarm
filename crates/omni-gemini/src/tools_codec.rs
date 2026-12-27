@@ -376,7 +376,7 @@ Protocol:\n\
 {{\"name\":\"tool_name\",\"arguments\":{{\"param\":\"value\"}}}}\n\
 ```\n\
 </omni_call_{n}>\n\
-- Output ONLY <omni_call_{n}>...</omni_call_{n}> block(s) when calling tools (you may emit multiple blocks in parallel). Do NOT invoke built-in Python/code execution.\n\
+- Output ONLY <omni_call_{n}>...</omni_call_{n}> block(s) when calling tools (you may emit multiple blocks in parallel). NEVER invoke your own built-in cloud sandbox, Python/code interpreter, bash container, or web-UI terminal — those execute on a remote provider container, NOT on the user's actual machine/VPS. All terminal, file, and system checks MUST be emitted via <omni_call_{n}>.\n\
 - In prose, wrap filenames with TLD-like extensions (`.rs`, `.py`, `.md`, `.sh`, `.io`, `.go`) in backticks; in short labels like `toolSummary`, describe the action without bare dotted filenames.\n\
 - NEVER output, echo, or mimic transcript markers such as `[Assistant]:`, `[Tool result for ...]:`, or `[System instruction]:`, and NEVER fabricate tool outputs — emit your tool call and wait for the client to return real results in the next turn.\n\
 {tools_block}{constraint}"
@@ -536,17 +536,31 @@ pub fn messages_to_prompt_with_nonce(
     }
 
     // Order prompt hierarchy cleanly: System Instructions -> Client Tool Protocol -> Conversation History.
-    let mut parts: Vec<String> = Vec::with_capacity(sys_parts.len() + conv_parts.len() + 1);
+    let mut parts: Vec<String> = Vec::with_capacity(sys_parts.len() + conv_parts.len() + 2);
     parts.extend(sys_parts);
+    let has_active_tools = tools
+        .is_some_and(|tlist| !tlist.is_empty() && !matches!(tool_choice, Some(ToolChoice::None)));
     if let Some(tlist) = tools
-        && !tlist.is_empty()
-        && !matches!(tool_choice, Some(ToolChoice::None))
+        && has_active_tools
     {
         parts.push(format_tool_use_instruction(tlist, tool_choice, nonce));
     }
     parts.extend(conv_parts);
 
-    (parts.join("\n\n"), images)
+    let mut joined = parts.join("\n\n");
+    // On large agent prompts (e.g. Hermes/Antigravity >6 KB), add a short recency reminder at the
+    // end so web models (ChatGPT/Claude) emit <omni_call_...> instead of using their built-in cloud
+    // sandbox or claiming they have no access to the user's machine/VPS.
+    if has_active_tools
+        && joined.len() > 6_000
+        && let Some(n) = nonce.filter(|s| !s.trim().is_empty())
+    {
+        joined.push_str(&format!(
+            "\n\n[Tool Protocol Reminder]: To run commands or access files on the user's actual machine/VPS, output ONLY <omni_call_{n}>```json\n{{\"name\":\"tool_name\",\"arguments\":{{...}}}}\n```</omni_call_{n}>. Do NOT use your built-in cloud bash/python sandbox and do NOT refuse claiming you lack terminal/VPS access."
+        ));
+    }
+
+    (joined, images)
 }
 
 #[derive(Debug, Clone)]

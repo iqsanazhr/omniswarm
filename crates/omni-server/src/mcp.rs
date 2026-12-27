@@ -49,11 +49,25 @@ pub fn mcp_router(state: Arc<AppState>) -> Router {
                 .delete(mcp_delete)
                 .options(mcp_cors_preflight),
         )
+        .route(
+            "/muse-mcp",
+            post(muse_mcp_post)
+                .get(mcp_get_guard)
+                .delete(mcp_delete)
+                .options(mcp_cors_preflight),
+        )
         .route("/sse", get(mcp_sse_stream).options(mcp_cors_preflight))
         .route("/messages/", post(mcp_post).options(mcp_cors_preflight))
         .route(
             "/{token}/mcp",
             post(mcp_post_with_path_tok)
+                .get(mcp_get_guard)
+                .delete(mcp_delete_with_path_tok)
+                .options(mcp_cors_preflight),
+        )
+        .route(
+            "/{token}/muse-mcp",
+            post(muse_mcp_post_with_path_tok)
                 .get(mcp_get_guard)
                 .delete(mcp_delete_with_path_tok)
                 .options(mcp_cors_preflight),
@@ -170,6 +184,11 @@ fn validate_host_header(headers: &HeaderMap, state: &AppState) -> bool {
         && let Ok(parsed) = url::Url::parse(&pub_url)
         && let Some(pub_host) = parsed.host_str()
         && host_only.eq_ignore_ascii_case(pub_host)
+    {
+        return true;
+    }
+    if let Some(muse_host) = state.muse_bridge.effective_public_host()
+        && host_only.eq_ignore_ascii_case(&muse_host)
     {
         return true;
     }
@@ -693,6 +712,340 @@ async fn mcp_post_with_path_tok(
         AuthDecision::Rejected(resp) => return resp,
     };
     with_cors(handle_mcp_rpc(&state, req, scope).await, origin)
+}
+
+async fn muse_mcp_post(
+    State(state): State<Arc<AppState>>,
+    peer: MaybePeerIp,
+    headers: HeaderMap,
+    Query(q): Query<TokenQuery>,
+    Json(req): Json<Value>,
+) -> Response {
+    let (scope, origin) = match guard_and_authenticate(&state, &headers, peer, &q, None) {
+        AuthDecision::Allowed { scope, origin } => (scope, origin),
+        AuthDecision::Rejected(resp) => return resp,
+    };
+    with_cors(handle_muse_mcp_http(&state, &headers, req, scope).await, origin)
+}
+
+async fn muse_mcp_post_with_path_tok(
+    State(state): State<Arc<AppState>>,
+    peer: MaybePeerIp,
+    Path(token): Path<String>,
+    headers: HeaderMap,
+    Query(q): Query<TokenQuery>,
+    Json(req): Json<Value>,
+) -> Response {
+    let (scope, origin) = match guard_and_authenticate(&state, &headers, peer, &q, Some(&token)) {
+        AuthDecision::Allowed { scope, origin } => (scope, origin),
+        AuthDecision::Rejected(resp) => return resp,
+    };
+    with_cors(handle_muse_mcp_http(&state, &headers, req, scope).await, origin)
+}
+
+async fn handle_muse_mcp_http(
+    state: &Arc<AppState>,
+    headers: &HeaderMap,
+    req: Value,
+    scope: McpTokenScope,
+) -> Response {
+    use crate::muse_bridge::{
+        MuseBridgeEvent, execute_direct_muse_tool, execute_muse_mcp_rpc_value, unix_now_ms,
+        virtual_call_timeout_secs,
+    };
+
+    if !state.muse_bridge.is_enabled() {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(json!({
+                "error": "Muse MCP Bridge is disabled. Enable it in AGY Omni Gateway & Security Settings."
+            })),
+        )
+            .into_response();
+    }
+
+    let method = req.get("method").and_then(Value::as_str).unwrap_or("");
+    if method == "notifications/initialized" || req.get("id").is_none() {
+        state.muse_bridge.touch_muse_seen();
+        return StatusCode::ACCEPTED.into_response();
+    }
+
+    let session_id = headers
+        .get("mcp-session-id")
+        .and_then(|v| v.to_str().ok())
+        .filter(|s| !s.trim().is_empty())
+        .map(str::to_owned)
+        .unwrap_or_else(|| format!("muse_{}", &uuid::Uuid::new_v4().simple().to_string()[..12]));
+
+    if method != "tools/call" {
+        let val = execute_muse_mcp_rpc_value(state, req, scope).await;
+        let mut resp = Json(val).into_response();
+        if let Ok(hv) = HeaderValue::from_str(&session_id) {
+            resp.headers_mut().insert("mcp-session-id", hv);
+        }
+        return resp;
+    }
+
+    let accepts_sse = headers
+        .get(header::ACCEPT)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|a| a.contains("text/event-stream"));
+
+    if !accepts_sse {
+        let val = execute_muse_mcp_rpc_value(state, req, scope).await;
+        let mut resp = Json(val).into_response();
+        if let Ok(hv) = HeaderValue::from_str(&session_id) {
+            resp.headers_mut().insert("mcp-session-id", hv);
+        }
+        return resp;
+    }
+
+    // Streamable HTTP SSE with periodic `notifications/progress` heartbeats so Muse's
+    // 45s per-read socket timeout never triggers while waiting for IDE execution or Approve.
+    let id = req.get("id").cloned().unwrap_or(Value::Null);
+    let params = req.get("params").cloned().unwrap_or_else(|| json!({}));
+    let name = params
+        .get("name")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_owned();
+    let args = params
+        .get("arguments")
+        .cloned()
+        .unwrap_or_else(|| json!({}));
+    let call_id = format!("muse_call_{}", uuid::Uuid::new_v4().simple());
+    let progress_token = params
+        .pointer("/_meta/progressToken")
+        .cloned()
+        .unwrap_or_else(|| json!(format!("pt_{call_id}")));
+
+    state.muse_bridge.touch_muse_seen();
+    state.muse_bridge.increment_total_calls();
+    let cfg = state.muse_bridge.config();
+    let started_ms = unix_now_ms();
+    let heartbeat_ms = cfg.heartbeat_ms.clamp(1000, 15000);
+
+    state.muse_bridge.emit_event(MuseBridgeEvent {
+        ts_ms: started_ms,
+        kind: "tool_call_received".to_owned(),
+        call_id: Some(call_id.clone()),
+        tool_name: Some(name.clone()),
+        summary: format!("Muse calling {name}"),
+        arguments: Some(args.clone()),
+        elapsed_ms: None,
+        used_sse: Some(true),
+        heartbeats: None,
+        ok: None,
+    });
+
+    let (tx, rx) = tokio::sync::mpsc::channel::<Result<Event, Infallible>>(32);
+    let state_bg = Arc::clone(state);
+    let call_id_bg = call_id.clone();
+    let name_bg = name.clone();
+    let args_bg = args.clone();
+
+    tokio::spawn(async move {
+        let mut hb_seq: u32 = 0;
+        let send_progress = |seq: u32, msg: String| -> Event {
+            let notif = json!({
+                "jsonrpc": "2.0",
+                "method": "notifications/progress",
+                "params": {
+                    "progressToken": progress_token,
+                    "progress": seq,
+                    "message": msg
+                }
+            });
+            Event::default().event("message").data(notif.to_string())
+        };
+
+        let use_virtual_relay = cfg.execution_mode == "native_ide_relay"
+            && name_bg != "muse_bridge_ping"
+            && state_bg.muse_bridge.has_active_ide_stream();
+
+        let (work_tx, mut work_rx) = tokio::sync::oneshot::channel::<(String, bool)>();
+        let state_exec = Arc::clone(&state_bg);
+        let call_id_exec = call_id_bg.clone();
+        let name_exec = name_bg.clone();
+        let args_exec = args_bg.clone();
+
+        tokio::spawn(async move {
+            let outcome = if use_virtual_relay {
+                if name_exec == "agy_batch" {
+                    let calls = args_exec
+                        .get("calls")
+                        .and_then(Value::as_array)
+                        .cloned()
+                        .unwrap_or_default();
+                    if calls.is_empty() {
+                        (
+                            json!({"ok": false, "error": "agy_batch requires non-empty 'calls'"})
+                                .to_string(),
+                            true,
+                        )
+                    } else {
+                        let mut waiters = Vec::with_capacity(calls.len());
+                        for (idx, c) in calls.into_iter().enumerate() {
+                            let sub_name = c
+                                .get("tool")
+                                .and_then(Value::as_str)
+                                .unwrap_or("")
+                                .trim()
+                                .to_owned();
+                            let sub_args =
+                                c.get("arguments").cloned().unwrap_or_else(|| json!({}));
+                            if sub_name.is_empty() || sub_name == "agy_batch" {
+                                waiters.push((idx, sub_name, None));
+                            } else {
+                                let sub_id = format!("{call_id_exec}_{idx}");
+                                let rx = state_exec
+                                    .muse_bridge
+                                    .enqueue_virtual_call(
+                                        sub_id.clone(),
+                                        sub_name.clone(),
+                                        sub_args,
+                                    )
+                                    .await;
+                                waiters.push((idx, sub_name, Some((sub_id, rx))));
+                            }
+                        }
+                        let mut results = Vec::with_capacity(waiters.len());
+                        let mut any_err = false;
+                        for (idx, sub_name, maybe_rx) in waiters {
+                            match maybe_rx {
+                                None => {
+                                    any_err = true;
+                                    results.push(json!({"index": idx, "tool": sub_name, "ok": false, "output": "invalid tool name"}));
+                                }
+                                Some((sub_id, rx)) => {
+                                    match tokio::time::timeout(
+                                        std::time::Duration::from_secs(virtual_call_timeout_secs()),
+                                        rx,
+                                    )
+                                    .await
+                                    {
+                                        Ok(Ok(r)) => {
+                                            if r.is_error {
+                                                any_err = true;
+                                            }
+                                            results.push(json!({"index": idx, "tool": sub_name, "ok": !r.is_error, "output": r.output}));
+                                        }
+                                        Ok(Err(_)) => {
+                                            any_err = true;
+                                            results.push(json!({"index": idx, "tool": sub_name, "ok": false, "output": "IDE relay closed"}));
+                                        }
+                                        Err(_) => {
+                                            state_exec.muse_bridge.remove_pending_call(&sub_id).await;
+                                            any_err = true;
+                                            results.push(json!({"index": idx, "tool": sub_name, "ok": false, "output": "Timed out waiting for Antigravity IDE"}));
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        (
+                            json!({"ok": !any_err, "batch_count": results.len(), "results": results})
+                                .to_string(),
+                            any_err,
+                        )
+                    }
+                } else {
+                    let rx = state_exec
+                        .muse_bridge
+                        .enqueue_virtual_call(call_id_exec.clone(), name_exec.clone(), args_exec)
+                        .await;
+                    match tokio::time::timeout(
+                        std::time::Duration::from_secs(virtual_call_timeout_secs()),
+                        rx,
+                    )
+                    .await
+                    {
+                        Ok(Ok(r)) => (r.output, r.is_error),
+                        Ok(Err(_)) => ("Antigravity IDE closed virtual relay channel".to_owned(), true),
+                        Err(_) => {
+                            state_exec.muse_bridge.remove_pending_call(&call_id_exec).await;
+                            (
+                                format!(
+                                    "Timed out after {}s waiting for Antigravity IDE",
+                                    virtual_call_timeout_secs()
+                                ),
+                                true,
+                            )
+                        }
+                    }
+                }
+            } else {
+                execute_direct_muse_tool(&state_exec, scope, &name_exec, &args_exec).await
+            };
+            let _ = work_tx.send(outcome);
+        });
+
+        // Initial heartbeat immediately for virtual relay so Muse resets its 45s socket timer
+        if use_virtual_relay {
+            hb_seq += 1;
+            let _ = tx
+                .send(Ok(send_progress(
+                    hb_seq,
+                    format!("Waiting for Antigravity IDE to execute {name_bg}..."),
+                )))
+                .await;
+        }
+
+        let mut ticker = tokio::time::interval(std::time::Duration::from_millis(heartbeat_ms));
+        ticker.tick().await; // consume immediate tick
+
+        let (output, is_err) = loop {
+            tokio::select! {
+                res = &mut work_rx => {
+                    break res.unwrap_or_else(|_| ("Tool execution task aborted".to_owned(), true));
+                }
+                _ = ticker.tick() => {
+                    hb_seq += 1;
+                    let secs = unix_now_ms().saturating_sub(started_ms) / 1000;
+                    if tx.send(Ok(send_progress(hb_seq, format!("Executing {name_bg} ({secs}s)...")))).await.is_err() {
+                        // Client disconnected
+                        state_bg.muse_bridge.remove_pending_call(&call_id_bg).await;
+                        return;
+                    }
+                }
+            }
+        };
+
+        let elapsed = unix_now_ms().saturating_sub(started_ms);
+        state_bg.muse_bridge.emit_event(MuseBridgeEvent {
+            ts_ms: unix_now_ms(),
+            kind: "tool_call_completed".to_owned(),
+            call_id: Some(call_id_bg),
+            tool_name: Some(name_bg.clone()),
+            summary: format!("{name_bg} {} ({elapsed} ms)", if is_err { "failed" } else { "done" }),
+            arguments: None,
+            elapsed_ms: Some(elapsed),
+            used_sse: Some(true),
+            heartbeats: Some(hb_seq),
+            ok: Some(!is_err),
+        });
+
+        let payload = json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "result": {
+                "content": [{"type": "text", "text": output}],
+                "isError": is_err
+            }
+        });
+        let _ = tx
+            .send(Ok(Event::default().event("message").data(payload.to_string())))
+            .await;
+    });
+
+    let stream = tokio_stream::wrappers::ReceiverStream::new(rx);
+    let mut resp = Sse::new(stream)
+        .keep_alive(KeepAlive::default())
+        .into_response();
+    if let Ok(hv) = HeaderValue::from_str(&session_id) {
+        resp.headers_mut().insert("mcp-session-id", hv);
+    }
+    resp
 }
 
 fn is_readonly_allowed_tool(state: &AppState, name: &str) -> bool {

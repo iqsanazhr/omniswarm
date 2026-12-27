@@ -5,6 +5,7 @@ pub mod auth;
 pub mod connect;
 pub mod gateway;
 pub mod mcp;
+pub mod muse_bridge;
 pub mod state;
 #[cfg(feature = "telegram")]
 pub mod telegram;
