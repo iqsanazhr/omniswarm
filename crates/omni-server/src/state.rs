@@ -328,7 +328,7 @@ impl AppState {
             .map(|a| a.provider.clone())
             .unwrap_or_else(|| "gemini".to_owned());
 
-        if acc_provider == "openai" || acc_provider == "muse" {
+        if acc_provider == "openai" || acc_provider == "muse" || acc_provider == "claude" {
             let kind = omni_gemini::WebProviderKind::from_str_lossy(&acc_provider);
             let sync_res = self
                 .web_provider_engine

@@ -1595,7 +1595,7 @@ fn run_serve(args: ServeArgs) -> i32 {
                         for (aid, prov) in targets {
                             let st_one = Arc::clone(&st);
                             qh.push(tokio::spawn(async move {
-                                if prov == "openai" || prov == "muse" {
+                                if prov == "openai" || prov == "muse" || prov == "claude" {
                                     let kind = omni_gemini::WebProviderKind::from_str_lossy(&prov);
                                     if let Ok(Ok(sync_res)) = tokio::time::timeout(
                                         std::time::Duration::from_secs(20),

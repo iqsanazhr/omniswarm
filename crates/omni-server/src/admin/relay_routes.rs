@@ -280,6 +280,7 @@ pub(super) async fn api_native_engine_login(
             .unwrap_or_else(|| match provider_kind {
                 omni_gemini::WebProviderKind::OpenAi => format!("OpenAI ChatGPT ({})", sync_res.tier),
                 omni_gemini::WebProviderKind::Muse => "Muse.ai (Atlas)".to_owned(),
+                omni_gemini::WebProviderKind::Claude => format!("Claude ({})", sync_res.tier),
                 omni_gemini::WebProviderKind::Gemini => "Gemini".to_owned(),
             });
         acc.priority = 10;

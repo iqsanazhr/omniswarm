@@ -921,7 +921,7 @@ async fn get_gateway_quota(
         for (aid, prov) in targets {
             let st = Arc::clone(&state);
             handles.push(tokio::spawn(async move {
-                if prov == "openai" || prov == "muse" {
+                if prov == "openai" || prov == "muse" || prov == "claude" {
                     let kind = omni_gemini::WebProviderKind::from_str_lossy(&prov);
                     if let Ok(Ok(sync_res)) = tokio::time::timeout(
                         std::time::Duration::from_secs(18),
@@ -1015,6 +1015,11 @@ async fn list_openai_models(
                 || low == "muse"
             {
                 ("meta-muse", "muse")
+            } else if m.mode_category.eq_ignore_ascii_case("CLAUDE")
+                || low.starts_with("claude-")
+                || low == "claude"
+            {
+                ("anthropic", "claude")
             } else if m.mode_category.eq_ignore_ascii_case("OPENAI")
                 || low.starts_with("gpt-")
                 || low.starts_with("chatgpt-")
@@ -1028,6 +1033,8 @@ async fn list_openai_models(
             let required_tier = if m.locked {
                 if provider == "openai" {
                     Some("Plus")
+                } else if provider == "claude" && low.starts_with("claude-fable") {
+                    Some("Pro/Max")
                 } else {
                     Some("Pro")
                 }

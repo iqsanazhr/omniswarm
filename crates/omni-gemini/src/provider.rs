@@ -33,7 +33,7 @@ use crate::protocol::{
     ConversationCursor, GeminiError, WrbStreamParser, build_stream_generate_body,
     build_stream_generate_url, build_task_generate_body, build_task_generate_url,
 };
-use crate::web_providers::{MuseWireRequest, OpenAiWireRequest, WebProviderEngine};
+use crate::web_providers::{ClaudeWireRequest, MuseWireRequest, OpenAiWireRequest, WebProviderEngine};
 
 const STREAM_STALL_TIMEOUT: Duration = Duration::from_secs(35);
 
@@ -418,6 +418,9 @@ impl GeminiWebClient {
         if low.starts_with("muse-") || low == "muse" || low == "atlas" {
             return Some("muse");
         }
+        if low.starts_with("claude-") || low == "claude" {
+            return Some("claude");
+        }
         if low.starts_with("gpt-")
             || low.starts_with("chatgpt-")
             || low.starts_with("o3")
@@ -738,6 +741,36 @@ impl GeminiWebClient {
                                 .as_ref()
                                 .map(|c| c.response_id.clone())
                                 .filter(|s| !s.is_empty()),
+                            temporary_chat: req.temporary_chats,
+                        },
+                    )
+                    .await
+                    .map_err(GeminiError::Transport)?
+            } else if prov == "claude" {
+                let raw_model = req.model.trim();
+                let (base_model, effort) = if let Some(m) = raw_model.strip_suffix("-max") {
+                    (m.to_owned(), "max".to_owned())
+                } else if let Some(m) = raw_model.strip_suffix("-extra") {
+                    (m.to_owned(), "extra".to_owned())
+                } else if let Some(m) = raw_model.strip_suffix("-high") {
+                    (m.to_owned(), "high".to_owned())
+                } else if let Some(m) = raw_model.strip_suffix("-medium") {
+                    (m.to_owned(), "medium".to_owned())
+                } else if let Some(m) = raw_model.strip_suffix("-low") {
+                    (m.to_owned(), "low".to_owned())
+                } else if raw_model.eq_ignore_ascii_case("claude") {
+                    ("claude-sonnet-5-6".to_owned(), "medium".to_owned())
+                } else {
+                    (raw_model.to_owned(), "medium".to_owned())
+                };
+                engine
+                    .stream_claude(
+                        &profile_id,
+                        ClaudeWireRequest {
+                            model: base_model,
+                            prompt: req.prompt.clone(),
+                            effort,
+                            conversation_id: req.cursor.as_ref().map(|c| c.conversation_id.clone()),
                             temporary_chat: req.temporary_chats,
                         },
                     )

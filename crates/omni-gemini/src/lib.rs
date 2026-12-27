@@ -61,7 +61,8 @@ pub use protocol::{
 };
 pub use types::{ConfirmationCard, GeneratedImage};
 pub use web_providers::{
-    MuseWireRequest, OpenAiWireRequest, WebProviderEngine, WebProviderKind, WebProviderSyncResult,
+    ClaudeWireRequest, MuseWireRequest, OpenAiWireRequest, WebProviderEngine, WebProviderKind,
+    WebProviderSyncResult,
 };
 pub use remy_protocol::{
     REMY_DEFAULT_PERSISTED_QUERY_ID, REMY_FEATURE_MODE, REMY_INTERACTION_MODE,

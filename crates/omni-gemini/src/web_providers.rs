@@ -35,6 +35,7 @@ pub enum WebProviderKind {
     Gemini,
     OpenAi,
     Muse,
+    Claude,
 }
 
 impl WebProviderKind {
@@ -42,6 +43,7 @@ impl WebProviderKind {
         match s.trim().to_ascii_lowercase().as_str() {
             "openai" | "chatgpt" | "gpt" => Self::OpenAi,
             "muse" | "muse.ai" | "atlas" => Self::Muse,
+            "claude" | "anthropic" | "claude.ai" => Self::Claude,
             _ => Self::Gemini,
         }
     }
@@ -51,6 +53,7 @@ impl WebProviderKind {
             Self::Gemini => "gemini",
             Self::OpenAi => "openai",
             Self::Muse => "muse",
+            Self::Claude => "claude",
         }
     }
 
@@ -59,6 +62,7 @@ impl WebProviderKind {
             Self::Gemini => "https://gemini.google.com/app",
             Self::OpenAi => "https://chatgpt.com/",
             Self::Muse => "https://muse.ai/",
+            Self::Claude => "https://claude.ai/",
         }
     }
 
@@ -67,6 +71,7 @@ impl WebProviderKind {
             Self::Gemini => "https://gemini.google.com/app",
             Self::OpenAi => "https://chatgpt.com/?temporary-chat=true",
             Self::Muse => "https://muse.ai/",
+            Self::Claude => "https://claude.ai/new",
         }
     }
 }
@@ -214,6 +219,276 @@ pub struct MuseWireRequest {
     pub prompt: String,
     pub new_side_chat: bool,
 }
+
+#[derive(Debug, Clone)]
+pub struct ClaudeWireRequest {
+    pub model: String,
+    pub prompt: String,
+    pub effort: String,
+    pub conversation_id: Option<String>,
+    pub temporary_chat: bool,
+}
+
+fn parse_claude_quota(usage: Option<&Value>, tier: &str, authenticated: bool, synced_at: u64) -> RealtimeUsageQuota {
+    let mut five_hourly_pct: Option<u32> = None;
+    let mut five_hourly_remaining: Option<String> = None;
+    let mut five_hourly_resets_at: Option<String> = None;
+    let mut weekly_pct: Option<u32> = None;
+    let mut weekly_remaining: Option<String> = None;
+    let mut weekly_resets_at: Option<String> = None;
+
+    if let Some(u) = usage {
+        if let Some(w5) = u.pointer("/windows/5h").or_else(|| u.get("five_hour")) {
+            let util = w5
+                .get("utilization")
+                .and_then(|v| v.as_f64().or_else(|| v.as_i64().map(|i| i as f64)));
+            if let Some(f) = util {
+                let pct = if f <= 1.0 { (f * 100.0).round() } else { f.round() }.clamp(0.0, 100.0) as u32;
+                five_hourly_pct = Some(pct);
+            }
+            five_hourly_resets_at = w5
+                .get("resets_at")
+                .and_then(|v| {
+                    v.as_str()
+                        .map(str::to_owned)
+                        .or_else(|| v.as_i64().and_then(epoch_secs_to_iso8601))
+                });
+            let st = w5.get("status").and_then(Value::as_str).unwrap_or("within_limit");
+            five_hourly_remaining = Some(if st == "within_limit" {
+                "Active (Claude Web)".to_owned()
+            } else {
+                format!("Claude ({st})")
+            });
+        }
+        if let Some(w7) = u.pointer("/windows/7d").or_else(|| u.get("seven_day")) {
+            let util = w7
+                .get("utilization")
+                .and_then(|v| v.as_f64().or_else(|| v.as_i64().map(|i| i as f64)));
+            if let Some(f) = util {
+                let pct = if f <= 1.0 { (f * 100.0).round() } else { f.round() }.clamp(0.0, 100.0) as u32;
+                weekly_pct = Some(pct);
+            }
+            weekly_resets_at = w7
+                .get("resets_at")
+                .and_then(|v| {
+                    v.as_str()
+                        .map(str::to_owned)
+                        .or_else(|| v.as_i64().and_then(epoch_secs_to_iso8601))
+                });
+            weekly_remaining = Some("7-day window".to_owned());
+        }
+    }
+
+    if five_hourly_remaining.is_none() {
+        five_hourly_remaining = Some(if authenticated {
+            "Active (Claude Web)".to_owned()
+        } else {
+            "Not signed in".to_owned()
+        });
+    }
+    if five_hourly_pct.is_none() && authenticated {
+        five_hourly_pct = Some(0);
+    }
+
+    RealtimeUsageQuota {
+        subscription_tier: Some(tier.to_ascii_uppercase()),
+        five_hourly_pct,
+        five_hourly_remaining,
+        five_hourly_resets_at,
+        weekly_pct,
+        weekly_remaining,
+        weekly_resets_at,
+        synced_at,
+        error: if authenticated {
+            None
+        } else {
+            Some("Claude.ai session not authenticated".to_owned())
+        },
+    }
+}
+
+const CLAUDE_DIRECT_WIRE_JS: &str = r#"
+(() => {
+  if (window.__omniClaudeWire) return;
+  function emit(obj) {
+    try {
+      if (typeof window.__omniProviderEmit === 'function') {
+        window.__omniProviderEmit(JSON.stringify(obj));
+      }
+    } catch {}
+  }
+  const activeControllers = new Map();
+  let orgCache = { uuid: null, name: null, tier: 'free', fetchedAt: 0 };
+  let lastMessageLimit = null;
+
+  function detectTier(org) {
+    const raw = JSON.stringify({
+      tier: org?.rate_limit_tier || '',
+      billing: org?.billing_type || '',
+      caps: org?.capabilities || [],
+    }).toLowerCase();
+    if (raw.includes('ultra')) return 'ultra';
+    if (raw.includes('max')) return 'max';
+    if (raw.includes('claude_pro') || raw.includes('"pro"') || raw.includes('pro_')) return 'pro';
+    return 'free';
+  }
+
+  async function ensureOrg(force = false) {
+    if (!force && orgCache.uuid && Date.now() - orgCache.fetchedAt < 300000) {
+      return orgCache;
+    }
+    const r = await fetch('/api/organizations', { credentials: 'include' });
+    if (!r.ok) throw new Error('organizations HTTP ' + r.status);
+    const arr = await r.json();
+    if (!Array.isArray(arr) || !arr.length || !arr[0].uuid) {
+      throw new Error('Claude belum login (organization kosong)');
+    }
+    const org = arr[0];
+    orgCache = {
+      uuid: org.uuid,
+      name: org.name || null,
+      tier: detectTier(org),
+      fetchedAt: Date.now(),
+    };
+    return orgCache;
+  }
+
+  window.__omniClaudeWire = {
+    async sync() {
+      try {
+        const org = await ensureOrg(true);
+        let usage = null;
+        try {
+          const ur = await fetch(`/api/organizations/${org.uuid}/usage`, { credentials: 'include' });
+          if (ur.ok) {
+            const rawUsage = await ur.json();
+            if (rawUsage && (rawUsage.five_hour || rawUsage.seven_day || rawUsage.windows)) {
+              usage = rawUsage;
+            }
+          }
+        } catch {}
+        if (!usage && lastMessageLimit) {
+          usage = lastMessageLimit;
+        }
+        return {
+          authenticated: true,
+          orgUuid: org.uuid,
+          name: org.name,
+          tier: org.tier,
+          usage,
+        };
+      } catch (e) {
+        return { authenticated: false, error: String(e && e.message || e) };
+      }
+    },
+    abortJob(jobId) {
+      const c = activeControllers.get(jobId);
+      if (c) {
+        try { c.abort(); } catch {}
+        activeControllers.delete(jobId);
+      }
+    },
+    async dispatch(cfg) {
+      const jobId = cfg.jobId;
+      const ac = new AbortController();
+      activeControllers.set(jobId, ac);
+      try {
+        const org = await ensureOrg(false);
+        const isNew = !cfg.conversationId;
+        const convId = cfg.conversationId || crypto.randomUUID();
+        const humanUuid = crypto.randomUUID();
+        const assistantUuid = crypto.randomUUID();
+        const model = cfg.model || 'claude-sonnet-5-6';
+        const effort = cfg.effort || 'medium';
+        const tz = Intl.DateTimeFormat().resolvedOptions().timeZone || 'Asia/Jakarta';
+
+        const body = {
+          prompt: cfg.prompt || '',
+          timezone: tz,
+          locale: 'en-US',
+          model,
+          effort,
+          thinking_mode: 'auto',
+          turn_message_uuids: {
+            human_message_uuid: humanUuid,
+            assistant_message_uuid: assistantUuid,
+          },
+          attachments: [],
+          files: [],
+          sync_sources: [],
+          completion_request_id: humanUuid,
+          rendering_mode: 'messages',
+          tools: [],
+        };
+        if (isNew) {
+          body.create_conversation_params = {
+            name: '',
+            model,
+            include_conversation_preferences: true,
+            paprika_mode: null,
+            compass_mode: null,
+            tool_search_mode: 'auto',
+            is_temporary: Boolean(cfg.temporaryChat),
+          };
+        }
+
+        const res = await fetch(`/api/organizations/${org.uuid}/chat_conversations/${convId}/completion`, {
+          method: 'POST',
+          credentials: 'include',
+          headers: {
+            'content-type': 'application/json',
+            'accept': 'text/event-stream',
+            'anthropic-client-platform': 'web_claude_ai',
+            'anthropic-client-version': '1.0.0',
+          },
+          body: JSON.stringify(body),
+          signal: ac.signal,
+        });
+        if (!res.ok || !res.body) {
+          let errTxt = '';
+          try { errTxt = (await res.text()).slice(0, 400); } catch {}
+          emit({ job_id: jobId, t: 'err', status: res.status, message: errTxt || ('HTTP ' + res.status) });
+          return;
+        }
+        emit({ job_id: jobId, t: 'meta', conversation_id: convId, assistant_uuid: assistantUuid });
+        const reader = res.body.getReader();
+        const decoder = new TextDecoder();
+        let buf = '';
+        while (true) {
+          const { value, done } = await reader.read();
+          if (done) break;
+          buf += decoder.decode(value, { stream: true });
+          const lines = buf.split(/\r?\n/);
+          buf = lines.pop() || '';
+          for (const line of lines) {
+            if (line.startsWith('data:')) {
+              if (line.includes('"message_limit"')) {
+                try {
+                  const p = JSON.parse(line.slice(5).trim());
+                  if (p && p.message_limit) lastMessageLimit = p.message_limit;
+                } catch {}
+              }
+              emit({ job_id: jobId, t: 'line', data: line });
+            }
+          }
+        }
+        if (buf.startsWith('data:')) {
+          emit({ job_id: jobId, t: 'line', data: buf });
+        }
+        emit({ job_id: jobId, t: 'done' });
+      } catch (err) {
+        if (err && err.name === 'AbortError') {
+          emit({ job_id: jobId, t: 'done' });
+        } else {
+          emit({ job_id: jobId, t: 'err', status: 502, message: String(err && err.message || err) });
+        }
+      } finally {
+        activeControllers.delete(jobId);
+      }
+    }
+  };
+})();
+"#;
 
 const OPENAI_DIRECT_WIRE_JS: &str = r#"
 (() => {
@@ -788,6 +1063,7 @@ pub struct WebProviderEngine {
     profiles_root: PathBuf,
     sessions: Arc<AsyncMutex<HashMap<String, WarmProviderSession>>>,
     muse_queue: Arc<AsyncMutex<()>>,
+    claude_quotas: Arc<AsyncMutex<HashMap<String, RealtimeUsageQuota>>>,
 }
 
 impl WebProviderEngine {
@@ -796,6 +1072,7 @@ impl WebProviderEngine {
             profiles_root,
             sessions: Arc::new(AsyncMutex::new(HashMap::new())),
             muse_queue: Arc::new(AsyncMutex::new(())),
+            claude_quotas: Arc::new(AsyncMutex::new(HashMap::new())),
         }
     }
 
@@ -872,6 +1149,9 @@ impl WebProviderEngine {
             }
             WebProviderKind::Muse => {
                 format!("(async () => {{ if (!window.__omniMuseWire) {{ {MUSE_WARM_JS} }} return window.__omniMuseWire.sync(); }})()")
+            }
+            WebProviderKind::Claude => {
+                format!("(async () => {{ if (!window.__omniClaudeWire) {{ {CLAUDE_DIRECT_WIRE_JS} }} return await window.__omniClaudeWire.sync(); }})()")
             }
             WebProviderKind::Gemini => return Err("use NativeBrowserEngine for gemini".to_owned()),
         };
@@ -1045,6 +1325,97 @@ impl WebProviderEngine {
                     quota: Some(quota),
                 })
             }
+            WebProviderKind::Claude => {
+                let auth = val.get("authenticated").and_then(Value::as_bool).unwrap_or(false);
+                let tier = val
+                    .get("tier")
+                    .and_then(Value::as_str)
+                    .unwrap_or("free")
+                    .to_owned();
+                let is_free = tier.eq_ignore_ascii_case("free");
+                let org_name = val
+                    .get("name")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned);
+                let synced_at = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap_or_default()
+                    .as_secs();
+                let mut quota = parse_claude_quota(val.get("usage"), &tier, auth, synced_at);
+                if quota.five_hourly_resets_at.is_none()
+                    && let Some(cached) = self.claude_quotas.lock().await.get(profile_id).cloned()
+                {
+                    quota = cached;
+                }
+
+                let model_defs: &[(&str, &str, &str, bool, bool)] = &[
+                    // (id, display_name, mode_label, supports_effort, requires_paid)
+                    ("claude-sonnet-5-6", "Claude Sonnet 5.6", "Adaptive", true, false),
+                    ("claude-haiku-5-5", "Claude Haiku 5.5", "Fast", false, false),
+                    ("claude-sonnet-5-5", "Claude Sonnet 5.5", "Balanced", true, false),
+                    ("claude-sonnet-5", "Claude Sonnet 5", "Balanced", true, false),
+                    ("claude-opus-5-6", "Claude Opus 5.6", "Pro", true, true),
+                    ("claude-opus-5-5", "Claude Opus 5.5", "Pro", true, true),
+                    ("claude-opus-5", "Claude Opus 5", "Pro", true, true),
+                    ("claude-opus-4-8", "Claude Opus 4.8", "Pro", true, true),
+                    ("claude-opus-4-7", "Claude Opus 4.7", "Pro", true, true),
+                    ("claude-opus-4-6", "Claude Opus 4.6", "Pro", true, true),
+                    ("claude-opus-3", "Claude Opus 3", "Pro", false, true),
+                    ("claude-fable-5-2", "Claude Fable 5.2", "Max/Ultra", true, true),
+                    ("claude-fable-5-1", "Claude Fable 5.1", "Max/Ultra", true, true),
+                    ("claude-fable-5", "Claude Fable 5", "Max/Ultra", true, true),
+                ];
+
+                let mut available_models = Vec::new();
+                let mut locked_models = Vec::new();
+                for &(id, display_name, mode_label, supports_effort, requires_paid) in model_defs {
+                    let locked = is_free && requires_paid;
+                    let entry = AccountModel {
+                        id: id.to_owned(),
+                        display_name: display_name.to_owned(),
+                        description: format!("Anthropic Claude Web2API ({id})"),
+                        mode_label: mode_label.to_owned(),
+                        mode_id: 0,
+                        mode_category: "CLAUDE".to_owned(),
+                        default_think: if supports_effort { 2 } else { 0 },
+                        bard_mode_id: None,
+                        mode_variant_id: None,
+                        supports_thinking_level: supports_effort,
+                        thinking_options: Vec::new(),
+                        locked,
+                        upsell: locked,
+                        primary_web: true,
+                    };
+                    if locked {
+                        locked_models.push(entry);
+                    } else {
+                        available_models.push(entry);
+                    }
+                }
+
+                let catalog = AccountCatalog {
+                    authenticated: auth,
+                    tier: tier.clone(),
+                    source: "claude_native_cdp".to_owned(),
+                    available_models,
+                    locked_models,
+                    query_signature: String::new(),
+                    gemini_bl: None,
+                    schema_warnings: Vec::new(),
+                    synced_at,
+                };
+                Ok(WebProviderSyncResult {
+                    profile_id: profile_id.to_owned(),
+                    provider,
+                    authenticated: auth,
+                    tier,
+                    label_hint: org_name,
+                    catalog,
+                    quota: Some(quota),
+                })
+            }
             WebProviderKind::Gemini => Err("unsupported".to_owned()),
         }
     }
@@ -1214,6 +1585,152 @@ impl WebProviderEngine {
         Ok(out_rx)
     }
 
+    pub async fn stream_claude(
+        &self,
+        profile_id: &str,
+        req: ClaudeWireRequest,
+    ) -> Result<mpsc::Receiver<Result<StreamEvent, String>>, String> {
+        let cmd_tx = self.ensure_warm(profile_id, WebProviderKind::Claude).await?;
+        let claude_quotas = Arc::clone(&self.claude_quotas);
+        let profile_key = profile_id.to_owned();
+        let (out_tx, out_rx) = mpsc::channel(64);
+        tokio::spawn(async move {
+            let job_id = Uuid::new_v4().to_string();
+            let cfg = json!({
+                "jobId": job_id,
+                "model": req.model,
+                "prompt": req.prompt,
+                "effort": req.effort,
+                "conversationId": req.conversation_id,
+                "temporaryChat": req.temporary_chat,
+            });
+            let expr = format!(
+                "(() => {{ if (!window.__omniClaudeWire) {{ {CLAUDE_DIRECT_WIRE_JS} }} window.__omniClaudeWire.dispatch({cfg}); }})()"
+            );
+            let (ev_tx, mut ev_rx) = mpsc::channel(128);
+            if cmd_tx
+                .send(ProviderPageCmd::DispatchJob {
+                    job_id: job_id.clone(),
+                    expression: expr,
+                    tx: ev_tx,
+                })
+                .await
+                .is_err()
+            {
+                let _ = out_tx.send(Err("Claude warm tab terputus".to_owned())).await;
+                return;
+            }
+
+            let mut conv_id: Option<String> = req.conversation_id.clone();
+            let mut assistant_uuid: Option<String> = None;
+            let mut emitted_any = false;
+            let mut finished_ok = false;
+
+            while let Some(ev) = ev_rx.recv().await {
+                let t = ev.get("t").and_then(Value::as_str).unwrap_or("");
+                match t {
+                    "meta" => {
+                        if let Some(c) = ev.get("conversation_id").and_then(Value::as_str) {
+                            conv_id = Some(c.to_owned());
+                        }
+                        if let Some(a) = ev.get("assistant_uuid").and_then(Value::as_str) {
+                            assistant_uuid = Some(a.to_owned());
+                        }
+                    }
+                    "line" => {
+                        let Some(line) = ev.get("data").and_then(Value::as_str) else {
+                            continue;
+                        };
+                        let raw = line.trim().strip_prefix("data:").unwrap_or("").trim();
+                        if raw.is_empty() || raw == "[DONE]" {
+                            continue;
+                        }
+                        let Ok(obj) = serde_json::from_str::<Value>(raw) else {
+                            continue;
+                        };
+                        let ev_type = obj.get("type").and_then(Value::as_str).unwrap_or("");
+                        match ev_type {
+                            "content_block_delta" => {
+                                let delta_type = obj.pointer("/delta/type").and_then(Value::as_str).unwrap_or("");
+                                if delta_type == "text_delta"
+                                    && let Some(txt) = obj.pointer("/delta/text").and_then(Value::as_str)
+                                    && !txt.is_empty()
+                                {
+                                    emitted_any = true;
+                                    if out_tx.send(Ok(StreamEvent::Delta(txt.to_owned()))).await.is_err() {
+                                        let _ = cmd_tx.try_send(ProviderPageCmd::AbortJob {
+                                            expression: format!("window.__omniClaudeWire?.abortJob({:?})", job_id),
+                                        });
+                                        return;
+                                    }
+                                } else if delta_type == "thinking_delta"
+                                    && let Some(th) = obj.pointer("/delta/thinking").and_then(Value::as_str)
+                                    && !th.is_empty()
+                                {
+                                    emitted_any = true;
+                                    if out_tx.send(Ok(StreamEvent::Thought(th.to_owned()))).await.is_err() {
+                                        let _ = cmd_tx.try_send(ProviderPageCmd::AbortJob {
+                                            expression: format!("window.__omniClaudeWire?.abortJob({:?})", job_id),
+                                        });
+                                        return;
+                                    }
+                                }
+                            }
+                            "message_limit" => {
+                                if let Some(ml) = obj.get("message_limit") {
+                                    let now_s = std::time::SystemTime::now()
+                                        .duration_since(std::time::UNIX_EPOCH)
+                                        .unwrap_or_default()
+                                        .as_secs();
+                                    let q = parse_claude_quota(Some(ml), "claude", true, now_s);
+                                    claude_quotas.lock().await.insert(profile_key.clone(), q);
+                                }
+                            }
+                            "error" => {
+                                let msg = obj
+                                    .pointer("/error/message")
+                                    .and_then(Value::as_str)
+                                    .unwrap_or("Claude stream error");
+                                let _ = out_tx.send(Err(format!("Claude error: {msg}"))).await;
+                                return;
+                            }
+                            _ => {}
+                        }
+                    }
+                    "done" => {
+                        finished_ok = true;
+                        break;
+                    }
+                    "err" => {
+                        let status = ev.get("status").and_then(Value::as_u64).unwrap_or(502);
+                        let msg = ev.get("message").and_then(Value::as_str).unwrap_or("Claude error");
+                        let _ = out_tx.send(Err(format!("Claude HTTP {status}: {msg}"))).await;
+                        return;
+                    }
+                    _ => {}
+                }
+            }
+
+            if finished_ok {
+                if let Some(cid) = conv_id {
+                    let _ = out_tx
+                        .send(Ok(StreamEvent::Cursor(ConversationCursor {
+                            conversation_id: cid,
+                            response_id: assistant_uuid.unwrap_or_default(),
+                            choice_id: String::new(),
+                        })))
+                        .await;
+                }
+                let _ = out_tx.send(Ok(StreamEvent::Done)).await;
+            } else if !emitted_any {
+                let _ = out_tx
+                    .send(Err("Claude stream terhenti sebelum selesai".to_owned()))
+                    .await;
+            }
+        });
+        Ok(out_rx)
+    }
+
     async fn ensure_warm(
         &self,
         profile_id: &str,
@@ -1262,9 +1779,19 @@ async fn spawn_provider_headless(profile_dir: &Path) -> Result<(Child, u16, WinJ
     let port_file = profile_dir.join("DevToolsActivePort");
     let _ = std::fs::remove_file(&port_file);
 
+    let use_headless = std::env::var("GEMINI_OMNI_CHROME_HEADLESS")
+        .map(|v| !matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "false" | "no"))
+        .unwrap_or(true);
+
     let mut cmd = Command::new(&bin);
-    cmd.arg("--headless=new")
-        .arg("--disable-gpu")
+    if use_headless {
+        cmd.arg("--headless=new");
+    }
+    #[cfg(target_os = "linux")]
+    {
+        cmd.arg("--password-store=basic");
+    }
+    cmd.arg("--disable-gpu")
         .arg("--disable-blink-features=AutomationControlled")
         .arg("--window-size=1280,860")
         .arg("--disable-background-timer-throttling")
@@ -1387,6 +1914,7 @@ async fn spawn_provider_ws_worker(
     let bootstrap_js = match provider {
         WebProviderKind::OpenAi => OPENAI_DIRECT_WIRE_JS,
         WebProviderKind::Muse => MUSE_WARM_JS,
+        WebProviderKind::Claude => CLAUDE_DIRECT_WIRE_JS,
         WebProviderKind::Gemini => "",
     };
     if !bootstrap_js.is_empty() {
