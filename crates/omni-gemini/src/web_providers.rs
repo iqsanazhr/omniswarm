@@ -524,9 +524,26 @@ const OPENAI_DIRECT_WIRE_JS: &str = r#"
 
   async function ensureSentinelBridge() {
     if (bridgeState.ready && typeof bridgeState.prepareFn === 'function') return bridgeState;
+    const rawCandidates = [];
+    try {
+      const m = window.__reactRouterManifest;
+      if (m?.entry?.module) rawCandidates.push(m.entry.module);
+      if (Array.isArray(m?.entry?.imports)) rawCandidates.push(...m.entry.imports);
+    } catch {}
+    try {
+      for (const el of document.querySelectorAll('link[href*=".js"], script[src*=".js"]')) {
+        const u = el.getAttribute('href') || el.getAttribute('src');
+        if (u) rawCandidates.push(u);
+      }
+    } catch {}
+    try {
+      for (const e of performance.getEntriesByType('resource')) {
+        if (e && e.name) rawCandidates.push(e.name);
+      }
+    } catch {}
     const urls = [...new Set(
-      performance.getEntriesByType('resource')
-        .map((e) => e.name)
+      rawCandidates
+        .map((u) => { try { return new URL(u, location.origin).href; } catch { return ''; } })
         .filter((u) => u.includes('.js') && (u.includes('chatgpt.com') || u.includes('oaistatic.com')))
     )];
     let wreq = null;
