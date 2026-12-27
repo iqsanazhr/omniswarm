@@ -738,7 +738,7 @@ impl GeminiWebClient {
                         OpenAiWireRequest {
                             model: eff_model,
                             prompt: req.prompt.clone(),
-                            thinking_effort: think_tag,
+                            thinking_effort: None,
                             conversation_id: req.cursor.as_ref().map(|c| c.conversation_id.clone()),
                             parent_message_id: req
                                 .cursor
