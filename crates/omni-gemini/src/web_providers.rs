@@ -894,6 +894,14 @@ const MUSE_WARM_JS: &str = r#"
           emit({ job_id: jobId, t: 'done', status: 200 });
           return;
         }
+        if (!sawStart && idle && (now - startedAt) > 18000) {
+          const rawTail = (extractThreadText() || '').slice(-120);
+          if (/still\s+sending/i.test(rawTail)) {
+            this.cancelActive();
+            emit({ job_id: jobId, t: 'err', status: 504, message: 'Muse pesan tertahan di Still sending (prompt terlalu besar atau koneksi VM Muse idle). Coba /new atau ringkas pesan.' });
+            return;
+          }
+        }
         if (now - startedAt > timeoutMs) {
           this.cancelActive();
           if (sawStart) emit({ job_id: jobId, t: 'done', status: 200 });
@@ -1596,15 +1604,19 @@ impl WebProviderEngine {
     /// 2) Waits for the connector card (`Connect`), clicks `Connect` -> `Continue`
     /// 3) Injects the Bearer token via native CDP `Input.insertText` into Secure Vault -> clicks `Add`
     /// 4) Approves ONLY egress prompts matching `allowed_host` in the Approvals panel
-    pub async fn auto_pair_muse_mcp(
+    pub async fn auto_pair_muse_mcp<F>(
         &self,
         profile_id: &str,
         pairing_prompt: &str,
         bearer_token: &str,
         allowed_host: &str,
-    ) -> Result<Value, String> {
+        mut on_progress: F,
+    ) -> Result<Value, String>
+    where
+        F: FnMut(&str) + Send,
+    {
+        on_progress("1/5 Opening Muse browser tab…");
         let cmd_tx = self.ensure_warm(profile_id, WebProviderKind::Muse).await?;
-        let _queue_guard = self.muse_queue.lock().await;
 
         let eval_json = async |expression: String| -> Result<Value, String> {
             let (tx, rx) = oneshot::channel();
@@ -1621,10 +1633,14 @@ impl WebProviderEngine {
                 .map_err(|_| "Channel evaluasi CDP tertutup".to_owned())?
         };
 
-        // Step 1: Ensure composer ready, open clean side chat, and send pairing prompt
+        // Step 1: Acquire muse_queue ONLY briefly while opening side chat & submitting pairing prompt,
+        // then immediately release it so regular chats are never frozen during polling!
+        on_progress("1/5 Sending pairing prompt in fresh Muse side chat…");
         let prompt_js = serde_json::to_string(pairing_prompt).map_err(|e| e.to_string())?;
-        let step1 = eval_json(format!(
-            r#"(async () => {{
+        let step1 = {
+            let _queue_guard = self.muse_queue.lock().await;
+            eval_json(format!(
+                r#"(async () => {{
   const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
   if (!window.__omniMuseWire) return {{ ok: false, stage: 'bootstrap', error: 'Muse wire belum siap' }};
   await window.__omniMuseWire.openNewSideChat();
@@ -1655,16 +1671,21 @@ impl WebProviderEngine {
   else c.dispatchEvent(new KeyboardEvent('keydown', {{ key: 'Enter', code: 'Enter', keyCode: 13, which: 13, bubbles: true, cancelable: true }}));
   return {{ ok: true, stage: 'prompt_sent' }};
 }})()"#
-        ))
-        .await?;
+            ))
+            .await?
+        };
         if step1.get("ok").and_then(Value::as_bool) != Some(true) {
             return Ok(step1);
         }
 
-        // Step 2: Poll for Connect card (agy-omni-bridge / AGY Omni / Connector), click Connect -> Continue -> focus API key input
+        // Step 2: Poll for Connect card (no queue lock held!)
+        on_progress("2/5 Waiting for Muse Connect card…");
         let mut vault_opened = false;
         let mut card_status = Value::Null;
-        for _ in 0..35 {
+        for attempt in 0..30 {
+            if attempt > 0 && attempt % 5 == 0 {
+                on_progress(&format!("2/5 Waiting for Muse Connect card ({attempt}/30)…"));
+            }
             tokio::time::sleep(Duration::from_millis(1200)).await;
             let res = eval_json(
                 r#"(async () => {
@@ -1718,6 +1739,7 @@ impl WebProviderEngine {
         }
 
         // Step 3: Insert Bearer token via native CDP Input.insertText so React state registers it
+        on_progress("3/5 Entering Bearer token into Muse Secure Vault…");
         let (ins_tx, ins_rx) = oneshot::channel();
         cmd_tx
             .send(ProviderPageCmd::CdpCall {
@@ -1733,6 +1755,7 @@ impl WebProviderEngine {
         tokio::time::sleep(Duration::from_millis(450)).await;
 
         // Step 4: Click `Add` button in Secure Vault modal
+        on_progress("3/5 Submitting Secure Vault (Add)…");
         let add_res = eval_json(
             r#"(async () => {
   const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
@@ -1755,6 +1778,7 @@ impl WebProviderEngine {
         .await?;
 
         // Step 5: Poll Approvals / Review banner and approve ONLY entries mentioning allowed_host
+        on_progress(&format!("4/5 Waiting to approve host {allowed_host} in Approvals…"));
         let host_js = serde_json::to_string(allowed_host).map_err(|e| e.to_string())?;
         let mut approved_count = 0u32;
         for _ in 0..16 {
@@ -1788,12 +1812,14 @@ impl WebProviderEngine {
             .await?;
             if app_res.get("approved").and_then(Value::as_bool) == Some(true) {
                 approved_count += 1;
+                on_progress(&format!("4/5 Approved {allowed_host} ({approved_count})…"));
                 if approved_count >= 4 {
                     break;
                 }
             }
         }
 
+        on_progress("5/5 Auto-Pair complete — waiting for Muse MCP handshake…");
         Ok(json!({
             "ok": true,
             "stage": "completed",

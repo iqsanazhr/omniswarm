@@ -177,6 +177,10 @@ pub struct MuseBridgeState {
     edge_last_error: RwLock<Option<String>>,
     edge_task: AsyncMutex<Option<tokio::task::JoinHandle<()>>>,
     started_tunnel_by_bridge: AtomicBool,
+    pairing_in_progress: AtomicBool,
+    pairing_stage: RwLock<String>,
+    pairing_error: RwLock<Option<String>>,
+    pairing_completed_at: AtomicU64,
 }
 
 impl MuseBridgeState {
@@ -207,6 +211,10 @@ impl MuseBridgeState {
             edge_last_error: RwLock::new(None),
             edge_task: AsyncMutex::new(None),
             started_tunnel_by_bridge: AtomicBool::new(false),
+            pairing_in_progress: AtomicBool::new(false),
+            pairing_stage: RwLock::new(String::new()),
+            pairing_error: RwLock::new(None),
+            pairing_completed_at: AtomicU64::new(0),
         }
     }
 
@@ -300,6 +308,54 @@ impl MuseBridgeState {
 
     pub fn has_seen_muse(&self) -> bool {
         self.last_muse_seen_epoch.load(Ordering::Relaxed) > 0
+    }
+
+    pub fn try_begin_pairing(&self, initial_stage: &str) -> bool {
+        if self
+            .pairing_in_progress
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Relaxed)
+            .is_err()
+        {
+            return false;
+        }
+        if let Ok(mut s) = self.pairing_stage.write() {
+            *s = initial_stage.to_owned();
+        }
+        if let Ok(mut e) = self.pairing_error.write() {
+            *e = None;
+        }
+        true
+    }
+
+    pub fn set_pairing_stage(&self, stage: &str) {
+        if let Ok(mut s) = self.pairing_stage.write() {
+            *s = stage.to_owned();
+        }
+    }
+
+    pub fn finish_pairing(&self, ok: bool, final_stage: &str, err: Option<String>) {
+        if let Ok(mut s) = self.pairing_stage.write() {
+            *s = final_stage.to_owned();
+        }
+        if let Ok(mut e) = self.pairing_error.write() {
+            *e = err;
+        }
+        if ok {
+            self.pairing_completed_at
+                .store(unix_now_secs(), Ordering::Relaxed);
+        }
+        self.pairing_in_progress.store(false, Ordering::Release);
+    }
+
+    pub fn reset_pairing_state(&self) {
+        self.pairing_in_progress.store(false, Ordering::Release);
+        self.pairing_completed_at.store(0, Ordering::Relaxed);
+        if let Ok(mut s) = self.pairing_stage.write() {
+            s.clear();
+        }
+        if let Ok(mut e) = self.pairing_error.write() {
+            *e = None;
+        }
     }
 
     pub fn increment_total_calls(&self) -> u64 {
@@ -760,11 +816,41 @@ impl MuseBridgeState {
             .ok()
             .and_then(|g| g.clone());
         let pairing_prompt = mcp_url.as_deref().map(|u| self.build_pairing_prompt(u));
+        let pairing_in_progress = self.pairing_in_progress.load(Ordering::Acquire);
+        let pairing_stage = self
+            .pairing_stage
+            .read()
+            .map(|g| g.clone())
+            .unwrap_or_default();
+        let pairing_error = self
+            .pairing_error
+            .read()
+            .ok()
+            .and_then(|g| g.clone());
+        let pairing_completed_at = self.pairing_completed_at.load(Ordering::Relaxed);
+        let paired = last_seen > 0;
+        let pairing_status = if pairing_in_progress {
+            "pairing"
+        } else if paired {
+            "paired"
+        } else if pairing_error.is_some() {
+            "failed"
+        } else if pairing_completed_at > 0 {
+            "awaiting_handshake"
+        } else {
+            "unpaired"
+        };
 
         json!({
             "ok": true,
             "enabled": cfg.enabled,
             "state": state_label,
+            "paired": paired,
+            "pairing_status": pairing_status,
+            "pairing_in_progress": pairing_in_progress,
+            "pairing_stage": pairing_stage,
+            "pairing_error": pairing_error,
+            "pairing_completed_at": pairing_completed_at,
             "execution_mode": cfg.execution_mode,
             "transport": cfg.transport,
             "custom_public_url": cfg.custom_public_url,

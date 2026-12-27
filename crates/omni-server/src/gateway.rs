@@ -252,6 +252,53 @@ fn is_muse_model(model: &str) -> bool {
     low.starts_with("muse-") || low == "muse" || low == "atlas"
 }
 
+/// Strips massive IDE XML boilerplate (`<identity>`, `<artifacts>`, `<skills>`, `<user_rules>`,
+/// `<user_information>`, `<USER_REQUEST>`) before pasting into Muse's web composer so messages
+/// stay compact, never stall on "Still sending", and never trigger Muse identity-override pushback.
+fn compact_messages_for_muse(messages: &[Value]) -> Vec<Value> {
+    let mut out = Vec::with_capacity(messages.len());
+    for m in messages {
+        let role = m.get("role").and_then(Value::as_str).unwrap_or("user");
+        let raw_txt = match m.get("content") {
+            Some(Value::String(s)) => s.clone(),
+            Some(Value::Array(arr)) => arr
+                .iter()
+                .filter_map(|p| p.get("text").and_then(Value::as_str))
+                .collect::<Vec<_>>()
+                .join("\n"),
+            _ => String::new(),
+        };
+        if matches!(role, "system" | "developer") {
+            let looks_like_ide_xml = raw_txt.contains("<identity>")
+                || raw_txt.contains("<artifacts>")
+                || raw_txt.contains("<mcp_servers>")
+                || raw_txt.contains("<skills>")
+                || raw_txt.len() > 2500;
+            if looks_like_ide_xml {
+                continue;
+            }
+        }
+        if role == "user"
+            && let (Some(s), Some(e)) = (raw_txt.find("<USER_REQUEST>"), raw_txt.find("</USER_REQUEST>"))
+            && e > s + "<USER_REQUEST>".len()
+        {
+            let inner = raw_txt[s + "<USER_REQUEST>".len()..e].trim();
+            if !inner.is_empty() {
+                let mut cloned = m.clone();
+                cloned["content"] = json!(inner);
+                out.push(cloned);
+                continue;
+            }
+        }
+        out.push(m.clone());
+    }
+    if out.is_empty() {
+        messages.to_vec()
+    } else {
+        out
+    }
+}
+
 fn is_omniai_passthrough_model(model: &str) -> bool {
     let m = model.trim().to_ascii_lowercase();
     m.starts_with("omniai/") || m == "gpt-6.3-astra" || m == "gpt-6-3-astra"
@@ -1359,7 +1406,12 @@ async fn chat_completions(
     };
     let nonce_opt = if tools_present { Some(nonce.as_str()) } else { None };
     let pruned_stateless_msgs = if !use_delta_slice && !explicit_delta_followup {
-        Some(prune_old_tool_outputs(&messages))
+        let base = prune_old_tool_outputs(&messages);
+        if is_muse_model(&model) {
+            Some(compact_messages_for_muse(&base))
+        } else {
+            Some(base)
+        }
     } else {
         None
     };

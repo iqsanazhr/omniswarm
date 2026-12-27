@@ -174,6 +174,7 @@ pub(super) async fn api_muse_bridge_disable(
         return r;
     }
     state.muse_bridge.set_enabled(false);
+    state.muse_bridge.reset_pairing_state();
     state
         .muse_bridge
         .cancel_all_pending("Disabled by user kill switch in Security Settings")
@@ -263,6 +264,18 @@ pub(super) async fn api_muse_bridge_auto_pair(
             .into_response();
     };
 
+    // Anti-double-click guard: if Auto-Pair is already running, return current live status immediately
+    if !state
+        .muse_bridge
+        .try_begin_pairing("1/5 Starting 1-click Auto-Pair to Muse…")
+    {
+        let mut st = state.muse_bridge.status_json(&tunnel).await;
+        if let Some(obj) = st.as_object_mut() {
+            obj.insert("already_running".to_owned(), json!(true));
+        }
+        return Json(st).into_response();
+    }
+
     state.muse_bridge.emit_event(MuseBridgeEvent {
         ts_ms: unix_now_ms(),
         kind: "auto_pair_started".to_owned(),
@@ -276,70 +289,98 @@ pub(super) async fn api_muse_bridge_auto_pair(
         ok: None,
     });
 
-    match state
-        .web_provider_engine
-        .auto_pair_muse_mcp(&profile_id, &pairing_prompt, &bearer_token, &allowed_host)
-        .await
-    {
-        Ok(result) => {
-            let ok = result.get("ok").and_then(Value::as_bool).unwrap_or(false);
-            let approved = result
-                .get("approved_count")
-                .and_then(Value::as_u64)
-                .unwrap_or(0);
-            state.muse_bridge.emit_event(MuseBridgeEvent {
-                ts_ms: unix_now_ms(),
-                kind: if ok {
-                    "auto_pair_completed".to_owned()
-                } else {
-                    "auto_pair_failed".to_owned()
-                },
-                call_id: None,
-                tool_name: None,
-                summary: if ok {
-                    format!("Auto-Pair finished (vault submitted, {approved} host approvals)")
+    // Run Auto-Pair in background so HTTP responds immediately and UI polls live step progress
+    let state_bg = Arc::clone(&state);
+    let profile_bg = profile_id.clone();
+    let prompt_bg = pairing_prompt.clone();
+    let token_bg = bearer_token.clone();
+    let host_bg = allowed_host.clone();
+    tokio::spawn(async move {
+        let state_prog = Arc::clone(&state_bg);
+        let outcome = state_bg
+            .web_provider_engine
+            .auto_pair_muse_mcp(&profile_bg, &prompt_bg, &token_bg, &host_bg, move |stage| {
+                state_prog.muse_bridge.set_pairing_stage(stage);
+                state_prog.muse_bridge.emit_event(MuseBridgeEvent {
+                    ts_ms: unix_now_ms(),
+                    kind: "auto_pair_progress".to_owned(),
+                    call_id: None,
+                    tool_name: None,
+                    summary: stage.to_owned(),
+                    arguments: None,
+                    elapsed_ms: None,
+                    used_sse: None,
+                    heartbeats: None,
+                    ok: None,
+                });
+            })
+            .await;
+
+        match outcome {
+            Ok(result) => {
+                let ok = result.get("ok").and_then(Value::as_bool).unwrap_or(false);
+                let approved = result
+                    .get("approved_count")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(0);
+                let summary = if ok {
+                    format!("Vault submitted & {approved} host approval(s) granted. Waiting for Muse handshake…")
                 } else {
                     result
                         .get("error")
                         .and_then(Value::as_str)
                         .unwrap_or("Auto-Pair did not finish")
                         .to_owned()
-                },
-                arguments: None,
-                elapsed_ms: None,
-                used_sse: None,
-                heartbeats: None,
-                ok: Some(ok),
-            });
-            Json(json!({
-                "ok": ok,
-                "profile_id": profile_id,
-                "mcp_url": mcp_url,
-                "allowed_host": allowed_host,
-                "result": result,
-            }))
-            .into_response()
+                };
+                state_bg.muse_bridge.finish_pairing(
+                    ok,
+                    &summary,
+                    if ok { None } else { Some(summary.clone()) },
+                );
+                state_bg.muse_bridge.emit_event(MuseBridgeEvent {
+                    ts_ms: unix_now_ms(),
+                    kind: if ok {
+                        "auto_pair_completed".to_owned()
+                    } else {
+                        "auto_pair_failed".to_owned()
+                    },
+                    call_id: None,
+                    tool_name: None,
+                    summary,
+                    arguments: None,
+                    elapsed_ms: None,
+                    used_sse: None,
+                    heartbeats: None,
+                    ok: Some(ok),
+                });
+            }
+            Err(err) => {
+                state_bg
+                    .muse_bridge
+                    .finish_pairing(false, &format!("Auto-Pair error: {err}"), Some(err.clone()));
+                state_bg.muse_bridge.emit_event(MuseBridgeEvent {
+                    ts_ms: unix_now_ms(),
+                    kind: "auto_pair_failed".to_owned(),
+                    call_id: None,
+                    tool_name: None,
+                    summary: format!("Auto-Pair error: {err}"),
+                    arguments: None,
+                    elapsed_ms: None,
+                    used_sse: None,
+                    heartbeats: None,
+                    ok: Some(false),
+                });
+            }
         }
-        Err(err) => {
-            state.muse_bridge.emit_event(MuseBridgeEvent {
-                ts_ms: unix_now_ms(),
-                kind: "auto_pair_failed".to_owned(),
-                call_id: None,
-                tool_name: None,
-                summary: format!("Auto-Pair error: {err}"),
-                arguments: None,
-                elapsed_ms: None,
-                used_sse: None,
-                heartbeats: None,
-                ok: Some(false),
-            });
-            (
-                StatusCode::BAD_GATEWAY,
-                Json(json!({ "ok": false, "error": err })),
-            )
-                .into_response()
-        }
+    });
+
+    let mut st = state.muse_bridge.status_json(&tunnel).await;
+    if let Some(obj) = st.as_object_mut() {
+        obj.insert("started".to_owned(), json!(true));
+        obj.insert("profile_id".to_owned(), json!(profile_id));
+        obj.insert("allowed_host".to_owned(), json!(allowed_host));
     }
+    (StatusCode::ACCEPTED, Json(st)).into_response()
 }
 
 pub(super) async fn api_muse_bridge_events(
