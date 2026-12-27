@@ -237,7 +237,7 @@ fn prune_old_tool_outputs(messages: &[Value]) -> Vec<Value> {
 
 fn is_omniai_passthrough_model(model: &str) -> bool {
     let m = model.trim().to_ascii_lowercase();
-    m.starts_with("gpt-6") || m.starts_with("omniai/")
+    m.starts_with("omniai/") || m == "gpt-6.3-astra" || m == "gpt-6-3-astra"
 }
 
 fn resolve_omniai_api_key() -> Option<String> {
