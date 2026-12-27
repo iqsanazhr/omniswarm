@@ -25,38 +25,10 @@ pub(super) async fn api_muse_bridge_status(
     Json(state.muse_bridge.status_json(&tunnel).await).into_response()
 }
 
-pub(super) async fn api_muse_bridge_config(
-    State(state): State<Arc<AppState>>,
-    headers: HeaderMap,
-    Json(body): Json<Value>,
-) -> Response {
-    if let Err(r) = authorize(&state, &headers, true) {
-        return r;
-    }
-    let cfg = state.muse_bridge.update_config(&body);
-    if cfg.enabled && cfg.transport == "edge_wss" {
-        state.muse_bridge.start_edge_relay(Arc::clone(&state)).await;
-    } else if cfg.transport != "edge_wss" {
-        state.muse_bridge.stop_edge_relay().await;
-    }
-    let tunnel = state.tunnel.status();
-    Json(state.muse_bridge.status_json(&tunnel).await).into_response()
-}
-
-pub(super) async fn api_muse_bridge_enable(
-    State(state): State<Arc<AppState>>,
-    headers: HeaderMap,
-    body: Option<Json<Value>>,
-) -> Response {
-    if let Err(r) = authorize(&state, &headers, true) {
-        return r;
-    }
-    if let Some(Json(v)) = body {
-        state.muse_bridge.update_config(&v);
-    }
-    let cfg = state.muse_bridge.config();
-    state.muse_bridge.set_enabled(true);
-
+async fn ensure_bridge_transport(
+    state: &Arc<AppState>,
+    cfg: &crate::muse_bridge::MuseBridgeConfig,
+) -> Result<(), (StatusCode, Value)> {
     let app_cfg = state.config_snapshot();
     let mcp_port = app_cfg.server.port;
 
@@ -64,29 +36,27 @@ pub(super) async fn api_muse_bridge_enable(
         "edge_wss" => {
             if cfg.edge_relay_url.trim().is_empty() {
                 state.muse_bridge.set_enabled(false);
-                return (
+                return Err((
                     StatusCode::BAD_REQUEST,
-                    Json(json!({
+                    json!({
                         "ok": false,
                         "error": "Edge Relay WSS URL is required when transport is 'edge_wss'."
-                    })),
-                )
-                    .into_response();
+                    }),
+                ));
             }
-            state.muse_bridge.start_edge_relay(Arc::clone(&state)).await;
+            state.muse_bridge.start_edge_relay(Arc::clone(state)).await;
         }
         "custom_url" => {
             state.muse_bridge.stop_edge_relay().await;
             if cfg.custom_public_url.trim().is_empty() {
                 state.muse_bridge.set_enabled(false);
-                return (
+                return Err((
                     StatusCode::BAD_REQUEST,
-                    Json(json!({
+                    json!({
                         "ok": false,
                         "error": "Custom Public URL (e.g. https://your-host/muse-mcp) is required when transport is 'custom_url'."
-                    })),
-                )
-                    .into_response();
+                    }),
+                ));
             }
         }
         "cloudflare" | "ngrok" | "tailscale" => {
@@ -121,20 +91,59 @@ pub(super) async fn api_muse_bridge_enable(
                 };
                 if !st.active {
                     state.muse_bridge.set_enabled(false);
-                    return (
+                    return Err((
                         StatusCode::BAD_GATEWAY,
-                        Json(json!({
+                        json!({
                             "ok": false,
                             "error": st.error.clone().unwrap_or_else(|| format!("Failed to start {} tunnel", cfg.transport)),
                             "tunnel": st,
-                        })),
-                    )
-                        .into_response();
+                        }),
+                    ));
                 }
                 state.muse_bridge.set_started_tunnel_by_bridge(true);
             }
         }
         _ => {}
+    }
+    Ok(())
+}
+
+pub(super) async fn api_muse_bridge_config(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Json(body): Json<Value>,
+) -> Response {
+    if let Err(r) = authorize(&state, &headers, true) {
+        return r;
+    }
+    let cfg = state.muse_bridge.update_config(&body);
+    if cfg.enabled {
+        if let Err((status, val)) = ensure_bridge_transport(&state, &cfg).await {
+            return (status, Json(val)).into_response();
+        }
+    } else if cfg.transport != "edge_wss" {
+        state.muse_bridge.stop_edge_relay().await;
+    }
+    let tunnel = state.tunnel.status();
+    Json(state.muse_bridge.status_json(&tunnel).await).into_response()
+}
+
+pub(super) async fn api_muse_bridge_enable(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    body: Option<Json<Value>>,
+) -> Response {
+    if let Err(r) = authorize(&state, &headers, true) {
+        return r;
+    }
+    if let Some(Json(v)) = body {
+        state.muse_bridge.update_config(&v);
+    }
+    let cfg = state.muse_bridge.config();
+    state.muse_bridge.set_enabled(true);
+
+    if let Err((status, val)) = ensure_bridge_transport(&state, &cfg).await {
+        return (status, Json(val)).into_response();
     }
 
     state.muse_bridge.emit_event(MuseBridgeEvent {
