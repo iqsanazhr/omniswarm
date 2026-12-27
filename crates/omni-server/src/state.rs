@@ -335,6 +335,9 @@ impl AppState {
                 .sync_profile(account_id, kind)
                 .await?;
             let cat = sync_res.catalog;
+            if let Some(q) = sync_res.quota {
+                self.account_pool.set_realtime_quota(account_id, q);
+            }
             if let Ok(g) = self.db.lock() {
                 persist_account_sync_result(&g, account_id, &cat, None);
             }

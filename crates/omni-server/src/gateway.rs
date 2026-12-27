@@ -889,19 +889,21 @@ async fn get_gateway_quota(
     let sessions = state.account_pool.list_sessions();
 
     // Sync any enabled account whose quota is missing, stale, or explicitly force-refreshed
-    // in parallel so /v1/quota always serves real, live 5-hour & weekly numbers from Google.
-    let targets: Vec<String> = sessions
+    // in parallel so /v1/quota always serves live limits across Gemini, OpenAI, and Muse.
+    let targets: Vec<(String, String)> = sessions
         .iter()
         .filter(|acc| {
-            if acc.provider != "gemini" || !acc.enabled || acc.status == "disabled" {
+            if !acc.enabled || acc.status == "disabled" {
                 return false;
             }
-            let has_native = state
-                .native_engine
-                .resolve_profile_for_account(Some(&acc.id))
-                .is_some();
-            if !has_native && acc.cookie_str.trim().is_empty() {
-                return false;
+            if acc.provider == "gemini" {
+                let has_native = state
+                    .native_engine
+                    .resolve_profile_for_account(Some(&acc.id))
+                    .is_some();
+                if !has_native && acc.cookie_str.trim().is_empty() {
+                    return false;
+                }
             }
             if force_refresh {
                 return true;
@@ -911,19 +913,39 @@ async fn get_gateway_quota(
                 None => true,
             }
         })
-        .map(|acc| acc.id.clone())
+        .map(|acc| (acc.id.clone(), acc.provider.clone()))
         .collect();
 
     if !targets.is_empty() {
         let mut handles = Vec::with_capacity(targets.len());
-        for aid in targets {
+        for (aid, prov) in targets {
             let st = Arc::clone(&state);
             handles.push(tokio::spawn(async move {
-                let _ = tokio::time::timeout(
-                    std::time::Duration::from_secs(12),
-                    st.web_client.sync_account_usage_quota_for(&aid),
-                )
-                .await;
+                if prov == "openai" || prov == "muse" {
+                    let kind = omni_gemini::WebProviderKind::from_str_lossy(&prov);
+                    if let Ok(Ok(sync_res)) = tokio::time::timeout(
+                        std::time::Duration::from_secs(18),
+                        st.web_provider_engine.sync_profile(&aid, kind),
+                    )
+                    .await
+                    {
+                        if let Some(q) = sync_res.quota {
+                            st.account_pool.set_realtime_quota(&aid, q);
+                        }
+                        if sync_res.catalog.authenticated {
+                            st.model_catalog
+                                .update_for_account(&aid, sync_res.catalog.clone());
+                            let agg = st.model_catalog.snapshot();
+                            st.persist_catalog(&agg);
+                        }
+                    }
+                } else {
+                    let _ = tokio::time::timeout(
+                        std::time::Duration::from_secs(12),
+                        st.web_client.sync_account_usage_quota_for(&aid),
+                    )
+                    .await;
+                }
             }));
         }
         for h in handles {
@@ -987,9 +1009,17 @@ async fn list_openai_models(
         .iter()
         .map(|m| {
             let low = m.id.to_ascii_lowercase();
-            let (owned_by, provider) = if low.starts_with("muse-") || low == "muse" {
+            let (owned_by, provider) = if m.mode_category.eq_ignore_ascii_case("MUSE")
+                || low.starts_with("muse-")
+                || low == "muse"
+            {
                 ("meta-muse", "muse")
-            } else if low.starts_with("gpt-") || low.starts_with("chatgpt-") || low.starts_with("o3") || low.starts_with("o4") {
+            } else if m.mode_category.eq_ignore_ascii_case("OPENAI")
+                || low.starts_with("gpt-")
+                || low.starts_with("chatgpt-")
+                || low.starts_with("o3")
+                || low.starts_with("o4")
+            {
                 ("openai", "openai")
             } else {
                 ("google", "gemini")

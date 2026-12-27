@@ -297,6 +297,9 @@ pub(super) async fn api_native_engine_login(
         };
         state.reload_accounts_from_db();
         if let Some(ref aid) = saved_id {
+            if let Some(q) = sync_res.quota.clone() {
+                state.account_pool.set_realtime_quota(aid, q);
+            }
             state
                 .model_catalog
                 .update_for_account(aid, sync_res.catalog.clone());

@@ -22,7 +22,7 @@ use tokio_tungstenite::connect_async;
 use tokio_tungstenite::tungstenite::Message;
 use uuid::Uuid;
 
-use crate::catalog::{AccountCatalog, AccountModel};
+use crate::catalog::{AccountCatalog, AccountModel, RealtimeUsageQuota};
 use crate::cdp_renew::{find_chromium_binary, parse_devtools_active_port, sanitize_profile_id};
 use crate::cdp_transport::clean_path_for_chromium;
 use crate::protocol::ConversationCursor;
@@ -79,6 +79,124 @@ pub struct WebProviderSyncResult {
     pub tier: String,
     pub label_hint: Option<String>,
     pub catalog: AccountCatalog,
+    pub quota: Option<RealtimeUsageQuota>,
+}
+
+fn epoch_secs_to_iso8601(secs: i64) -> Option<String> {
+    if secs <= 0 {
+        return None;
+    }
+    let days = secs.div_euclid(86_400);
+    let rem = secs.rem_euclid(86_400);
+    let hour = rem / 3_600;
+    let minute = (rem % 3_600) / 60;
+    let second = rem % 60;
+    // Howard Hinnant civil-from-days algorithm (UTC)
+    let z = days + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = (z - era * 146_097) as u64;
+    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = (yoe as i64) + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = y + if m <= 2 { 1 } else { 0 };
+    Some(format!("{year:04}-{m:02}-{d:02}T{hour:02}:{minute:02}:{second:02}Z"))
+}
+
+fn parse_openai_wham_quota(usage: Option<&Value>, tier: &str, synced_at: u64) -> RealtimeUsageQuota {
+    let mut five_hourly_pct: Option<u32> = None;
+    let mut five_hourly_remaining: Option<String> = None;
+    let mut five_hourly_resets_at: Option<String> = None;
+    let mut weekly_pct: Option<u32> = None;
+    let mut weekly_remaining: Option<String> = None;
+    let mut weekly_resets_at: Option<String> = None;
+
+    if let Some(rl) = usage.and_then(|u| u.get("rate_limit")) {
+        let allowed = rl.get("allowed").and_then(Value::as_bool).unwrap_or(true);
+        let limit_reached = rl.get("limit_reached").and_then(Value::as_bool).unwrap_or(false);
+        let status_label = if limit_reached || !allowed {
+            "Limit reached".to_owned()
+        } else {
+            "Active (ChatGPT Web)".to_owned()
+        };
+
+        let parse_win = |w: &Value| -> Option<(u32, i64, Option<String>)> {
+            let used = w
+                .get("used_percent")
+                .and_then(|v| v.as_f64().or_else(|| v.as_i64().map(|i| i as f64)))
+                .map(|f| f.round().clamp(0.0, 100.0) as u32)?;
+            let win_secs = w.get("limit_window_seconds").and_then(Value::as_i64).unwrap_or(0);
+            let reset_iso = w
+                .get("reset_at")
+                .and_then(Value::as_i64)
+                .and_then(epoch_secs_to_iso8601);
+            Some((used, win_secs, reset_iso))
+        };
+
+        let primary = rl.get("primary_window").and_then(parse_win);
+        let secondary = rl.get("secondary_window").and_then(parse_win);
+
+        match (primary, secondary) {
+            (Some((p_used, p_win, p_rst)), Some((s_used, s_win, s_rst))) => {
+                if p_win <= s_win {
+                    five_hourly_pct = Some(p_used);
+                    five_hourly_resets_at = p_rst;
+                    five_hourly_remaining = Some(status_label);
+                    weekly_pct = Some(s_used);
+                    weekly_resets_at = s_rst;
+                } else {
+                    five_hourly_pct = Some(s_used);
+                    five_hourly_resets_at = s_rst;
+                    five_hourly_remaining = Some(status_label);
+                    weekly_pct = Some(p_used);
+                    weekly_resets_at = p_rst;
+                }
+            }
+            (Some((p_used, p_win, p_rst)), None) => {
+                if p_win > 0 && p_win <= 86_400 {
+                    five_hourly_pct = Some(p_used);
+                    five_hourly_resets_at = p_rst;
+                    five_hourly_remaining = Some(status_label);
+                } else {
+                    five_hourly_pct = Some(if limit_reached || !allowed { 100 } else { 0 });
+                    five_hourly_remaining = Some(status_label);
+                    weekly_pct = Some(p_used);
+                    weekly_resets_at = p_rst;
+                    if p_win >= 86_400 {
+                        let days = p_win / 86_400;
+                        weekly_remaining = Some(format!("{days}d window"));
+                    }
+                }
+            }
+            (None, Some((s_used, _, s_rst))) => {
+                weekly_pct = Some(s_used);
+                weekly_resets_at = s_rst;
+                five_hourly_pct = Some(if limit_reached || !allowed { 100 } else { 0 });
+                five_hourly_remaining = Some(status_label);
+            }
+            (None, None) => {
+                five_hourly_pct = Some(if limit_reached || !allowed { 100 } else { 0 });
+                five_hourly_remaining = Some(status_label);
+            }
+        }
+    } else {
+        five_hourly_pct = Some(0);
+        five_hourly_remaining = Some("Active (ChatGPT Web)".to_owned());
+    }
+
+    RealtimeUsageQuota {
+        subscription_tier: Some(tier.to_ascii_uppercase()),
+        five_hourly_pct,
+        five_hourly_remaining,
+        five_hourly_resets_at,
+        weekly_pct,
+        weekly_remaining,
+        weekly_resets_at,
+        synced_at,
+        error: None,
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -214,6 +332,7 @@ const OPENAI_DIRECT_WIRE_JS: &str = r#"
         authenticated: true,
         email: sess.email || usageResp?.email || null,
         planType: usageResp?.plan_type || 'free',
+        usage: usageResp || null,
         models,
       };
     },
@@ -773,17 +892,28 @@ impl WebProviderEngine {
                     .and_then(Value::as_str)
                     .unwrap_or("free")
                     .to_owned();
+                let is_free = tier.eq_ignore_ascii_case("free");
                 let email = val.get("email").and_then(Value::as_str).map(str::to_owned);
                 let mut models = Vec::new();
+                let mut locked_models = Vec::new();
                 if let Some(arr) = val.get("models").and_then(Value::as_array) {
                     for m in arr {
                         let slug = m.get("slug").and_then(Value::as_str).unwrap_or("").trim();
-                        if slug.is_empty() || slug.starts_with("chatgpt_alpha_") {
+                        if slug.is_empty()
+                            || slug.starts_with("chatgpt_alpha_")
+                            || slug.eq_ignore_ascii_case("auto")
+                            || slug.eq_ignore_ascii_case("research")
+                            || slug.ends_with("-mini-mini")
+                        {
                             continue;
                         }
                         let title = m.get("title").and_then(Value::as_str).unwrap_or(slug);
-                        let is_reasoning = m.get("reasoning_type").and_then(Value::as_str) == Some("reasoning");
-                        models.push(AccountModel {
+                        let is_reasoning = m.get("reasoning_type").and_then(Value::as_str) == Some("reasoning")
+                            || slug.contains("-t-");
+                        let is_work_mode = m.get("is_work_mode_model").and_then(Value::as_bool).unwrap_or(false)
+                            || slug.ends_with("-wm");
+                        let is_locked = is_free && is_work_mode;
+                        let entry = AccountModel {
                             id: slug.to_owned(),
                             display_name: format!("ChatGPT {title} ({slug})"),
                             description: format!("OpenAI ChatGPT Web2API ({slug})"),
@@ -795,10 +925,15 @@ impl WebProviderEngine {
                             mode_variant_id: None,
                             supports_thinking_level: is_reasoning,
                             thinking_options: Vec::new(),
-                            locked: false,
-                            upsell: false,
+                            locked: is_locked,
+                            upsell: is_locked,
                             primary_web: true,
-                        });
+                        };
+                        if is_locked {
+                            locked_models.push(entry);
+                        } else {
+                            models.push(entry);
+                        }
                     }
                 }
                 if models.is_empty() {
@@ -819,19 +954,21 @@ impl WebProviderEngine {
                         primary_web: true,
                     });
                 }
+                let synced_at = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap_or_default()
+                    .as_secs();
+                let quota = parse_openai_wham_quota(val.get("usage"), &tier, synced_at);
                 let catalog = AccountCatalog {
                     authenticated: auth,
                     tier: tier.clone(),
                     source: "openai_native_cdp".to_owned(),
                     available_models: models,
-                    locked_models: Vec::new(),
+                    locked_models,
                     query_signature: String::new(),
                     gemini_bl: None,
                     schema_warnings: Vec::new(),
-                    synced_at: std::time::SystemTime::now()
-                        .duration_since(std::time::UNIX_EPOCH)
-                        .unwrap_or_default()
-                        .as_secs(),
+                    synced_at,
                 };
                 Ok(WebProviderSyncResult {
                     profile_id: profile_id.to_owned(),
@@ -840,10 +977,34 @@ impl WebProviderEngine {
                     tier,
                     label_hint: email,
                     catalog,
+                    quota: Some(quota),
                 })
             }
             WebProviderKind::Muse => {
                 let auth = val.get("authenticated").and_then(Value::as_bool).unwrap_or(false);
+                let synced_at = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap_or_default()
+                    .as_secs();
+                let quota = RealtimeUsageQuota {
+                    subscription_tier: Some("MUSE".to_owned()),
+                    five_hourly_pct: Some(0),
+                    five_hourly_remaining: Some(if auth {
+                        "Active (Muse.ai Session)".to_owned()
+                    } else {
+                        "Not signed in".to_owned()
+                    }),
+                    five_hourly_resets_at: None,
+                    weekly_pct: None,
+                    weekly_remaining: None,
+                    weekly_resets_at: None,
+                    synced_at,
+                    error: if auth {
+                        None
+                    } else {
+                        Some("Muse.ai session not authenticated".to_owned())
+                    },
+                };
                 let catalog = AccountCatalog {
                     authenticated: auth,
                     tier: "muse".to_owned(),
@@ -868,10 +1029,7 @@ impl WebProviderEngine {
                     query_signature: String::new(),
                     gemini_bl: None,
                     schema_warnings: Vec::new(),
-                    synced_at: std::time::SystemTime::now()
-                        .duration_since(std::time::UNIX_EPOCH)
-                        .unwrap_or_default()
-                        .as_secs(),
+                    synced_at,
                 };
                 Ok(WebProviderSyncResult {
                     profile_id: profile_id.to_owned(),
@@ -880,6 +1038,7 @@ impl WebProviderEngine {
                     tier: "muse".to_owned(),
                     label_hint: Some("Muse.ai (Atlas)".to_owned()),
                     catalog,
+                    quota: Some(quota),
                 })
             }
             WebProviderKind::Gemini => Err("unsupported".to_owned()),
