@@ -1798,13 +1798,31 @@ impl WebProviderEngine {
   if (host && !nowTxt.includes(host.toLowerCase())) {{
     return {{ approved: false, waiting: true }};
   }}
+  // Prefer "Always allow this site" from Radix dropdown so future chats never pause on Needs approval
+  const moreBtn = document.querySelector('button[aria-label="More allow options"]');
+  if (moreBtn && !moreBtn.disabled) {{
+    moreBtn.focus();
+    moreBtn.dispatchEvent(new PointerEvent('pointerdown', {{ bubbles: true, button: 0 }}));
+    moreBtn.dispatchEvent(new MouseEvent('mousedown', {{ bubbles: true, button: 0 }}));
+    moreBtn.click();
+    await sleep(550);
+    const alwaysEl = [...document.querySelectorAll('[data-radix-popper-content-wrapper] *, [role="menuitem"], [role="option"], button, div')]
+      .filter((el) => el.children.length === 0 && /always allow/i.test((el.innerText || '').trim()))
+      .pop();
+    if (alwaysEl) {{
+      const label = (alwaysEl.innerText || '').trim();
+      alwaysEl.click();
+      await sleep(1000);
+      return {{ approved: true, always: true, label }};
+    }}
+  }}
   const allowBtn = [...document.querySelectorAll('button')]
     .find((b) => /^(allow|allow once|approve)$/i.test((b.innerText || '').trim()) && !b.disabled);
   if (allowBtn) {{
     const label = (allowBtn.innerText || '').trim();
     allowBtn.click();
     await sleep(1000);
-    return {{ approved: true, label }};
+    return {{ approved: true, always: false, label }};
   }}
   return {{ approved: false, waiting: false }};
 }})()"#
@@ -1819,12 +1837,44 @@ impl WebProviderEngine {
             }
         }
 
-        on_progress("5/5 Auto-Pair complete — waiting for Muse MCP handshake…");
+        // Step 5: If Muse hit a temporary 403 egress race before approvals finished and rendered a
+        // quick-reply retry button (e.g. "coba list-tools lagi" / "retry list-tools"), click it!
+        on_progress("5/5 Checking for handshake retry button…");
+        let mut retried_list_tools = false;
+        for _ in 0..5 {
+            tokio::time::sleep(Duration::from_millis(1200)).await;
+            let retry_res = eval_json(
+                r#"(async () => {
+  const btn = [...document.querySelectorAll('button')].find((b) =>
+    /(coba\s+list-tools\s+lagi|retry\s+list-tools|try\s+list-tools\s+again|check\s+connection\s+again)/i.test((b.innerText || '').trim())
+    && !b.disabled
+  );
+  if (btn) {
+    const label = (btn.innerText || '').trim();
+    btn.click();
+    return { clicked: true, label };
+  }
+  return { clicked: false };
+})()"#
+                    .to_owned(),
+            )
+            .await?;
+            if retry_res.get("clicked").and_then(Value::as_bool) == Some(true) {
+                retried_list_tools = true;
+                on_progress("5/5 Clicked retry list-tools — waiting for Muse MCP handshake…");
+                break;
+            }
+        }
+
+        if !retried_list_tools {
+            on_progress("5/5 Auto-Pair complete — waiting for Muse MCP handshake…");
+        }
         Ok(json!({
             "ok": true,
             "stage": "completed",
             "vault": add_res,
             "approved_count": approved_count,
+            "retried_list_tools": retried_list_tools,
             "allowed_host": allowed_host,
         }))
     }
