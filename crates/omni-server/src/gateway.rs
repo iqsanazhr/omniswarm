@@ -886,7 +886,7 @@ async fn get_gateway_quota(
     let targets: Vec<String> = sessions
         .iter()
         .filter(|acc| {
-            if !acc.enabled || acc.status == "disabled" {
+            if acc.provider != "gemini" || !acc.enabled || acc.status == "disabled" {
                 return false;
             }
             let has_native = state
@@ -947,6 +947,7 @@ async fn get_gateway_quota(
             }
             json!({
                 "id": acc.id,
+                "provider": acc.provider,
                 "label": acc.label,
                 "tier": acc.tier,
                 "enabled": acc.enabled,
@@ -978,12 +979,21 @@ async fn list_openai_models(
         .available_models
         .iter()
         .map(|m| {
+            let low = m.id.to_ascii_lowercase();
+            let (owned_by, provider) = if low.starts_with("muse-") || low == "muse" {
+                ("meta-muse", "muse")
+            } else if low.starts_with("gpt-") || low.starts_with("chatgpt-") || low.starts_with("o3") || low.starts_with("o4") {
+                ("openai", "openai")
+            } else {
+                ("google", "gemini")
+            };
             json!({
                 "id": m.id,
                 "display_name": m.display_name,
                 "object": "model",
                 "created": 1700000000,
-                "owned_by": "google",
+                "owned_by": owned_by,
+                "provider": provider,
                 "mode_label": m.mode_label,
                 "supports_thinking_level": m.supports_thinking_level,
                 "thinking_options": m.thinking_options,

@@ -111,6 +111,7 @@ pub fn compute_initials(label: &str) -> String {
 #[derive(Debug, Clone)]
 pub struct AccountSession {
     pub id: String,
+    pub provider: String,
     pub label: String,
     pub cookie_str: String,
     pub cookie_hash: String,
@@ -170,6 +171,7 @@ impl AccountSession {
         let short_id = format!("acc-{}", &cookie_hash[..12]);
         Self {
             id: short_id,
+            provider: "gemini".to_owned(),
             label: "Default Account".to_owned(),
             cookie_str: trimmed,
             cookie_hash,
@@ -673,6 +675,72 @@ impl AccountPool {
     }
 
     #[allow(clippy::too_many_arguments)]
+    pub fn list_by_provider(&self, provider: &str) -> Vec<AccountSession> {
+        let p = provider.trim().to_ascii_lowercase();
+        self.accounts
+            .lock()
+            .map(|g| {
+                g.iter()
+                    .filter(|a| a.provider.eq_ignore_ascii_case(&p))
+                    .cloned()
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    pub fn acquire_for_provider(
+        self: &Arc<Self>,
+        provider: &str,
+        requested_account_id: Option<&str>,
+    ) -> Option<AccountLease> {
+        let p = provider.trim().to_ascii_lowercase();
+        let now = Instant::now();
+        let now_epoch = unix_now_secs() as i64;
+        let guard = self.accounts.lock().ok()?;
+        if let Some(req_id) = requested_account_id.map(str::trim).filter(|s| !s.is_empty()) {
+            if let Some((idx, acc)) = guard
+                .iter()
+                .enumerate()
+                .find(|(_, a)| a.id == req_id && a.provider.eq_ignore_ascii_case(&p) && a.enabled)
+            {
+                let session = acc.clone();
+                drop(guard);
+                self.acquire_in_flight(&session.id);
+                return Some(AccountLease {
+                    pool: Arc::clone(self),
+                    idx,
+                    session,
+                });
+            }
+            return None;
+        }
+        let mut candidates: Vec<(usize, &AccountSession, usize)> = guard
+            .iter()
+            .enumerate()
+            .filter(|(_, a)| {
+                a.provider.eq_ignore_ascii_case(&p)
+                    && a.enabled
+                    && a.status != "disabled"
+                    && a.status != "auth_error"
+                    && Self::cooldown_remaining_secs(a, now, now_epoch) == 0
+            })
+            .map(|(i, a)| (i, a, self.in_flight_count(&a.id)))
+            .collect();
+        if candidates.is_empty() {
+            return None;
+        }
+        candidates.sort_by_key(|(_, a, inf)| (a.priority, *inf));
+        let (idx, acc, _) = candidates[0];
+        let session = acc.clone();
+        drop(guard);
+        self.acquire_in_flight(&session.id);
+        Some(AccountLease {
+            pool: Arc::clone(self),
+            idx,
+            session,
+        })
+    }
+
     pub fn acquire_for_request(
         self: &Arc<Self>,
         model_id: &str,
@@ -862,7 +930,8 @@ impl AccountPool {
         // Collect all enabled, non-excluded, non-auth-error, non-cooled-down accounts
         let mut eligible: Vec<(usize, &AccountSession, bool, bool, usize)> = Vec::new();
         for (idx, acc) in guard.iter().enumerate() {
-            if !acc.enabled
+            if acc.provider != "gemini"
+                || !acc.enabled
                 || acc.status == "disabled"
                 || acc.status == "auth_error"
                 || exclude_ids.contains(&acc.id)

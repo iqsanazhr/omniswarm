@@ -12,6 +12,7 @@ pub mod provider;
 pub mod remy_protocol;
 pub mod tools_codec;
 pub mod types;
+pub mod web_providers;
 
 pub use catalog::{
     AccountCatalog, AccountModel, CATALOG_TTL_SECS, DEFAULT_BOOTSTRAP_QUERY_SIG,
@@ -59,6 +60,9 @@ pub use protocol::{
     extract_response_text, safe_stream_prefix_len, unwrap_google_search_custom_urls,
 };
 pub use types::{ConfirmationCard, GeneratedImage};
+pub use web_providers::{
+    MuseWireRequest, OpenAiWireRequest, WebProviderEngine, WebProviderKind, WebProviderSyncResult,
+};
 pub use remy_protocol::{
     REMY_DEFAULT_PERSISTED_QUERY_ID, REMY_FEATURE_MODE, REMY_INTERACTION_MODE,
     REMY_STREAM_ENDPOINT, REMY_SUBSCRIPTION_OP, REMY_WEBCHANNEL_CVER, REMY_WEBCHANNEL_VER,

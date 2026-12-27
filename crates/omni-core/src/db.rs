@@ -93,6 +93,7 @@ CREATE TABLE IF NOT EXISTS undo_snapshots (
 
 CREATE TABLE IF NOT EXISTS accounts (
     id                   TEXT PRIMARY KEY,
+    provider             TEXT NOT NULL DEFAULT 'gemini',
     label                TEXT NOT NULL,
     cookie_str           TEXT NOT NULL,
     sapisid              TEXT,
@@ -178,6 +179,23 @@ impl OmniDb {
              PRAGMA wal_autocheckpoint = 256;",
         )?;
         conn.execute_batch(SCHEMA_DDL)?;
+        // Safe idempotent migration: add `provider` column for existing databases.
+        let has_provider: bool = conn
+            .prepare("PRAGMA table_info(accounts)")
+            .and_then(|mut st| {
+                let names: Vec<String> = st
+                    .query_map([], |r| r.get::<_, String>(1))?
+                    .flatten()
+                    .collect();
+                Ok(names.iter().any(|n| n == "provider"))
+            })
+            .unwrap_or(true);
+        if !has_provider {
+            let _ = conn.execute(
+                "ALTER TABLE accounts ADD COLUMN provider TEXT NOT NULL DEFAULT 'gemini'",
+                [],
+            );
+        }
         conn.execute(
             "INSERT OR REPLACE INTO meta (key, value) VALUES ('schema_version', ?1)",
             params![SCHEMA_VERSION.to_string()],

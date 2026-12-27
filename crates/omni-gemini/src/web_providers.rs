@@ -1,0 +1,1323 @@
+//! Native Pure-Rust Warm Chromium CDP Transport for **OpenAI (ChatGPT)** and **Muse (Meta Hatch)**.
+//!
+//! - **OpenAI (`chatgpt.com`)**: Pure Direct-Wire via dynamic `__webpack_require__` Sentinel Bridge
+//!   (`prepare -> PoW + Turnstile DX VM -> finalize` ~500 ms) + `POST /backend-api/f/conversation/prepare`
+//!   + `POST /backend-api/f/conversation` streamed over CDP `Runtime.addBinding("__omniProviderEmit")`.
+//!   Zero DOM clicking, zero npm/Node runtime, automatic `usage_limit` failover to `gpt-6-mini`.
+//! - **Muse (`muse.ai`)**: Warm headless Chromium tab with `New side chat` session isolation,
+//!   React-safe textarea dispatch, and `MutationObserver` delta streaming (`muse-1.3-spark`).
+
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::process::Stdio;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::time::{Duration, Instant};
+
+use futures_util::{SinkExt, StreamExt};
+use serde_json::{Value, json};
+use tokio::process::{Child, Command};
+use tokio::sync::{Mutex as AsyncMutex, mpsc, oneshot};
+use tokio_tungstenite::connect_async;
+use tokio_tungstenite::tungstenite::Message;
+use uuid::Uuid;
+
+use crate::catalog::{AccountCatalog, AccountModel};
+use crate::cdp_renew::{find_chromium_binary, parse_devtools_active_port, sanitize_profile_id};
+use crate::cdp_transport::clean_path_for_chromium;
+use crate::protocol::ConversationCursor;
+use crate::provider::StreamEvent;
+
+const PROVIDER_BINDING: &str = "__omniProviderEmit";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum WebProviderKind {
+    Gemini,
+    OpenAi,
+    Muse,
+}
+
+impl WebProviderKind {
+    pub fn from_str_lossy(s: &str) -> Self {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "openai" | "chatgpt" | "gpt" => Self::OpenAi,
+            "muse" | "muse.ai" | "atlas" => Self::Muse,
+            _ => Self::Gemini,
+        }
+    }
+
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Gemini => "gemini",
+            Self::OpenAi => "openai",
+            Self::Muse => "muse",
+        }
+    }
+
+    pub fn login_url(&self) -> &'static str {
+        match self {
+            Self::Gemini => "https://gemini.google.com/app",
+            Self::OpenAi => "https://chatgpt.com/",
+            Self::Muse => "https://muse.ai/",
+        }
+    }
+
+    pub fn warm_url(&self) -> &'static str {
+        match self {
+            Self::Gemini => "https://gemini.google.com/app",
+            Self::OpenAi => "https://chatgpt.com/?temporary-chat=true",
+            Self::Muse => "https://muse.ai/",
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct WebProviderSyncResult {
+    pub profile_id: String,
+    pub provider: WebProviderKind,
+    pub authenticated: bool,
+    pub tier: String,
+    pub label_hint: Option<String>,
+    pub catalog: AccountCatalog,
+}
+
+#[derive(Debug, Clone)]
+pub struct OpenAiWireRequest {
+    pub model: String,
+    pub prompt: String,
+    pub thinking_effort: Option<String>,
+    pub conversation_id: Option<String>,
+    pub parent_message_id: Option<String>,
+    pub temporary_chat: bool,
+}
+
+#[derive(Debug, Clone)]
+pub struct MuseWireRequest {
+    pub prompt: String,
+    pub new_side_chat: bool,
+}
+
+const OPENAI_DIRECT_WIRE_JS: &str = r#"
+(() => {
+  if (window.__omniOpenAiWire) return;
+  function emit(obj) {
+    try {
+      if (typeof window.__omniProviderEmit === 'function') {
+        window.__omniProviderEmit(JSON.stringify(obj));
+      }
+    } catch {}
+  }
+  const activeControllers = new Map();
+  let sessionCache = { accessToken: null, accountId: null, email: null, expiresAt: 0 };
+  let bridgeState = { ready: false, prepareModId: null, prepareFn: null };
+
+  async function ensureSession(force = false) {
+    if (!force && sessionCache.accessToken && Date.now() < sessionCache.expiresAt - 60000) {
+      return sessionCache;
+    }
+    const r = await fetch('/api/auth/session', { credentials: 'include' });
+    if (!r.ok) throw new Error('session HTTP ' + r.status);
+    const s = await r.json();
+    if (!s || !s.accessToken) throw new Error('ChatGPT belum login (accessToken kosong)');
+    const expMs = s.expires ? Date.parse(s.expires) : (Date.now() + 3600000);
+    sessionCache = {
+      accessToken: s.accessToken,
+      accountId: s.account?.id || null,
+      email: s.user?.email || s.user?.name || null,
+      expiresAt: Number.isFinite(expMs) ? expMs : (Date.now() + 3600000),
+    };
+    return sessionCache;
+  }
+
+  async function ensureSentinelBridge() {
+    if (bridgeState.ready && typeof bridgeState.prepareFn === 'function') return bridgeState;
+    const urls = [...new Set(
+      performance.getEntriesByType('resource')
+        .map((e) => e.name)
+        .filter((u) => u.includes('.js') && (u.includes('chatgpt.com') || u.includes('oaistatic.com')))
+    )];
+    let wreq = null;
+    for (const u of urls) {
+      try {
+        const m = await import(u);
+        if (typeof m.__webpack_require__ === 'function' && m.__webpack_require__.m) {
+          wreq = m.__webpack_require__;
+          break;
+        }
+      } catch {}
+    }
+    if (!wreq) throw new Error('Tidak menemukan runtime __webpack_require__ di chatgpt.com');
+    let prepareModId = null;
+    for (const [id, fn] of Object.entries(wreq.m)) {
+      const s = String(fn);
+      if (s.includes('/sentinel/chat-requirements/prepare') && s.includes('safePost') && s.length < 1200) {
+        prepareModId = id;
+        break;
+      }
+    }
+    if (!prepareModId) throw new Error('Tidak menemukan module Sentinel prepare');
+    const mod = wreq(prepareModId);
+    const prepareFn = Object.values(mod).find((v) => typeof v === 'function');
+    if (!prepareFn) throw new Error('Fungsi Sentinel prepare tidak ditemukan');
+    bridgeState = { ready: true, prepareModId, prepareFn };
+    return bridgeState;
+  }
+
+  async function mintFreshSentinel(signal) {
+    const [sess, bridge] = await Promise.all([ensureSession(), ensureSentinelBridge()]);
+    const prepared = await bridge.prepareFn(signal, sess.accountId || undefined);
+    let finalToken = prepared?.chatRequirements?.token || null;
+    if (!finalToken && prepared?.chatRequirements?.prepare_token) {
+      const finResp = await fetch('https://chatgpt.com/backend-api/sentinel/chat-requirements/finalize', {
+        method: 'POST',
+        credentials: 'include',
+        headers: {
+          'Content-Type': 'application/json',
+          'Authorization': 'Bearer ' + sess.accessToken,
+          ...(sess.accountId ? { 'ChatGPT-Account-Id': sess.accountId } : {}),
+        },
+        body: JSON.stringify({
+          prepare_token: prepared.chatRequirements.prepare_token,
+          proofofwork: prepared.proofToken ?? undefined,
+          turnstile: prepared.turnstileToken ?? undefined,
+        }),
+        signal,
+      });
+      if (!finResp.ok) throw new Error('Sentinel finalize HTTP ' + finResp.status);
+      const finJson = await finResp.json();
+      finalToken = finJson.token;
+    }
+    const headers = {};
+    if (finalToken) headers['OpenAI-Sentinel-Chat-Requirements-Token'] = finalToken;
+    if (prepared?.proofToken) headers['OpenAI-Sentinel-Proof-Token'] = prepared.proofToken;
+    if (prepared?.turnstileToken) headers['OpenAI-Sentinel-Turnstile-Token'] = prepared.turnstileToken;
+    return { accessToken: sess.accessToken, accountId: sess.accountId, headers };
+  }
+
+  window.__omniOpenAiWire = {
+    async sync() {
+      const sess = await ensureSession(true);
+      const h = { Authorization: 'Bearer ' + sess.accessToken };
+      const [modelsResp, usageResp] = await Promise.all([
+        fetch('/backend-api/models', { credentials: 'include', headers: h }).then((r) => r.ok ? r.json() : null).catch(() => null),
+        fetch('/backend-api/wham/usage', { credentials: 'include', headers: h }).then((r) => r.ok ? r.json() : null).catch(() => null),
+      ]);
+      const models = (modelsResp?.models || []).map((m) => ({
+        slug: m.slug,
+        title: m.title || m.slug,
+        reasoning_type: m.reasoning_type || 'none',
+        max_tokens: m.max_tokens || 32768,
+        tags: m.tags || [],
+        is_work_mode_model: Boolean(m.is_work_mode_model),
+      }));
+      return {
+        authenticated: true,
+        email: sess.email || usageResp?.email || null,
+        planType: usageResp?.plan_type || 'free',
+        models,
+      };
+    },
+    abortJob(jobId) {
+      const c = activeControllers.get(jobId);
+      if (c) { try { c.abort(); } catch {} activeControllers.delete(jobId); }
+    },
+    async dispatch(cfg) {
+      const { jobId, model = 'auto', prompt = '', thinkingEffort = null, conversationId = null, parentMessageId = null, temporaryChat = true } = cfg;
+      const ctrl = new AbortController();
+      activeControllers.set(jobId, ctrl);
+      try {
+        const mint = await mintFreshSentinel(ctrl.signal);
+        const traceId = crypto.randomUUID();
+        const msgId = crypto.randomUUID();
+        const deviceId = (document.cookie.match(/oai-did=([^;]+)/) || [])[1] || crypto.randomUUID();
+        const effParentId = parentMessageId || 'client-created-root';
+        const historyOff = Boolean(temporaryChat && !conversationId);
+        const commonHeaders = {
+          'Content-Type': 'application/json',
+          'Authorization': 'Bearer ' + mint.accessToken,
+          'OAI-Language': 'en-US',
+          'OAI-Device-Id': deviceId,
+          'oai-did': deviceId,
+          'x-oai-turn-trace-id': traceId,
+          ...(mint.accountId ? { 'ChatGPT-Account-Id': mint.accountId } : {}),
+        };
+        const rPrep = await fetch('https://chatgpt.com/backend-api/f/conversation/prepare', {
+          method: 'POST', credentials: 'include', headers: commonHeaders,
+          body: JSON.stringify({
+            action: 'next', history_and_training_disabled: historyOff, model,
+            parent_message_id: effParentId, timezone: 'Asia/Jakarta', timezone_offset_min: -420,
+            is_do_not_remember: false, supported_encodings: ['v1'],
+            ...(conversationId ? { conversation_id: conversationId } : {}),
+          }),
+          signal: ctrl.signal,
+        });
+        const prepJson = rPrep.ok ? await rPrep.json().catch(() => ({})) : {};
+        const rConv = await fetch('https://chatgpt.com/backend-api/f/conversation', {
+          method: 'POST', credentials: 'include',
+          headers: Object.assign({}, commonHeaders, mint.headers, {
+            'Accept': 'text/event-stream',
+            ...(prepJson.conduit_token ? { 'x-conduit-token': prepJson.conduit_token } : {}),
+          }),
+          body: JSON.stringify({
+            action: 'next', history_and_training_disabled: historyOff, model,
+            parent_message_id: effParentId, timezone: 'Asia/Jakarta', timezone_offset_min: -420,
+            is_do_not_remember: false,
+            ...(conversationId ? { conversation_id: conversationId } : {}),
+            ...(thinkingEffort ? { thinking_effort: thinkingEffort } : {}),
+            messages: [{
+              id: msgId, author: { role: 'user' }, create_time: Date.now() / 1000,
+              content: { content_type: 'text', parts: [prompt] }, metadata: {},
+            }],
+            supported_encodings: ['v1'],
+          }),
+          signal: ctrl.signal,
+        });
+        if (!rConv.ok) {
+          const errTxt = await rConv.text().catch(() => '');
+          let msg = errTxt.slice(0, 600);
+          try { const j = JSON.parse(errTxt); if (j?.detail?.message) msg = j.detail.message; } catch {}
+          emit({ job_id: jobId, t: 'err', status: rConv.status, message: msg });
+          return;
+        }
+        const reader = rConv.body.getReader();
+        const dec = new TextDecoder('utf-8');
+        let buf = '';
+        let finished = false;
+        while (!finished) {
+          const { done, value } = await reader.read();
+          if (done) break;
+          buf += dec.decode(value, { stream: true });
+          const lines = buf.split('\n');
+          buf = lines.pop() || '';
+          for (const line of lines) {
+            emit({ job_id: jobId, t: 'line', data: line });
+            const trimmed = line.trim();
+            if (trimmed === 'data: [DONE]' || trimmed.includes('"message_stream_complete"')) {
+              finished = true;
+              break;
+            }
+          }
+        }
+        if (buf && !finished) emit({ job_id: jobId, t: 'line', data: buf });
+        emit({ job_id: jobId, t: 'done', status: rConv.status });
+      } catch (err) {
+        emit({ job_id: jobId, t: 'err', status: 502, message: String(err?.message || err) });
+      } finally {
+        activeControllers.delete(jobId);
+      }
+    },
+  };
+})();
+"#;
+
+const MUSE_WARM_JS: &str = r#"
+(() => {
+  if (window.__omniMuseWire) return;
+  function emit(obj) {
+    try {
+      if (typeof window.__omniProviderEmit === 'function') {
+        window.__omniProviderEmit(JSON.stringify(obj));
+      }
+    } catch {}
+  }
+  function getThreadEl() { return document.querySelector('[role="region"][aria-label="Chat thread"]'); }
+  function getStatusText() {
+    const el = document.querySelector('[data-testid="hatch-status-panel-sliding-surface"]');
+    return (el?.innerText || '').trim();
+  }
+  function isAgentIdle() {
+    const st = getStatusText().toLowerCase();
+    return st.includes('idle') || st === '';
+  }
+  function extractThreadText() {
+    const thread = getThreadEl();
+    if (!thread) return '';
+    const clone = thread.cloneNode(true);
+    clone.querySelectorAll('button, [role="button"], svg').forEach((n) => n.remove());
+    return (clone.innerText || '').trim();
+  }
+  function getComposer() {
+    return document.querySelector('textarea[placeholder="Message"]')
+      || document.querySelector('textarea')
+      || document.querySelector('[contenteditable="true"]');
+  }
+  const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+  let activeObserver = null;
+  let activeTimer = null;
+
+  window.__omniMuseWire = {
+    sync() {
+      return {
+        authenticated: Boolean(getComposer() || getThreadEl()),
+        url: location.href,
+        title: document.title,
+      };
+    },
+    cancelActive() {
+      if (activeObserver) { try { activeObserver.disconnect(); } catch {} activeObserver = null; }
+      if (activeTimer) { clearInterval(activeTimer); activeTimer = null; }
+    },
+    async openNewSideChat() {
+      let newBtn = [...document.querySelectorAll('[data-testid="hatch-side-chats-panel-content"] button, button')]
+        .find((b) => /^new side chat$/i.test((b.innerText || '').trim()));
+      if (!newBtn) {
+        const trigger = document.querySelector('[data-testid="hatch-chat-switcher-trigger"]');
+        if (trigger) { trigger.click(); await sleep(450); }
+        newBtn = [...document.querySelectorAll('button')]
+          .find((b) => /^new side chat$/i.test((b.innerText || '').trim()));
+      }
+      if (newBtn) { newBtn.click(); await sleep(650); }
+    },
+    async dispatch(cfg) {
+      const { jobId, prompt = '', newSideChat = true, timeoutMs = 90000 } = cfg;
+      this.cancelActive();
+      const startedAt = Date.now();
+      if (newSideChat) await this.openNewSideChat();
+      const composer = getComposer();
+      if (!composer) {
+        emit({ job_id: jobId, t: 'err', status: 503, message: 'Composer muse.ai tidak ditemukan (belum login?)' });
+        return;
+      }
+      const baselineText = extractThreadText();
+      const promptNeedle = prompt.trim();
+
+      async function fillAndSend() {
+        const c = getComposer();
+        if (!c) return;
+        c.click(); c.focus();
+        if (c.tagName === 'TEXTAREA') {
+          const setter = Object.getOwnPropertyDescriptor(window.HTMLTextAreaElement.prototype, 'value')?.set;
+          if (setter) setter.call(c, prompt); else c.value = prompt;
+          c.dispatchEvent(new Event('input', { bubbles: true }));
+        } else {
+          document.execCommand('selectAll', false, null);
+          document.execCommand('insertText', false, prompt);
+        }
+        await sleep(220);
+        const sendBtn = [...document.querySelectorAll('button')]
+          .find((b) => /^send|send message/i.test((b.getAttribute('aria-label') || b.innerText || '').trim()) && !b.disabled);
+        if (sendBtn) sendBtn.click();
+        else c.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', code: 'Enter', keyCode: 13, which: 13, bubbles: true, cancelable: true }));
+      }
+      await fillAndSend();
+      await sleep(550);
+      const checkComp = getComposer();
+      if (checkComp && checkComp.tagName === 'TEXTAREA' && (checkComp.value || '').trim().length > 0) {
+        await fillAndSend();
+      }
+
+      let lastEmitted = '';
+      let sawStart = false;
+      let lastChangeAt = Date.now();
+
+      function computeReply() {
+        const full = extractThreadText();
+        if (!full || full === baselineText) return '';
+        let tail = (baselineText && full.startsWith(baselineText)) ? full.slice(baselineText.length).trim() : full;
+        const idx = tail.lastIndexOf(promptNeedle);
+        if (idx >= 0) return tail.slice(idx + promptNeedle.length).trim();
+        const shortN = promptNeedle.slice(0, 40);
+        const sIdx = shortN ? tail.lastIndexOf(shortN) : -1;
+        return sIdx >= 0 ? tail.slice(sIdx + shortN.length).trim() : '';
+      }
+
+      const tick = () => {
+        const now = Date.now();
+        const idle = isAgentIdle();
+        const reply = computeReply();
+        if (reply && reply !== lastEmitted) {
+          sawStart = true;
+          const delta = reply.startsWith(lastEmitted) ? reply.slice(lastEmitted.length) : reply;
+          lastEmitted = reply;
+          lastChangeAt = now;
+          if (delta) emit({ job_id: jobId, t: 'delta', text: delta });
+        }
+        const quietMs = now - lastChangeAt;
+        if (sawStart && ((idle && quietMs >= 1200) || quietMs >= 3200)) {
+          this.cancelActive();
+          emit({ job_id: jobId, t: 'done', status: 200 });
+          return;
+        }
+        if (now - startedAt > timeoutMs) {
+          this.cancelActive();
+          if (sawStart) emit({ job_id: jobId, t: 'done', status: 200 });
+          else emit({ job_id: jobId, t: 'err', status: 504, message: 'Timeout menunggu jawaban muse.ai' });
+        }
+      };
+
+      const thread = getThreadEl() || document.body;
+      activeObserver = new MutationObserver(() => tick());
+      activeObserver.observe(thread, { childList: true, subtree: true, characterData: true });
+      activeTimer = setInterval(tick, 180);
+    },
+  };
+})();
+"#;
+
+#[derive(Default)]
+struct OpenAiSseState {
+    last_text: String,
+    last_thought: String,
+    conversation_id: Option<String>,
+    message_id: Option<String>,
+    active_role: Option<String>,
+    active_hidden: bool,
+    current_channel: String,
+    current_path: String,
+    usage_limit: bool,
+    stream_error: Option<String>,
+}
+
+impl OpenAiSseState {
+    fn new() -> Self {
+        Self {
+            active_hidden: true,
+            current_channel: "final".to_owned(),
+            ..Default::default()
+        }
+    }
+
+    fn consume_msg(&mut self, msg: &Value, out: &mut Vec<StreamEvent>) {
+        let role = msg.pointer("/author/role").and_then(Value::as_str);
+        let hidden = msg
+            .pointer("/metadata/is_visually_hidden_from_conversation")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let ctype = msg
+            .pointer("/content/content_type")
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        self.active_role = role.map(str::to_owned);
+        self.active_hidden = hidden || ctype == "model_editable_context";
+        if let Some(ch) = msg.get("channel").and_then(Value::as_str) {
+            self.current_channel = ch.to_owned();
+        }
+        if role != Some("assistant") || self.active_hidden {
+            return;
+        }
+        if let Some(id) = msg.get("id").and_then(Value::as_str) {
+            self.message_id = Some(id.to_owned());
+        }
+        if let Some(first) = msg
+            .pointer("/content/parts/0")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+        {
+            if self.current_channel == "thoughts" || ctype == "thoughts" {
+                let delta = first
+                    .strip_prefix(&self.last_thought)
+                    .unwrap_or(first)
+                    .to_owned();
+                self.last_thought = first.to_owned();
+                if !delta.is_empty() {
+                    out.push(StreamEvent::Thought(delta));
+                }
+            } else {
+                let delta = first
+                    .strip_prefix(&self.last_text)
+                    .unwrap_or(first)
+                    .to_owned();
+                self.last_text = first.to_owned();
+                if !delta.is_empty() {
+                    out.push(StreamEvent::Delta(delta));
+                }
+            }
+        }
+    }
+
+    fn feed_line(&mut self, raw: &str) -> Vec<StreamEvent> {
+        let line = raw.trim();
+        let Some(rest) = line.strip_prefix("data:") else {
+            return Vec::new();
+        };
+        let payload = rest.trim();
+        if payload.is_empty() || payload == "[DONE]" {
+            return Vec::new();
+        }
+        let Ok(obj) = serde_json::from_str::<Value>(payload) else {
+            return Vec::new();
+        };
+        let mut out = Vec::new();
+        if let Some(cid) = obj.get("conversation_id").and_then(Value::as_str) {
+            self.conversation_id = Some(cid.to_owned());
+        }
+        if let Some(cid) = obj.pointer("/v/conversation_id").and_then(Value::as_str) {
+            self.conversation_id = Some(cid.to_owned());
+        }
+        if let Some(err) = obj.get("error").filter(|v| !v.is_null()) {
+            let code = obj.get("error_code").and_then(Value::as_str).unwrap_or("");
+            if code == "usage_limit" {
+                self.usage_limit = true;
+            }
+            self.stream_error = Some(
+                err.as_str()
+                    .map(str::to_owned)
+                    .unwrap_or_else(|| err.to_string()),
+            );
+            return out;
+        }
+        if let Some(msg) = obj.pointer("/v/message").or_else(|| obj.get("message"))
+            && msg.is_object()
+        {
+            self.consume_msg(msg, &mut out);
+            return out;
+        }
+
+        let mut ops: Vec<&Value> = Vec::new();
+        if let Some(arr) = obj.get("v").and_then(Value::as_array) {
+            for item in arr {
+                if item.get("o").and_then(Value::as_str).is_some() {
+                    ops.push(item);
+                }
+            }
+        } else if obj.get("o").and_then(Value::as_str).is_some() && obj.get("v").is_some() {
+            ops.push(&obj);
+        } else if let Some(s) = obj.get("v").and_then(Value::as_str)
+            && obj.get("o").is_none()
+            && obj.get("p").is_none()
+        {
+            if self.active_role.as_deref() == Some("assistant") && !self.active_hidden {
+                if self.current_path.contains("/thoughts") || self.current_channel == "thoughts" {
+                    self.last_thought.push_str(s);
+                    out.push(StreamEvent::Thought(s.to_owned()));
+                } else {
+                    self.last_text.push_str(s);
+                    out.push(StreamEvent::Delta(s.to_owned()));
+                }
+            }
+            return out;
+        }
+
+        for op in ops {
+            let p = op.get("p").and_then(Value::as_str).unwrap_or("");
+            if !p.is_empty() {
+                self.current_path = p.to_owned();
+            }
+            if p.contains("/message/channel")
+                && let Some(ch) = op.get("v").and_then(Value::as_str)
+            {
+                self.current_channel = ch.to_owned();
+            }
+            if p.contains("/message/id")
+                && let Some(id) = op.get("v").and_then(Value::as_str)
+            {
+                self.message_id = Some(id.to_owned());
+            }
+            let kind = op.get("o").and_then(Value::as_str).unwrap_or("");
+            if kind == "add"
+                && p.is_empty()
+                && let Some(msg) = op.pointer("/v/message")
+            {
+                self.consume_msg(msg, &mut out);
+            } else if kind == "append"
+                && let Some(s) = op.get("v").and_then(Value::as_str)
+                && self.active_role.as_deref() == Some("assistant")
+                && !self.active_hidden
+            {
+                if p.contains("/message/content/thoughts") || self.current_channel == "thoughts" {
+                    self.last_thought.push_str(s);
+                    out.push(StreamEvent::Thought(s.to_owned()));
+                } else if p.contains("/message/content/parts") || p.is_empty() {
+                    self.last_text.push_str(s);
+                    out.push(StreamEvent::Delta(s.to_owned()));
+                }
+            }
+        }
+        out
+    }
+}
+
+enum ProviderPageCmd {
+    EvalJson {
+        expression: String,
+        reply: oneshot::Sender<Result<Value, String>>,
+    },
+    DispatchJob {
+        job_id: String,
+        expression: String,
+        tx: mpsc::Sender<Value>,
+    },
+    AbortJob {
+        expression: String,
+    },
+    Shutdown,
+}
+
+struct WarmProviderSession {
+    child: Child,
+    cmd_tx: mpsc::Sender<ProviderPageCmd>,
+    alive: Arc<AtomicBool>,
+    #[cfg(windows)]
+    _win_job: Option<win32job::Job>,
+}
+
+impl WarmProviderSession {
+    fn is_alive(&mut self) -> bool {
+        matches!(self.child.try_wait(), Ok(None))
+            && self.alive.load(Ordering::Relaxed)
+            && !self.cmd_tx.is_closed()
+    }
+
+    async fn kill(&mut self) {
+        let _ = self.cmd_tx.try_send(ProviderPageCmd::Shutdown);
+        let _ = self.child.kill().await;
+        let _ = self.child.wait().await;
+    }
+}
+
+pub struct WebProviderEngine {
+    profiles_root: PathBuf,
+    sessions: Arc<AsyncMutex<HashMap<String, WarmProviderSession>>>,
+    muse_queue: Arc<AsyncMutex<()>>,
+}
+
+impl WebProviderEngine {
+    pub fn new(profiles_root: PathBuf) -> Self {
+        Self {
+            profiles_root,
+            sessions: Arc::new(AsyncMutex::new(HashMap::new())),
+            muse_queue: Arc::new(AsyncMutex::new(())),
+        }
+    }
+
+    fn profile_dir(&self, profile_id: &str) -> Result<PathBuf, String> {
+        let safe = sanitize_profile_id(profile_id)?;
+        Ok(self.profiles_root.join(safe))
+    }
+
+    pub async fn stop_profile(&self, profile_id: &str) {
+        let mut g = self.sessions.lock().await;
+        if let Some(mut s) = g.remove(profile_id) {
+            s.kill().await;
+        }
+    }
+
+    /// Launches a visible Chrome/Edge window for interactive login to OpenAI (`chatgpt.com`)
+    /// or Muse (`muse.ai`), waits until the user closes it, then headless-syncs account metadata.
+    pub async fn interactive_login_and_sync(
+        &self,
+        profile_id: &str,
+        provider: WebProviderKind,
+        timeout: Duration,
+    ) -> Result<WebProviderSyncResult, String> {
+        let profile_dir = self.profile_dir(profile_id)?;
+        std::fs::create_dir_all(&profile_dir)
+            .map_err(|e| format!("failed to create profile dir: {e}"))?;
+
+        self.stop_profile(profile_id).await;
+        let bin = find_chromium_binary()
+            .ok_or_else(|| "Chrome/Edge/Brave tidak ditemukan di sistem".to_owned())?;
+        let clean_profile = clean_path_for_chromium(&profile_dir);
+
+        let mut cmd = Command::new(&bin);
+        cmd.arg(format!("--user-data-dir={clean_profile}"))
+            .arg("--no-first-run")
+            .arg("--no-default-browser-check")
+            .arg("--disable-background-mode")
+            .arg("--new-window")
+            .arg(provider.login_url())
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+
+        let mut child = cmd
+            .spawn()
+            .map_err(|e| format!("gagal meluncurkan {}: {e}", bin.display()))?;
+
+        let deadline = Instant::now() + timeout;
+        loop {
+            if let Ok(Some(_)) = child.try_wait() {
+                break;
+            }
+            if Instant::now() >= deadline {
+                let _ = child.kill().await;
+                let _ = child.wait().await;
+                return Err("waktu tunggu login browser habis".to_owned());
+            }
+            tokio::time::sleep(Duration::from_millis(250)).await;
+        }
+
+        tokio::time::sleep(Duration::from_millis(800)).await;
+        self.sync_profile(profile_id, provider).await
+    }
+
+    pub async fn sync_profile(
+        &self,
+        profile_id: &str,
+        provider: WebProviderKind,
+    ) -> Result<WebProviderSyncResult, String> {
+        let cmd_tx = self.ensure_warm(profile_id, provider).await?;
+        let expr = match provider {
+            WebProviderKind::OpenAi => "window.__omniOpenAiWire.sync()".to_owned(),
+            WebProviderKind::Muse => "window.__omniMuseWire.sync()".to_owned(),
+            WebProviderKind::Gemini => return Err("use NativeBrowserEngine for gemini".to_owned()),
+        };
+        let (tx, rx) = oneshot::channel();
+        cmd_tx
+            .send(ProviderPageCmd::EvalJson {
+                expression: expr,
+                reply: tx,
+            })
+            .await
+            .map_err(|_| "provider page channel closed".to_owned())?;
+        let val = tokio::time::timeout(Duration::from_secs(20), rx)
+            .await
+            .map_err(|_| "sync timeout".to_owned())?
+            .map_err(|_| "sync reply dropped".to_owned())??;
+
+        match provider {
+            WebProviderKind::OpenAi => {
+                let auth = val.get("authenticated").and_then(Value::as_bool).unwrap_or(false);
+                let tier = val
+                    .get("planType")
+                    .and_then(Value::as_str)
+                    .unwrap_or("free")
+                    .to_owned();
+                let email = val.get("email").and_then(Value::as_str).map(str::to_owned);
+                let mut models = Vec::new();
+                if let Some(arr) = val.get("models").and_then(Value::as_array) {
+                    for m in arr {
+                        let slug = m.get("slug").and_then(Value::as_str).unwrap_or("").trim();
+                        if slug.is_empty() || slug.starts_with("chatgpt_alpha_") {
+                            continue;
+                        }
+                        let title = m.get("title").and_then(Value::as_str).unwrap_or(slug);
+                        let is_reasoning = m.get("reasoning_type").and_then(Value::as_str) == Some("reasoning");
+                        models.push(AccountModel {
+                            id: slug.to_owned(),
+                            display_name: format!("ChatGPT {title} ({slug})"),
+                            description: format!("OpenAI ChatGPT Web2API ({slug})"),
+                            mode_label: if is_reasoning { "Thinking".to_owned() } else { "Instant".to_owned() },
+                            mode_id: 0,
+                            mode_category: "OPENAI".to_owned(),
+                            default_think: if is_reasoning { 2 } else { 0 },
+                            bard_mode_id: None,
+                            mode_variant_id: None,
+                            supports_thinking_level: is_reasoning,
+                            thinking_options: Vec::new(),
+                            locked: false,
+                            upsell: false,
+                            primary_web: true,
+                        });
+                    }
+                }
+                if models.is_empty() {
+                    models.push(AccountModel {
+                        id: "gpt-6-mini".to_owned(),
+                        display_name: "ChatGPT GPT-6 Mini".to_owned(),
+                        description: "OpenAI ChatGPT Web2API".to_owned(),
+                        mode_label: "Instant".to_owned(),
+                        mode_id: 0,
+                        mode_category: "OPENAI".to_owned(),
+                        default_think: 0,
+                        bard_mode_id: None,
+                        mode_variant_id: None,
+                        supports_thinking_level: false,
+                        thinking_options: Vec::new(),
+                        locked: false,
+                        upsell: false,
+                        primary_web: true,
+                    });
+                }
+                let catalog = AccountCatalog {
+                    authenticated: auth,
+                    tier: tier.clone(),
+                    source: "openai_native_cdp".to_owned(),
+                    available_models: models,
+                    locked_models: Vec::new(),
+                    query_signature: String::new(),
+                    gemini_bl: None,
+                    schema_warnings: Vec::new(),
+                    synced_at: std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .unwrap_or_default()
+                        .as_secs(),
+                };
+                Ok(WebProviderSyncResult {
+                    profile_id: profile_id.to_owned(),
+                    provider,
+                    authenticated: auth,
+                    tier,
+                    label_hint: email,
+                    catalog,
+                })
+            }
+            WebProviderKind::Muse => {
+                let auth = val.get("authenticated").and_then(Value::as_bool).unwrap_or(false);
+                let catalog = AccountCatalog {
+                    authenticated: auth,
+                    tier: "muse".to_owned(),
+                    source: "muse_native_cdp".to_owned(),
+                    available_models: vec![AccountModel {
+                        id: "muse-1.3-spark".to_owned(),
+                        display_name: "Muse 1.3 Spark (Meta Hatch)".to_owned(),
+                        description: "Meta Muse.ai Native CDP Web2API".to_owned(),
+                        mode_label: "Muse".to_owned(),
+                        mode_id: 0,
+                        mode_category: "MUSE".to_owned(),
+                        default_think: 0,
+                        bard_mode_id: None,
+                        mode_variant_id: None,
+                        supports_thinking_level: false,
+                        thinking_options: Vec::new(),
+                        locked: false,
+                        upsell: false,
+                        primary_web: true,
+                    }],
+                    locked_models: Vec::new(),
+                    query_signature: String::new(),
+                    gemini_bl: None,
+                    schema_warnings: Vec::new(),
+                    synced_at: std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .unwrap_or_default()
+                        .as_secs(),
+                };
+                Ok(WebProviderSyncResult {
+                    profile_id: profile_id.to_owned(),
+                    provider,
+                    authenticated: auth,
+                    tier: "muse".to_owned(),
+                    label_hint: Some("Muse.ai (Atlas)".to_owned()),
+                    catalog,
+                })
+            }
+            WebProviderKind::Gemini => Err("unsupported".to_owned()),
+        }
+    }
+
+    pub async fn stream_openai(
+        &self,
+        profile_id: &str,
+        req: OpenAiWireRequest,
+    ) -> Result<mpsc::Receiver<Result<StreamEvent, String>>, String> {
+        let cmd_tx = self.ensure_warm(profile_id, WebProviderKind::OpenAi).await?;
+        let (out_tx, out_rx) = mpsc::channel(64);
+        tokio::spawn(async move {
+            let mut candidate = req.model.clone();
+            let fallbacks = ["gpt-6-mini", "gpt-5-6-mini"];
+            let mut tried = vec![candidate.clone()];
+
+            loop {
+                let job_id = Uuid::new_v4().to_string();
+                let cfg = json!({
+                    "jobId": job_id,
+                    "model": candidate,
+                    "prompt": req.prompt,
+                    "thinkingEffort": req.thinking_effort,
+                    "conversationId": req.conversation_id,
+                    "parentMessageId": req.parent_message_id,
+                    "temporaryChat": req.temporary_chat,
+                });
+                let expr = format!("window.__omniOpenAiWire.dispatch({cfg})");
+                let (ev_tx, mut ev_rx) = mpsc::channel(128);
+                if cmd_tx
+                    .send(ProviderPageCmd::DispatchJob {
+                        job_id: job_id.clone(),
+                        expression: expr,
+                        tx: ev_tx,
+                    })
+                    .await
+                    .is_err()
+                {
+                    let _ = out_tx.send(Err("OpenAI warm tab terputus".to_owned())).await;
+                    return;
+                }
+
+                let mut parser = OpenAiSseState::new();
+                let mut emitted_any = false;
+                let mut finished_ok = false;
+
+                while let Some(ev) = ev_rx.recv().await {
+                    let t = ev.get("t").and_then(Value::as_str).unwrap_or("");
+                    match t {
+                        "line" => {
+                            if let Some(line) = ev.get("data").and_then(Value::as_str) {
+                                for item in parser.feed_line(line) {
+                                    emitted_any = true;
+                                    if out_tx.send(Ok(item)).await.is_err() {
+                                        let _ = cmd_tx.try_send(ProviderPageCmd::AbortJob {
+                                            expression: format!("window.__omniOpenAiWire.abortJob({:?})", job_id),
+                                        });
+                                        return;
+                                    }
+                                }
+                            }
+                        }
+                        "done" => {
+                            finished_ok = true;
+                            break;
+                        }
+                        "err" => {
+                            let status = ev.get("status").and_then(Value::as_u64).unwrap_or(502);
+                            let msg = ev.get("message").and_then(Value::as_str).unwrap_or("OpenAI error");
+                            let _ = out_tx.send(Err(format!("OpenAI HTTP {status}: {msg}"))).await;
+                            return;
+                        }
+                        _ => {}
+                    }
+                }
+
+                if parser.usage_limit && !emitted_any {
+                    if let Some(next) = fallbacks.iter().find(|m| !tried.iter().any(|x| x == **m)) {
+                        candidate = (*next).to_owned();
+                        tried.push(candidate.clone());
+                        continue;
+                    }
+                    let _ = out_tx
+                        .send(Err(parser.stream_error.unwrap_or_else(|| "OpenAI usage_limit".to_owned())))
+                        .await;
+                    return;
+                }
+
+                if finished_ok {
+                    if let Some(cid) = parser.conversation_id {
+                        let _ = out_tx
+                            .send(Ok(StreamEvent::Cursor(ConversationCursor {
+                                conversation_id: cid,
+                                response_id: parser.message_id.unwrap_or_default(),
+                                choice_id: String::new(),
+                            })))
+                            .await;
+                    }
+                    let _ = out_tx.send(Ok(StreamEvent::Done)).await;
+                } else if !emitted_any {
+                    let _ = out_tx.send(Err("OpenAI stream terhenti sebelum selesai".to_owned())).await;
+                }
+                return;
+            }
+        });
+        Ok(out_rx)
+    }
+
+    pub async fn stream_muse(
+        &self,
+        profile_id: &str,
+        req: MuseWireRequest,
+    ) -> Result<mpsc::Receiver<Result<StreamEvent, String>>, String> {
+        let cmd_tx = self.ensure_warm(profile_id, WebProviderKind::Muse).await?;
+        let queue_lock = Arc::clone(&self.muse_queue);
+        let (out_tx, out_rx) = mpsc::channel(64);
+        tokio::spawn(async move {
+            let _guard = queue_lock.lock().await;
+            let job_id = Uuid::new_v4().to_string();
+            let cfg = json!({
+                "jobId": job_id,
+                "prompt": req.prompt,
+                "newSideChat": req.new_side_chat,
+                "timeoutMs": 90000,
+            });
+            let expr = format!("window.__omniMuseWire.dispatch({cfg})");
+            let (ev_tx, mut ev_rx) = mpsc::channel(128);
+            if cmd_tx
+                .send(ProviderPageCmd::DispatchJob {
+                    job_id,
+                    expression: expr,
+                    tx: ev_tx,
+                })
+                .await
+                .is_err()
+            {
+                let _ = out_tx.send(Err("Muse warm tab terputus".to_owned())).await;
+                return;
+            }
+            while let Some(ev) = ev_rx.recv().await {
+                let t = ev.get("t").and_then(Value::as_str).unwrap_or("");
+                match t {
+                    "delta" => {
+                        if let Some(txt) = ev.get("text").and_then(Value::as_str)
+                            && !txt.is_empty()
+                            && out_tx.send(Ok(StreamEvent::Delta(txt.to_owned()))).await.is_err()
+                        {
+                            let _ = cmd_tx.try_send(ProviderPageCmd::AbortJob {
+                                expression: "window.__omniMuseWire.cancelActive()".to_owned(),
+                            });
+                            return;
+                        }
+                    }
+                    "done" => {
+                        let _ = out_tx.send(Ok(StreamEvent::Done)).await;
+                        return;
+                    }
+                    "err" => {
+                        let msg = ev.get("message").and_then(Value::as_str).unwrap_or("Muse error");
+                        let _ = out_tx.send(Err(msg.to_owned())).await;
+                        return;
+                    }
+                    _ => {}
+                }
+            }
+        });
+        Ok(out_rx)
+    }
+
+    async fn ensure_warm(
+        &self,
+        profile_id: &str,
+        provider: WebProviderKind,
+    ) -> Result<mpsc::Sender<ProviderPageCmd>, String> {
+        let mut g = self.sessions.lock().await;
+        if let Some(sess) = g.get_mut(profile_id)
+            && sess.is_alive()
+        {
+            return Ok(sess.cmd_tx.clone());
+        }
+        if let Some(mut old) = g.remove(profile_id) {
+            old.kill().await;
+        }
+
+        let profile_dir = self.profile_dir(profile_id)?;
+        std::fs::create_dir_all(&profile_dir).map_err(|e| e.to_string())?;
+        let (child, port, win_job) = spawn_provider_headless(&profile_dir).await?;
+        let (page_ws, clean_ua) = resolve_page_ws(port).await?;
+        let (cmd_tx, alive) = spawn_provider_ws_worker(page_ws, clean_ua, provider).await?;
+        g.insert(
+            profile_id.to_owned(),
+            WarmProviderSession {
+                child,
+                cmd_tx: cmd_tx.clone(),
+                alive,
+                #[cfg(windows)]
+                _win_job: win_job,
+            },
+        );
+        #[cfg(not(windows))]
+        let _ = win_job;
+        Ok(cmd_tx)
+    }
+}
+
+#[cfg(windows)]
+type WinJob = Option<win32job::Job>;
+#[cfg(not(windows))]
+type WinJob = ();
+
+async fn spawn_provider_headless(profile_dir: &Path) -> Result<(Child, u16, WinJob), String> {
+    let bin = find_chromium_binary()
+        .ok_or_else(|| "no Chrome/Edge/Brave binary found".to_owned())?;
+    let clean_profile = clean_path_for_chromium(profile_dir);
+    let port_file = profile_dir.join("DevToolsActivePort");
+    let _ = std::fs::remove_file(&port_file);
+
+    let mut cmd = Command::new(&bin);
+    cmd.arg("--headless=new")
+        .arg("--disable-gpu")
+        .arg("--disable-blink-features=AutomationControlled")
+        .arg("--window-size=1280,860")
+        .arg("--disable-background-timer-throttling")
+        .arg("--disable-renderer-backgrounding")
+        .arg("--disable-backgrounding-occluded-windows")
+        .arg("--disable-sync")
+        .arg("--disable-default-apps")
+        .arg("--disable-translate")
+        .arg("--disable-extensions")
+        .arg("--mute-audio")
+        .arg("--no-first-run")
+        .arg("--no-default-browser-check")
+        .arg("--remote-debugging-port=0")
+        .arg("--remote-debugging-address=127.0.0.1")
+        .arg(format!("--user-data-dir={clean_profile}"))
+        .arg("about:blank")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    #[cfg(windows)]
+    {
+        cmd.creation_flags(0x0800_0000);
+    }
+
+    let mut child = cmd
+        .spawn()
+        .map_err(|e| format!("failed to spawn headless browser: {e}"))?;
+
+    #[cfg(windows)]
+    let win_job: WinJob = {
+        let mut assigned = None;
+        if let Ok(job) = win32job::Job::create() {
+            let mut info = win32job::ExtendedLimitInfo::new();
+            info.limit_kill_on_job_close();
+            if job.set_extended_limit_info(&info).is_ok()
+                && let Some(raw_h) = child.raw_handle()
+            {
+                let _ = job.assign_process(raw_h as isize);
+                assigned = Some(job);
+            }
+        }
+        assigned
+    };
+    #[cfg(not(windows))]
+    let win_job: WinJob = ();
+
+    let deadline = Instant::now() + Duration::from_secs(15);
+    loop {
+        if let Ok(Some(st)) = child.try_wait() {
+            return Err(format!("headless browser exited early ({st})"));
+        }
+        if let Ok(raw) = std::fs::read_to_string(&port_file)
+            && let Ok((port, _)) = parse_devtools_active_port(&raw)
+        {
+            return Ok((child, port, win_job));
+        }
+        if Instant::now() >= deadline {
+            let _ = child.kill().await;
+            return Err("timed out waiting for DevToolsActivePort".to_owned());
+        }
+        tokio::time::sleep(Duration::from_millis(120)).await;
+    }
+}
+
+async fn resolve_page_ws(port: u16) -> Result<(String, String), String> {
+    let client = reqwest::Client::builder()
+        .no_proxy()
+        .timeout(Duration::from_secs(5))
+        .build()
+        .map_err(|e| e.to_string())?;
+    let mut clean_ua = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/136.0.0.0 Safari/537.36".to_owned();
+    if let Ok(resp) = client.get(format!("http://127.0.0.1:{port}/json/version")).send().await
+        && let Ok(v) = resp.json::<Value>().await
+        && let Some(ua) = v.get("User-Agent").and_then(Value::as_str)
+    {
+        clean_ua = ua.replace("HeadlessChrome/", "Chrome/");
+    }
+    for _ in 0..20 {
+        if let Ok(resp) = client.get(format!("http://127.0.0.1:{port}/json/list")).send().await
+            && let Ok(Value::Array(pages)) = resp.json::<Value>().await
+        {
+            for p in pages {
+                if p.get("type").and_then(Value::as_str) == Some("page")
+                    && let Some(ws) = p.get("webSocketDebuggerUrl").and_then(Value::as_str)
+                {
+                    return Ok((ws.to_owned(), clean_ua));
+                }
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(150)).await;
+    }
+    Err("no page target in CDP /json/list".to_owned())
+}
+
+async fn spawn_provider_ws_worker(
+    page_ws: String,
+    clean_ua: String,
+    provider: WebProviderKind,
+) -> Result<(mpsc::Sender<ProviderPageCmd>, Arc<AtomicBool>), String> {
+    let (ws_stream, _) = connect_async(&page_ws)
+        .await
+        .map_err(|e| format!("CDP ws connect failed: {e}"))?;
+    let (mut ws_sink, mut ws_rx) = ws_stream.split();
+    let (cmd_tx, mut cmd_rx) = mpsc::channel::<ProviderPageCmd>(64);
+    let alive = Arc::new(AtomicBool::new(true));
+    let alive_flag = Arc::clone(&alive);
+
+    let next_id = AtomicU64::new(1);
+    let mut send_cdp = async |method: &str, params: Value| -> Result<u64, String> {
+        let id = next_id.fetch_add(1, Ordering::Relaxed);
+        let msg = json!({ "id": id, "method": method, "params": params }).to_string();
+        ws_sink.send(Message::Text(msg.into())).await.map_err(|e| e.to_string())?;
+        Ok(id)
+    };
+
+    let _ = send_cdp("Page.enable", json!({})).await?;
+    let _ = send_cdp("Runtime.enable", json!({})).await?;
+    let _ = send_cdp("Emulation.setUserAgentOverride", json!({ "userAgent": clean_ua })).await?;
+    let _ = send_cdp("Runtime.addBinding", json!({ "name": PROVIDER_BINDING })).await?;
+    let _ = send_cdp("Page.navigate", json!({ "url": provider.warm_url() })).await?;
+
+    // Wait briefly for page DOM & scripts to settle, then inject runtime bootstrap
+    tokio::time::sleep(Duration::from_secs(4)).await;
+    let bootstrap_js = match provider {
+        WebProviderKind::OpenAi => OPENAI_DIRECT_WIRE_JS,
+        WebProviderKind::Muse => MUSE_WARM_JS,
+        WebProviderKind::Gemini => "",
+    };
+    let _ = send_cdp(
+        "Runtime.evaluate",
+        json!({ "expression": bootstrap_js, "awaitPromise": false, "returnByValue": false }),
+    )
+    .await?;
+
+    let id_counter = AtomicU64::new(100);
+    tokio::spawn(async move {
+        let mut pending_evals: HashMap<u64, oneshot::Sender<Result<Value, String>>> = HashMap::new();
+        let mut job_streams: HashMap<String, mpsc::Sender<Value>> = HashMap::new();
+
+        loop {
+            tokio::select! {
+                maybe_cmd = cmd_rx.recv() => {
+                    let Some(cmd) = maybe_cmd else { break; };
+                    match cmd {
+                        ProviderPageCmd::EvalJson { expression, reply } => {
+                            let id = id_counter.fetch_add(1, Ordering::Relaxed);
+                            pending_evals.insert(id, reply);
+                            let msg = json!({
+                                "id": id,
+                                "method": "Runtime.evaluate",
+                                "params": { "expression": expression, "awaitPromise": true, "returnByValue": true }
+                            }).to_string();
+                            if ws_sink.send(Message::Text(msg.into())).await.is_err() {
+                                break;
+                            }
+                        }
+                        ProviderPageCmd::DispatchJob { job_id, expression, tx } => {
+                            job_streams.insert(job_id, tx);
+                            let id = id_counter.fetch_add(1, Ordering::Relaxed);
+                            let msg = json!({
+                                "id": id,
+                                "method": "Runtime.evaluate",
+                                "params": { "expression": expression, "awaitPromise": false, "returnByValue": false }
+                            }).to_string();
+                            if ws_sink.send(Message::Text(msg.into())).await.is_err() {
+                                break;
+                            }
+                        }
+                        ProviderPageCmd::AbortJob { expression } => {
+                            let id = id_counter.fetch_add(1, Ordering::Relaxed);
+                            let msg = json!({
+                                "id": id,
+                                "method": "Runtime.evaluate",
+                                "params": { "expression": expression, "awaitPromise": false, "returnByValue": false }
+                            }).to_string();
+                            let _ = ws_sink.send(Message::Text(msg.into())).await;
+                        }
+                        ProviderPageCmd::Shutdown => break,
+                    }
+                }
+                maybe_ws = ws_rx.next() => {
+                    let Some(Ok(frame)) = maybe_ws else { break; };
+                    if let Message::Text(txt) = frame
+                        && let Ok(val) = serde_json::from_str::<Value>(&txt)
+                    {
+                        if let Some(id) = val.get("id").and_then(Value::as_u64)
+                            && let Some(reply) = pending_evals.remove(&id)
+                        {
+                            if let Some(err) = val.get("error") {
+                                let _ = reply.send(Err(err.to_string()));
+                            } else if let Some(exc) = val.pointer("/result/exceptionDetails") {
+                                let _ = reply.send(Err(exc.to_string()));
+                            } else {
+                                let v = val.pointer("/result/result/value").cloned().unwrap_or(Value::Null);
+                                let _ = reply.send(Ok(v));
+                            }
+                        } else if val.get("method").and_then(Value::as_str) == Some("Runtime.bindingCalled")
+                            && val.pointer("/params/name").and_then(Value::as_str) == Some(PROVIDER_BINDING)
+                            && let Some(payload) = val.pointer("/params/payload").and_then(Value::as_str)
+                            && let Ok(ev) = serde_json::from_str::<Value>(payload)
+                            && let Some(jid) = ev.get("job_id").and_then(Value::as_str)
+                        {
+                            let done_or_err = matches!(ev.get("t").and_then(Value::as_str), Some("done" | "err"));
+                            if let Some(tx) = job_streams.get(jid) {
+                                let _ = tx.try_send(ev.clone());
+                            }
+                            if done_or_err {
+                                job_streams.remove(jid);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        alive_flag.store(false, Ordering::Relaxed);
+    });
+
+    Ok((cmd_tx, alive))
+}

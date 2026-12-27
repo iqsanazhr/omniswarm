@@ -4177,6 +4177,116 @@
   </div>
 </div>
 
+<!-- MODAL PILIH PROVIDER SEBELUM LOGIN -->
+<style>
+  .prov-modal-card {
+    max-width: 520px;
+    width: calc(100vw - 32px);
+    transform: scale(1);
+    opacity: 1;
+    transition: transform 180ms cubic-bezier(0.23, 1, 0.32, 1), opacity 180ms cubic-bezier(0.23, 1, 0.32, 1);
+  }
+  #providerLoginModal.hidden .prov-modal-card {
+    transform: scale(0.95);
+    opacity: 0;
+  }
+  .prov-grid {
+    display: grid;
+    grid-template-columns: 1fr;
+    gap: 8px;
+    margin-bottom: 12px;
+  }
+  .prov-option {
+    display: flex;
+    align-items: center;
+    gap: 12px;
+    width: 100%;
+    text-align: left;
+    padding: 11px 13px;
+    border-radius: 10px;
+    border: 1px solid var(--hairline);
+    background: var(--bg-soft, rgba(255,255,255,0.03));
+    color: inherit;
+    cursor: pointer;
+    transition: border-color 140ms cubic-bezier(0.23, 1, 0.32, 1), background-color 140ms cubic-bezier(0.23, 1, 0.32, 1), transform 120ms cubic-bezier(0.23, 1, 0.32, 1);
+  }
+  .prov-option:active { transform: scale(0.985); }
+  .prov-option.is-selected {
+    border-color: var(--accent);
+    background: color-mix(in srgb, var(--accent) 12%, transparent);
+  }
+  .prov-icon {
+    width: 34px;
+    height: 34px;
+    border-radius: 9px;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    font-weight: 700;
+    font-size: 13px;
+    color: #fff;
+    flex-shrink: 0;
+  }
+  .prov-badge {
+    display: inline-block;
+    padding: 1px 6px;
+    border-radius: 999px;
+    font-size: 10px;
+    font-weight: 600;
+    letter-spacing: 0.03em;
+    text-transform: uppercase;
+    color: #fff;
+  }
+  @media (hover: hover) and (pointer: fine) {
+    .prov-option:hover { border-color: color-mix(in srgb, var(--accent) 60%, var(--hairline)); }
+  }
+  @media (prefers-reduced-motion: reduce) {
+    .prov-modal-card, .prov-option { transition: none; }
+  }
+</style>
+<div class="modal-backdrop hidden" id="providerLoginModal" role="dialog" aria-modal="true" aria-label="Pilih Provider Akun">
+  <div class="modal-card prov-modal-card">
+    <div class="modal-head">
+      <strong>Pilih Provider Akun</strong>
+      <button type="button" class="pill-btn" id="providerLoginCloseBtn">Tutup</button>
+    </div>
+    <div class="modal-body" style="padding:14px 16px;">
+      <p class="muted" style="font-size:12px;margin:0 0 12px 0;">Pilih layanan web AI yang ingin dihubungkan melalui Native Browser Engine (tanpa ekstensi):</p>
+      <div class="prov-grid" id="providerPickerList">
+        <button type="button" class="prov-option is-selected" data-prov="gemini">
+          <span class="prov-icon" style="background:#2563EB;">G</span>
+          <span style="min-width:0;flex:1;">
+            <span style="display:block;font-weight:600;font-size:13px;">Gemini (Google)</span>
+            <span class="muted" style="display:block;font-size:11.5px;">gemini.google.com · OXYGEN WebChannel, Task Mode &amp; MCP</span>
+          </span>
+        </button>
+        <button type="button" class="prov-option" data-prov="openai">
+          <span class="prov-icon" style="background:#10A37F;">O</span>
+          <span style="min-width:0;flex:1;">
+            <span style="display:block;font-weight:600;font-size:13px;">OpenAI (ChatGPT)</span>
+            <span class="muted" style="display:block;font-size:11.5px;">chatgpt.com · Pure Direct-Wire Sentinel, GPT-6 &amp; GPT-5.6</span>
+          </span>
+        </button>
+        <button type="button" class="prov-option" data-prov="muse">
+          <span class="prov-icon" style="background:#7C3AED;">M</span>
+          <span style="min-width:0;flex:1;">
+            <span style="display:block;font-weight:600;font-size:13px;">Muse.ai (Meta Hatch)</span>
+            <span class="muted" style="display:block;font-size:11.5px;">muse.ai · Warm CDP Side-Chat, muse-1.3-spark (Atlas)</span>
+          </span>
+        </button>
+      </div>
+      <div style="margin-bottom:14px;">
+        <label style="display:block;font-size:11.5px;margin-bottom:4px;" class="muted">Label Akun (opsional)</label>
+        <input type="text" class="field-input" id="providerLoginLabelInput" placeholder="Contoh: OpenAI Personal / Muse Utama" style="width:100%;" />
+      </div>
+      <div style="display:flex;justify-content:flex-end;gap:8px;">
+        <button type="button" class="pill-btn" id="providerLoginCancelBtn">Batal</button>
+        <button type="button" class="pill-btn primary" id="providerLoginConfirmBtn">Lanjut Login Browser</button>
+      </div>
+    </div>
+  </div>
+</div>
+
 <script>
 (() => {
   const $ = (id) => document.getElementById(id);
@@ -6122,17 +6232,21 @@
       const rq = ua.realtime_quota || a.realtime_quota || null;
       const p5 = rq && typeof rq.five_hourly_pct === 'number' ? rq.five_hourly_pct : null;
       const pw = rq && typeof rq.weekly_pct === 'number' ? rq.weekly_pct : null;
-      const initials = String(a.label || a.id || 'G').trim().charAt(0).toUpperCase();
+      const prov = String(a.provider || 'gemini').toLowerCase();
+      const provColor = prov === 'openai' ? '#10A37F' : (prov === 'muse' ? '#7C3AED' : '#2563EB');
+      const provLabel = prov === 'openai' ? 'OPENAI' : (prov === 'muse' ? 'MUSE' : 'GEMINI');
+      const initials = String(a.label || a.id || provLabel).trim().charAt(0).toUpperCase();
       const stCls = a.status === 'active' ? 'ok' : (a.status === 'auth_error' ? 'err' : 'warn');
       const aid = esc(a.id);
       return `
         <div class="sm-card-group" style="padding:12px 15px;margin-bottom:0;display:flex;flex-direction:column;gap:10px;">
           <div style="display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap;">
             <div style="display:flex;align-items:center;gap:10px;min-width:0;">
-              <div class="sm-avatar" style="background:${a.tier === 'pro' ? 'var(--accent)' : '#1f8a70'};">${esc(initials)}</div>
+              <div class="sm-avatar" style="background:${provColor};">${esc(initials)}</div>
               <div style="min-width:0;">
                 <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;">
                   <span style="font-weight:600;font-size:13px;">${esc(a.label || a.id)}</span>
+                  <span class="prov-badge" style="background:${provColor};">${provLabel}</span>
                   <span class="sys-badge accent" style="text-transform:uppercase;">${esc(a.tier || 'free')}</span>
                   <span class="sys-badge ${stCls}">${esc(a.status || 'active')}</span>
                 </div>
@@ -6205,29 +6319,73 @@
     await loadAccounts(true);
     showToast('Akun & kuota disegarkan');
   };
-  if ($('nativeLoginAccountBtn')) {
-    $('nativeLoginAccountBtn').onclick = async () => {
-      const btn = $('nativeLoginAccountBtn');
-      const existingCount = $('accountsViewList').querySelectorAll('.sm-card-group').length;
+  let selectedLoginProvider = 'gemini';
+  function openProviderLoginModal() {
+    const modal = $('providerLoginModal');
+    if (!modal) return;
+    if ($('providerLoginLabelInput')) $('providerLoginLabelInput').value = '';
+    modal.classList.remove('hidden');
+  }
+  function closeProviderLoginModal() {
+    if ($('providerLoginModal')) $('providerLoginModal').classList.add('hidden');
+  }
+  if ($('providerPickerList')) {
+    $('providerPickerList').querySelectorAll('.prov-option').forEach((btn) => {
+      btn.onclick = () => {
+        selectedLoginProvider = btn.dataset.prov || 'gemini';
+        $('providerPickerList').querySelectorAll('.prov-option').forEach((b) => {
+          b.classList.toggle('is-selected', b === btn);
+        });
+      };
+    });
+  }
+  if ($('providerLoginCloseBtn')) $('providerLoginCloseBtn').onclick = closeProviderLoginModal;
+  if ($('providerLoginCancelBtn')) $('providerLoginCancelBtn').onclick = closeProviderLoginModal;
+  if ($('providerLoginModal')) {
+    $('providerLoginModal').addEventListener('click', (e) => {
+      if (e.target === $('providerLoginModal')) closeProviderLoginModal();
+    });
+  }
+  if ($('providerLoginConfirmBtn')) {
+    $('providerLoginConfirmBtn').onclick = async () => {
+      const btn = $('providerLoginConfirmBtn');
+      const label = ($('providerLoginLabelInput')?.value || '').trim();
+      const prov = selectedLoginProvider || 'gemini';
+      const provTitle = prov === 'openai' ? 'OpenAI (ChatGPT)' : (prov === 'muse' ? 'Muse.ai' : 'Gemini');
+      const existingCount = $('accountsViewList') ? $('accountsViewList').querySelectorAll('.sm-card-group').length : 0;
       btn.disabled = true;
-      btn.textContent = 'Menunggu Login...';
+      btn.textContent = `Membuka Browser (${provTitle})...`;
       try {
+        const payload = {
+          provider: prov,
+          ...(existingCount > 0 || prov !== 'gemini' ? { new_account: true } : {}),
+          ...(label ? { label } : {}),
+        };
         const res = await api('/api/omni/native-login', {
           method: 'POST',
           headers: {'Content-Type': 'application/json'},
-          body: JSON.stringify(existingCount > 0 ? { new_account: true } : {}),
+          body: JSON.stringify(payload),
         });
         if (res.ok && res.data && res.data.ok) {
-          showToast('Akun Google berhasil ditambahkan');
-          await loadAccounts(true);
+          closeProviderLoginModal();
+          showToast(`Akun ${provTitle} berhasil ditambahkan`);
+          await Promise.all([
+            loadAccounts(true),
+            typeof loadSettingsQuota === 'function' ? loadSettingsQuota(true) : Promise.resolve(),
+            typeof loadSystemPanel === 'function' ? loadSystemPanel(true) : Promise.resolve(),
+          ]);
         } else {
-          showToast((res.data && res.data.error) || 'Login dibatalkan atau gagal.', true);
+          showToast((res.data && res.data.error) || `Login ${provTitle} dibatalkan atau gagal.`, true);
         }
       } finally {
         btn.disabled = false;
-        btn.textContent = '+ Tambah Akun';
+        btn.textContent = 'Lanjut Login Browser';
       }
     };
+  }
+
+  if ($('nativeLoginAccountBtn')) {
+    $('nativeLoginAccountBtn').onclick = () => openProviderLoginModal();
   }
   if ($('nativeSyncAccountBtn')) {
     $('nativeSyncAccountBtn').onclick = async () => {
@@ -6809,25 +6967,7 @@
     };
   }
   if ($('cfgAddAccountBtn')) {
-    $('cfgAddAccountBtn').onclick = async () => {
-      const btn = $('cfgAddAccountBtn');
-      btn.disabled = true;
-      btn.textContent = 'Membuka Chrome...';
-      try {
-        const res = await api('/api/omni/native-login', {
-          method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify({ new_account: true }),
-        });
-        if (res.ok && res.data && res.data.ok) {
-          showToast('Akun Google berhasil ditambahkan');
-          await Promise.all([loadSettingsQuota(true), loadAccounts()]);
-        } else {
-          showToast((res.data && res.data.error) || 'Login dibatalkan atau gagal', true);
-        }
-      } finally {
-        btn.disabled = false;
-        btn.textContent = '+ Add Account';
-      }
-    };
+    $('cfgAddAccountBtn').onclick = () => openProviderLoginModal();
   }
   if ($('cfgRulesContent')) {
     $('cfgRulesContent').oninput = () => {
@@ -7483,12 +7623,16 @@
         const p5 = rq && typeof rq.five_hourly_pct === 'number' ? rq.five_hourly_pct : null;
         const pw = rq && typeof rq.weekly_pct === 'number' ? rq.weekly_pct : null;
         const aid = esc(a.account_id);
+        const prov = String(a.provider || 'gemini').toLowerCase();
+        const provColor = prov === 'openai' ? '#10A37F' : (prov === 'muse' ? '#7C3AED' : '#2563EB');
+        const provLabel = prov === 'openai' ? 'OPENAI' : (prov === 'muse' ? 'MUSE' : 'GEMINI');
         return `
           <div class="card" style="display:flex;flex-direction:column;gap:8px;">
             <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;">
               <div>
                 <div style="font-weight:600;font-size:12.5px;">
                   ${esc(a.label || a.account_id)}
+                  <span class="prov-badge" style="margin-left:5px;background:${provColor};">${provLabel}</span>
                   <span class="sys-badge accent" style="margin-left:5px;text-transform:uppercase;">${esc(a.tier || 'free')}</span>
                   <span class="sys-badge ${a.status === 'active' ? 'ok' : (a.status === 'auth_error' ? 'err' : 'warn')}" style="margin-left:3px;">${esc(a.status || 'active')}</span>
                 </div>
@@ -8037,17 +8181,7 @@
     };
   }
   if ($('sysAddAccBtn')) {
-    $('sysAddAccBtn').onclick = async () => {
-      $('sysAddAccBtn').disabled = true; $('sysAddAccBtn').textContent = 'Membuka Chrome...';
-      try {
-        const r = await api('/api/omni/native-login', { method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify({ new_account: true }) });
-        showToast(r.ok && r.data && r.data.ok ? 'Akun Google berhasil ditambahkan' : ((r.data && r.data.error) || 'Login dibatalkan'), !(r.ok && r.data && r.data.ok));
-      } finally {
-        $('sysAddAccBtn').disabled = false; $('sysAddAccBtn').textContent = '+ Tambah Akun';
-        loadSystemPanel(true);
-        loadAccounts();
-      }
-    };
+    $('sysAddAccBtn').onclick = () => openProviderLoginModal();
   }
   document.querySelectorAll('[data-copy-txt]').forEach((b) => {
     b.onclick = async () => {
@@ -8061,6 +8195,7 @@
       if ($('cmdPaletteBackdrop') && !$('cmdPaletteBackdrop').classList.contains('hidden')) closeCmdPalette();
       else openCmdPalette();
     } else if (e.key === 'Escape') {
+      if ($('providerLoginModal') && !$('providerLoginModal').classList.contains('hidden')) closeProviderLoginModal();
       if ($('systemModalBackdrop') && !$('systemModalBackdrop').classList.contains('hidden')) closeSystemModal();
       if ($('settingsModalBackdrop') && !$('settingsModalBackdrop').classList.contains('hidden')) closeSettingsModal();
       if ($('cmdPaletteBackdrop') && !$('cmdPaletteBackdrop').classList.contains('hidden')) closeCmdPalette();

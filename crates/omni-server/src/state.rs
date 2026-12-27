@@ -58,6 +58,7 @@ pub struct AppState {
     pub cdp_renewer: Arc<CdpRenewalManager>,
     pub extension_relay: Arc<ExtensionRelayHub>,
     pub native_engine: Arc<NativeBrowserEngine>,
+    pub web_provider_engine: Arc<omni_gemini::WebProviderEngine>,
     pub session_cursors: RwLock<HashMap<String, SessionCursorEntry>>,
     pub tunnel: Arc<TunnelManager>,
 }
@@ -168,6 +169,10 @@ impl AppState {
         web_client.set_extension_relay(Arc::clone(&extension_relay));
         let native_engine = Arc::new(NativeBrowserEngine::new(base_dir.join("cdp-profiles")));
         web_client.set_native_engine(Arc::clone(&native_engine));
+        let web_provider_engine = Arc::new(omni_gemini::WebProviderEngine::new(
+            base_dir.join("cdp-profiles"),
+        ));
+        web_client.set_web_provider_engine(Arc::clone(&web_provider_engine));
         let db_cookie_hook = Arc::clone(&db);
         let sse_cookie_hook = sse_tx.clone();
         web_client.set_cookie_persist_hook(Arc::new(move |account_id, cookie_str| {
@@ -209,6 +214,7 @@ impl AppState {
             cdp_renewer,
             extension_relay,
             native_engine,
+            web_provider_engine,
             session_cursors: RwLock::new(HashMap::new()),
             tunnel,
         }))
@@ -312,11 +318,44 @@ impl AppState {
         &self,
         account_id: &str,
     ) -> Result<(AccountCatalog, Option<String>), String> {
-        let prev_status = self
-            .account_pool
-            .get_by_id(account_id)
-            .map(|a| a.status)
+        let acc_snapshot = self.account_pool.get_by_id(account_id);
+        let prev_status = acc_snapshot
+            .as_ref()
+            .map(|a| a.status.clone())
             .unwrap_or_default();
+        let acc_provider = acc_snapshot
+            .as_ref()
+            .map(|a| a.provider.clone())
+            .unwrap_or_else(|| "gemini".to_owned());
+
+        if acc_provider == "openai" || acc_provider == "muse" {
+            let kind = omni_gemini::WebProviderKind::from_str_lossy(&acc_provider);
+            let sync_res = self
+                .web_provider_engine
+                .sync_profile(account_id, kind)
+                .await?;
+            let cat = sync_res.catalog;
+            if let Ok(g) = self.db.lock() {
+                persist_account_sync_result(&g, account_id, &cat, None);
+            }
+            if cat.authenticated {
+                self.model_catalog.update_for_account(account_id, cat.clone());
+            } else {
+                self.model_catalog.remove_account(account_id);
+            }
+            let agg = self.model_catalog.snapshot();
+            self.persist_catalog(&agg);
+            let _ = self.sse_tx.send(json!({
+                "type": "models_synced",
+                "account_id": account_id,
+                "provider": acc_provider,
+                "tier": cat.tier,
+                "count": cat.available_models.len(),
+                "source": cat.source,
+            }));
+            return Ok((cat, None));
+        }
+
         let (cat, warn) = self
             .web_client
             .sync_account_catalog_for(account_id)

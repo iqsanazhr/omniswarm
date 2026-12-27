@@ -152,6 +152,8 @@ pub(super) struct NativeLoginBody {
     #[serde(default)]
     pub account_id: Option<String>,
     #[serde(default)]
+    pub provider: Option<String>,
+    #[serde(default)]
     pub auth_user: Option<String>,
     #[serde(default)]
     pub label: Option<String>,
@@ -223,6 +225,103 @@ pub(super) async fn api_native_engine_login(
         return r;
     }
     let req = body.map(|b| b.0).unwrap_or_default();
+    let provider_kind = omni_gemini::WebProviderKind::from_str_lossy(
+        req.provider.as_deref().unwrap_or("gemini"),
+    );
+
+    if provider_kind != omni_gemini::WebProviderKind::Gemini {
+        let prefix = provider_kind.as_str();
+        let profile_id = req
+            .profile_id
+            .as_deref()
+            .or(req.account_id.as_deref())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+            .unwrap_or_else(|| {
+                format!(
+                    "{prefix}-{}",
+                    &uuid::Uuid::new_v4().simple().to_string()[..10]
+                )
+            });
+        let timeout = Duration::from_secs(req.timeout_secs.unwrap_or(300).clamp(30, 900));
+        let sync_res = match state
+            .web_provider_engine
+            .interactive_login_and_sync(&profile_id, provider_kind, timeout)
+            .await
+        {
+            Ok(r) => r,
+            Err(e) => {
+                return (
+                    StatusCode::BAD_GATEWAY,
+                    Json(json!({ "ok": false, "error": e })),
+                )
+                    .into_response();
+            }
+        };
+
+        let mut acc = AccountSession::from_cookie_str("", None);
+        acc.id = profile_id.clone();
+        acc.provider = prefix.to_owned();
+        acc.cookie_hash = format!("{prefix}:{profile_id}");
+        acc.tier = sync_res.tier.clone();
+        acc.status = if sync_res.authenticated {
+            "active".to_owned()
+        } else {
+            "auth_error".to_owned()
+        };
+        acc.label = req
+            .label
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+            .or_else(|| sync_res.label_hint.clone())
+            .unwrap_or_else(|| match provider_kind {
+                omni_gemini::WebProviderKind::OpenAi => format!("OpenAI ChatGPT ({})", sync_res.tier),
+                omni_gemini::WebProviderKind::Muse => "Muse.ai (Atlas)".to_owned(),
+                omni_gemini::WebProviderKind::Gemini => "Gemini".to_owned(),
+            });
+        acc.priority = 10;
+
+        let cat_json = serde_json::to_string(&sync_res.catalog).ok();
+        let saved_id = if let Ok(db_g) = state.db.lock() {
+            insert_or_update_account(&db_g, &acc, cat_json.as_deref())
+                .ok()
+                .map(|s| {
+                    persist_account_sync_result(&db_g, &s.id, &sync_res.catalog, None);
+                    s.id
+                })
+        } else {
+            None
+        };
+        state.reload_accounts_from_db();
+        if let Some(ref aid) = saved_id {
+            state
+                .model_catalog
+                .update_for_account(aid, sync_res.catalog.clone());
+            let agg = state.model_catalog.snapshot();
+            state.persist_catalog(&agg);
+        }
+        let _ = state.sse_tx.send(json!({
+            "type": "native_login_completed",
+            "provider": prefix,
+            "profile_id": profile_id,
+            "account_id": saved_id,
+            "authenticated": sync_res.authenticated,
+        }));
+        return Json(json!({
+            "ok": true,
+            "provider": prefix,
+            "profile_id": profile_id,
+            "account_id": saved_id,
+            "authenticated": sync_res.authenticated,
+            "tier": sync_res.tier,
+            "models_count": sync_res.catalog.available_models.len(),
+        }))
+        .into_response();
+    }
+
     let explicit_profile = req
         .profile_id
         .as_deref()

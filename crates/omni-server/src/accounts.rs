@@ -18,6 +18,7 @@ use crate::auth::unix_now;
 #[derive(Debug, Clone, Serialize)]
 pub struct AccountPublicView {
     pub id: String,
+    pub provider: String,
     pub label: String,
     pub initials: String,
     pub auth_user: Option<String>,
@@ -60,6 +61,7 @@ pub struct AccountPatch {
 #[derive(Debug, Clone, Serialize)]
 pub struct UsageAccountSummary {
     pub account_id: String,
+    pub provider: String,
     pub label: String,
     pub initials: String,
     pub tier: String,
@@ -136,7 +138,7 @@ pub fn load_accounts_from_db(
                     xsrf_token, gemini_bl, cookie_hash, tier, status, enabled, priority,
                     max_concurrency, soft_limit_hourly, soft_limit_daily, auto_switch_soft,
                     consecutive_429, cooldown_until, last_synced_at, last_health_check_at,
-                    last_error, catalog_json
+                    last_error, catalog_json, COALESCE(provider, 'gemini')
              FROM accounts
              ORDER BY priority ASC, created_at ASC",
         )
@@ -173,6 +175,7 @@ pub fn load_accounts_from_db(
             let last_health_check_at: Option<i64> = r.get(21)?;
             let last_error: Option<String> = r.get(22)?;
             let catalog_json: Option<String> = r.get(23)?;
+            let provider: String = r.get::<_, String>(24).unwrap_or_else(|_| "gemini".to_owned());
 
             let cooldown_until = cooldown_until_epoch.and_then(|ep| {
                 if ep > now_epoch {
@@ -187,6 +190,7 @@ pub fn load_accounts_from_db(
 
             let session = AccountSession {
                 id: id.clone(),
+                provider,
                 label,
                 cookie_str,
                 cookie_hash,
@@ -522,6 +526,12 @@ pub fn insert_or_update_account(
         .map(|c| c > 0)
         .unwrap_or(false);
 
+    let provider_norm = if acc.provider.trim().is_empty() {
+        "gemini"
+    } else {
+        acc.provider.trim()
+    };
+
     if exists_by_id {
         db.conn()
             .execute(
@@ -547,7 +557,8 @@ pub fn insert_or_update_account(
                      cooldown_until = NULL,
                      last_error = ?19,
                      catalog_json = COALESCE(?20, catalog_json),
-                     updated_at = ?21
+                     updated_at = ?21,
+                     provider = ?22
                  WHERE id = ?1",
                 params![
                     &target_id,
@@ -571,6 +582,7 @@ pub fn insert_or_update_account(
                     &acc.last_error,
                     catalog_json,
                     now,
+                    provider_norm,
                 ],
             )
             .map_err(|e| e.to_string())?;
@@ -582,13 +594,13 @@ pub fn insert_or_update_account(
                     xsrf_token, gemini_bl, cookie_hash, tier, status, enabled, priority,
                     max_concurrency, soft_limit_hourly, soft_limit_daily, auto_switch_soft,
                     consecutive_429, cooldown_until, last_synced_at, last_health_check_at,
-                    last_error, catalog_json, created_at, updated_at
+                    last_error, catalog_json, created_at, updated_at, provider
                  ) VALUES (
                     ?1, ?2, ?3, ?4, ?5, ?6, ?7,
                     ?8, ?9, ?10, ?11, ?12, ?13, ?14,
                     ?15, ?16, ?17, ?18,
                     ?19, ?20, ?21, ?22,
-                    ?23, ?24, ?25, ?26
+                    ?23, ?24, ?25, ?26, ?27
                  )",
                 params![
                     &target_id,
@@ -617,6 +629,7 @@ pub fn insert_or_update_account(
                     catalog_json,
                     now,
                     now,
+                    provider_norm,
                 ],
             )
             .map_err(|e| e.to_string())?;
@@ -1036,6 +1049,7 @@ pub fn build_account_public_views(
         out.push(AccountPublicView {
             initials: compute_initials(&acc.label),
             id: acc.id.clone(),
+            provider: acc.provider.clone(),
             label: acc.label.clone(),
             auth_user: acc.auth_user.clone(),
             cookie_fingerprint: fp,
@@ -1174,6 +1188,7 @@ pub fn build_usage_report(
         };
         accounts.push(UsageAccountSummary {
             account_id: acc.id.clone(),
+            provider: acc.provider.clone(),
             label: acc.label.clone(),
             initials: compute_initials(&acc.label),
             tier: acc.tier.clone(),

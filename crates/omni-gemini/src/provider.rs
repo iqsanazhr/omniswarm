@@ -33,6 +33,7 @@ use crate::protocol::{
     ConversationCursor, GeminiError, WrbStreamParser, build_stream_generate_body,
     build_stream_generate_url, build_task_generate_body, build_task_generate_url,
 };
+use crate::web_providers::{MuseWireRequest, OpenAiWireRequest, WebProviderEngine};
 
 const STREAM_STALL_TIMEOUT: Duration = Duration::from_secs(35);
 
@@ -253,6 +254,7 @@ pub struct GeminiWebClient {
     pub cookie_persist_hook: RwLock<Option<CookiePersistHook>>,
     pub extension_relay: RwLock<Option<Arc<ExtensionRelayHub>>>,
     pub native_engine: RwLock<Option<Arc<NativeBrowserEngine>>>,
+    pub web_provider_engine: RwLock<Option<Arc<WebProviderEngine>>>,
     pub default_model: String,
     pub default_bl: String,
     pub default_xsrf: Option<String>,
@@ -310,6 +312,7 @@ impl GeminiWebClient {
             cookie_persist_hook: RwLock::new(None),
             extension_relay: RwLock::new(None),
             native_engine: RwLock::new(None),
+            web_provider_engine: RwLock::new(None),
             default_model,
             default_bl,
             default_xsrf,
@@ -375,6 +378,28 @@ impl GeminiWebClient {
         }
     }
 
+    pub fn set_web_provider_engine(&self, engine: Arc<WebProviderEngine>) {
+        if let Ok(mut g) = self.web_provider_engine.write() {
+            *g = Some(engine);
+        }
+    }
+
+    fn detect_non_gemini_provider(&self, model: &str) -> Option<&'static str> {
+        let low = model.trim().to_ascii_lowercase();
+        if low.starts_with("muse-") || low == "muse" || low == "atlas" {
+            return Some("muse");
+        }
+        if low.starts_with("gpt-")
+            || low.starts_with("chatgpt-")
+            || low.starts_with("o3")
+            || low.starts_with("o4")
+            || low == "openai-auto"
+        {
+            return Some("openai");
+        }
+        None
+    }
+
     pub fn extension_relay_connected(&self) -> bool {
         self.extension_relay
             .read()
@@ -400,6 +425,12 @@ impl GeminiWebClient {
             && !req_id.trim().is_empty()
         {
             return Some(req_id.trim().to_owned());
+        }
+        if let Some(prov) = self.detect_non_gemini_provider(model) {
+            return self
+                .pool
+                .acquire_for_provider(prov, None)
+                .map(|lease| lease.session.id.clone());
         }
         let cat_snapshot = self.catalog.snapshot();
         let resolved = resolve_model_with_catalog(model, &self.default_model, Some(&cat_snapshot))
@@ -642,6 +673,73 @@ impl GeminiWebClient {
         &self,
         req: GenerationRequest,
     ) -> Result<mpsc::Receiver<Result<StreamEvent, GeminiError>>, GeminiError> {
+        if let Some(prov) = self.detect_non_gemini_provider(&req.model) {
+            let engine = self
+                .web_provider_engine
+                .read()
+                .ok()
+                .and_then(|g| g.clone())
+                .ok_or_else(|| GeminiError::Transport(format!("{prov} web provider engine tidak aktif")))?;
+            let lease = self
+                .pool
+                .acquire_for_provider(prov, req.account_id.as_deref())
+                .ok_or_else(|| GeminiError::Http {
+                    status: 401,
+                    body: format!(
+                        "Belum ada akun {prov} aktif. Silakan klik '+ Tambah Akun' dan pilih provider {prov}."
+                    ),
+                })?;
+            let profile_id = lease.session.id.clone();
+            let raw_rx = if prov == "openai" {
+                let eff_model = if req.model.eq_ignore_ascii_case("openai-auto") {
+                    "auto".to_owned()
+                } else {
+                    req.model.clone()
+                };
+                engine
+                    .stream_openai(
+                        &profile_id,
+                        OpenAiWireRequest {
+                            model: eff_model,
+                            prompt: req.prompt.clone(),
+                            thinking_effort: None,
+                            conversation_id: req.cursor.as_ref().map(|c| c.conversation_id.clone()),
+                            parent_message_id: req
+                                .cursor
+                                .as_ref()
+                                .map(|c| c.response_id.clone())
+                                .filter(|s| !s.is_empty()),
+                            temporary_chat: req.temporary_chats,
+                        },
+                    )
+                    .await
+                    .map_err(GeminiError::Transport)?
+            } else {
+                engine
+                    .stream_muse(
+                        &profile_id,
+                        MuseWireRequest {
+                            prompt: req.prompt.clone(),
+                            new_side_chat: req.cursor.is_none(),
+                        },
+                    )
+                    .await
+                    .map_err(GeminiError::Transport)?
+            };
+            let (tx, rx) = mpsc::channel(64);
+            tokio::spawn(async move {
+                let _lease = lease;
+                let mut raw_rx = raw_rx;
+                while let Some(item) = raw_rx.recv().await {
+                    let mapped = item.map_err(GeminiError::Transport);
+                    if tx.send(mapped).await.is_err() {
+                        break;
+                    }
+                }
+            });
+            return Ok(rx);
+        }
+
         let cat_snapshot = self.catalog.snapshot();
         let resolved =
             resolve_model_with_catalog(&req.model, &self.default_model, Some(&cat_snapshot))
