@@ -186,13 +186,16 @@ impl Default for WebChannelPolicy {
 
 /// Builds the ordered WebChannel transport attempts `(thinking_level, think_num, feature_mode)`
 /// without silently downgrading explicit High/Medium thinking levels to Low (`STANDARD`).
-pub(crate) fn build_webchannel_attempts(
+/// Opt-in `allow_thinking_stepdown` (`GEMINI_OMNI_ALLOW_THINKING_STEPDOWN=1`) appends a last-resort
+/// `THINKING_LEVEL_STANDARD` attempt only after both OXYGEN and GGRAPH fail at the requested level.
+pub(crate) fn build_webchannel_attempts_with_stepdown(
     task_mode: bool,
     is_mcp_or_confirm: bool,
     initial_wc_thinking: &str,
     think_num: i64,
     ggraph_on_cooldown: bool,
     policy: &WebChannelPolicy,
+    allow_thinking_stepdown: bool,
 ) -> Vec<(String, i64, Option<String>)> {
     if task_mode {
         // Gemini Web Task Mode (`MODE_PICKER_HOST_REMY`) enforces `THINKING_LEVEL_STANDARD` server-side.
@@ -210,17 +213,16 @@ pub(crate) fn build_webchannel_attempts(
         .as_deref()
         .is_some_and(|s| !s.trim().is_empty())
         || policy.disable_builtin_tools;
-    if has_ggraph_only_feature {
-        return vec![
+    let mut attempts = if has_ggraph_only_feature {
+        vec![
             (initial_wc_thinking.to_owned(), think_num, None),
             (
                 initial_wc_thinking.to_owned(),
                 think_num,
                 Some("FEATURE_MODE_REMY".to_owned()),
             ),
-        ];
-    }
-    if policy.oxygen_first_chat || ggraph_on_cooldown {
+        ]
+    } else if policy.oxygen_first_chat || ggraph_on_cooldown {
         vec![
             (
                 initial_wc_thinking.to_owned(),
@@ -238,7 +240,34 @@ pub(crate) fn build_webchannel_attempts(
                 Some("FEATURE_MODE_REMY".to_owned()),
             ),
         ]
+    };
+    if allow_thinking_stepdown && initial_wc_thinking != "THINKING_LEVEL_STANDARD" {
+        attempts.push((
+            "THINKING_LEVEL_STANDARD".to_owned(),
+            1,
+            Some("FEATURE_MODE_REMY".to_owned()),
+        ));
     }
+    attempts
+}
+
+pub(crate) fn build_webchannel_attempts(
+    task_mode: bool,
+    is_mcp_or_confirm: bool,
+    initial_wc_thinking: &str,
+    think_num: i64,
+    ggraph_on_cooldown: bool,
+    policy: &WebChannelPolicy,
+) -> Vec<(String, i64, Option<String>)> {
+    build_webchannel_attempts_with_stepdown(
+        task_mode,
+        is_mcp_or_confirm,
+        initial_wc_thinking,
+        think_num,
+        ggraph_on_cooldown,
+        policy,
+        false,
+    )
 }
 
 pub struct GeminiWebClient {
@@ -1031,13 +1060,17 @@ impl GeminiWebClient {
                             req.mcp_connector_name.is_some() || req.is_confirmation_response;
                         let ggraph_on_cooldown =
                             unix_now_secs() < GGRAPH_NUDGE_COOLDOWN_UNTIL.load(Ordering::Relaxed);
-                        let wc_attempts = build_webchannel_attempts(
+                        let allow_thinking_stepdown = std::env::var("GEMINI_OMNI_ALLOW_THINKING_STEPDOWN")
+                            .map(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "on"))
+                            .unwrap_or(false);
+                        let wc_attempts = build_webchannel_attempts_with_stepdown(
                             active_resolved.task_mode,
                             is_mcp_or_confirm,
                             &initial_wc_thinking,
                             active_resolved.think_mode,
                             ggraph_on_cooldown,
                             &wc_policy,
+                            allow_thinking_stepdown,
                         );
                         let wc_attempts_has_oxygen_fallback = !active_resolved.task_mode
                             && !is_mcp_or_confirm
@@ -3525,5 +3558,27 @@ mod tests {
         assert_eq!(gem_attempts[0].2, None);
         assert_eq!(gem_attempts[1].2.as_deref(), Some("FEATURE_MODE_REMY"));
         assert!(gem_attempts.iter().all(|(lvl, _, _)| lvl == "THINKING_LEVEL_EXTENDED"));
+
+        // 4. Opt-in last-resort step-down appends STANDARD only after OXYGEN & GGRAPH at requested level
+        let stepdown_attempts = build_webchannel_attempts_with_stepdown(
+            false,
+            false,
+            "THINKING_LEVEL_EXTENDED",
+            2,
+            false,
+            &WebChannelPolicy::default(),
+            true,
+        );
+        assert_eq!(stepdown_attempts.len(), 3);
+        assert_eq!(stepdown_attempts[0].0, "THINKING_LEVEL_EXTENDED");
+        assert_eq!(stepdown_attempts[1].0, "THINKING_LEVEL_EXTENDED");
+        assert_eq!(
+            stepdown_attempts[2],
+            (
+                "THINKING_LEVEL_STANDARD".to_owned(),
+                1,
+                Some("FEATURE_MODE_REMY".to_owned())
+            )
+        );
     }
 }

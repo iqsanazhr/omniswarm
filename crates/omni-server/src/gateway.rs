@@ -140,7 +140,14 @@ fn might_start_tool_refusal(s: &str) -> bool {
     if low.is_empty() {
         return true;
     }
-    if low.contains("```") || low.contains("<omni_call_") {
+    if low.contains("```")
+        || low.contains("<omni_call_")
+        || low.contains('`')
+        || low.contains("\n- ")
+        || low.contains("\n1. ")
+        || low.contains(":\\")
+        || low.contains("src/")
+    {
         return false;
     }
     const PREFIXES: &[&str] = &[
@@ -184,14 +191,14 @@ fn compute_tools_hash(tools: Option<&[omni_gemini::ToolDef]>) -> u64 {
     h.finish()
 }
 
-/// Safely prunes oversized old `role: "tool"` outputs (>14,000 chars) older than the last 8 messages
-/// on full stateless turns (turn 1 / model switch / fallback). Preserves 6,000 head + 2,000 tail chars
-/// so multi-file coding sessions retain full source context on Gemini 4's 1M window without truncation.
+/// Safely prunes oversized old `role: "tool"` outputs (>6,000 chars) older than the last 6 messages
+/// on full stateless turns (turn 1 / model switch / fallback). Preserves 3,000 head + 1,500 tail chars
+/// so multi-file coding sessions retain key source context while keeping cold-turn prefill fast.
 fn prune_old_tool_outputs(messages: &[Value]) -> Vec<Value> {
-    const KEEP_RECENT: usize = 8;
-    const MAX_OLD_TOOL_CHARS: usize = 14_000;
-    const HEAD_CHARS: usize = 6_000;
-    const TAIL_CHARS: usize = 2_000;
+    const KEEP_RECENT: usize = 6;
+    const MAX_OLD_TOOL_CHARS: usize = 6_000;
+    const HEAD_CHARS: usize = 3_000;
+    const TAIL_CHARS: usize = 1_500;
 
     let cutoff = messages.len().saturating_sub(KEEP_RECENT);
     messages
@@ -1550,18 +1557,19 @@ async fn chat_completions(
                                 )
                             };
                             if !prose.is_empty() {
+                                const REFUSAL_HOLD_MAX_CHARS: usize = 220;
                                 let should_hold_refusal = tools_present
                                     && emitted_visible_content == 0
                                     && tc_index == 0
                                     && !recovery_attempted
-                                    && refusal_hold_buf.len() < 420;
+                                    && refusal_hold_buf.len() < REFUSAL_HOLD_MAX_CHARS;
                                 if should_hold_refusal {
                                     refusal_hold_buf.push_str(&prose);
                                     if omni_gemini::is_tool_refusal_response(&refusal_hold_buf) {
                                         tool_refusal_abort = true;
                                         break;
                                     }
-                                    if refusal_hold_buf.len() < 420
+                                    if refusal_hold_buf.len() < REFUSAL_HOLD_MAX_CHARS
                                         && might_start_tool_refusal(&refusal_hold_buf)
                                     {
                                         // Keep holding until we confirm whether this is a local-access refusal
@@ -4720,7 +4728,7 @@ mod tests {
         edited[1] = json!({"role": "user", "content": "edited prompt"});
         assert_ne!(h1, compute_messages_prefix_hash(&edited));
 
-        // Generous pruning: preserves medium file reads (<14k) and last 8 messages, trims >14k old tool outputs
+        // Balanced pruning: preserves recent 6 messages intact and trims >6k old tool outputs to ~4.5k
         let huge_old = "x".repeat(20_000);
         let large_msgs = vec![
             json!({"role": "system", "content": "AGY full system prompt"}),
@@ -4739,7 +4747,7 @@ mod tests {
         assert_eq!(pruned[0]["content"], "AGY full system prompt");
         let old_tool = pruned[2]["content"].as_str().unwrap();
         assert!(old_tool.contains("omitted"));
-        assert!(old_tool.len() > 7500 && old_tool.len() < 9000);
+        assert!(old_tool.len() > 4500 && old_tool.len() < 5200);
         let recent_tool = pruned[9]["content"].as_str().unwrap();
         assert_eq!(recent_tool.len(), 3500, "recent tool outputs must stay 100% intact");
 
@@ -4756,6 +4764,7 @@ mod tests {
         assert!(rem.contains("<omni_call_deadbeef>"));
         assert!(rem.contains("tool_29"), "all tools beyond #24 must remain listed");
         assert!(might_start_tool_refusal("Maaf, sebagai model bahasa"));
+        assert!(!might_start_tool_refusal("Maaf, ada typo di `src/main.rs`"));
         assert!(!might_start_tool_refusal("Checking Cargo.toml now."));
     }
 
