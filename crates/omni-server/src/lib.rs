@@ -1533,7 +1533,10 @@ fn run_serve(args: ServeArgs) -> i32 {
                     let sessions = st_warm.account_pool.list_sessions();
                     let mut warmed_keys = std::collections::HashSet::<(String, String)>::new();
                     let mut targets: Vec<(String, Option<String>)> = Vec::new();
-                    for acc in sessions.iter().filter(|a| a.enabled && a.status != "disabled") {
+                    for acc in sessions
+                        .iter()
+                        .filter(|a| a.provider == "gemini" && a.enabled && a.status != "disabled")
+                    {
                         if let Some(pid) = st_warm
                             .native_engine
                             .resolve_profile_for_account(Some(&acc.id))
@@ -1562,37 +1565,62 @@ fn run_serve(args: ServeArgs) -> i32 {
                     for h in handles {
                         let _ = h.await;
                     }
-                    // Immediately populate live 5-hour & weekly usage quotas via warm same-origin
-                    // Chromium pages (zero 401 DBSC risk), then refresh periodically every 60s.
+                    // Immediately populate live quotas across Gemini, OpenAI, and Muse,
+                    // then refresh periodically every 60s without ever crossing profile engines.
                     let sync_all_native_quotas = |st: Arc<AppState>| async move {
                         let now_s = crate::auth::unix_now();
-                        let acc_ids: Vec<String> = st
+                        let targets: Vec<(String, String)> = st
                             .account_pool
                             .list_sessions()
                             .into_iter()
                             .filter(|a| {
-                                a.enabled
-                                    && a.status != "disabled"
+                                if !a.enabled || a.status == "disabled" {
+                                    return false;
+                                }
+                                if a.provider == "gemini"
                                     && st
                                         .native_engine
                                         .resolve_profile_for_account(Some(&a.id))
-                                        .is_some()
-                                    && st
-                                        .account_pool
-                                        .get_realtime_quota(&a.id)
-                                        .is_none_or(|rq| rq.is_stale(now_s))
+                                        .is_none()
+                                {
+                                    return false;
+                                }
+                                st.account_pool
+                                    .get_realtime_quota(&a.id)
+                                    .is_none_or(|rq| rq.is_stale(now_s))
                             })
-                            .map(|a| a.id)
+                            .map(|a| (a.id, a.provider))
                             .collect();
-                        let mut qh = Vec::with_capacity(acc_ids.len());
-                        for aid in acc_ids {
+                        let mut qh = Vec::with_capacity(targets.len());
+                        for (aid, prov) in targets {
                             let st_one = Arc::clone(&st);
                             qh.push(tokio::spawn(async move {
-                                let _ = tokio::time::timeout(
-                                    std::time::Duration::from_secs(12),
-                                    st_one.web_client.sync_account_usage_quota_native_only(&aid),
-                                )
-                                .await;
+                                if prov == "openai" || prov == "muse" {
+                                    let kind = omni_gemini::WebProviderKind::from_str_lossy(&prov);
+                                    if let Ok(Ok(sync_res)) = tokio::time::timeout(
+                                        std::time::Duration::from_secs(20),
+                                        st_one.web_provider_engine.sync_profile(&aid, kind),
+                                    )
+                                    .await
+                                    {
+                                        if let Some(q) = sync_res.quota {
+                                            st_one.account_pool.set_realtime_quota(&aid, q);
+                                        }
+                                        if sync_res.catalog.authenticated {
+                                            st_one
+                                                .model_catalog
+                                                .update_for_account(&aid, sync_res.catalog.clone());
+                                            let agg = st_one.model_catalog.snapshot();
+                                            st_one.persist_catalog(&agg);
+                                        }
+                                    }
+                                } else {
+                                    let _ = tokio::time::timeout(
+                                        std::time::Duration::from_secs(12),
+                                        st_one.web_client.sync_account_usage_quota_native_only(&aid),
+                                    )
+                                    .await;
+                                }
                             }));
                         }
                         for h in qh {

@@ -433,7 +433,7 @@ pub(super) async fn api_usage_get(
         q.refresh.as_deref().map(str::trim),
         Some("1" | "true" | "yes")
     );
-    let stale_ids: Vec<String> = state
+    let stale_ids: Vec<(String, String)> = state
         .account_pool
         .list_sessions()
         .into_iter()
@@ -441,12 +441,14 @@ pub(super) async fn api_usage_get(
             if !a.enabled || a.status == "disabled" {
                 return false;
             }
-            let has_native = state
-                .native_engine
-                .resolve_profile_for_account(Some(&a.id))
-                .is_some();
-            if !has_native && a.cookie_str.trim().is_empty() {
-                return false;
+            if a.provider == "gemini" {
+                let has_native = state
+                    .native_engine
+                    .resolve_profile_for_account(Some(&a.id))
+                    .is_some();
+                if !has_native && a.cookie_str.trim().is_empty() {
+                    return false;
+                }
             }
             if let Some(ref af) = q.account_id
                 && !af.is_empty()
@@ -462,18 +464,31 @@ pub(super) async fn api_usage_get(
                 None => true,
             }
         })
-        .map(|a| a.id)
+        .map(|a| (a.id, a.provider))
         .collect();
     if !stale_ids.is_empty() {
         let mut handles = Vec::with_capacity(stale_ids.len());
-        for aid in stale_ids {
+        for (aid, prov) in stale_ids {
             let st = Arc::clone(&state);
             handles.push(tokio::spawn(async move {
-                let _ = tokio::time::timeout(
-                    std::time::Duration::from_secs(12),
-                    st.web_client.sync_account_usage_quota_for(&aid),
-                )
-                .await;
+                if prov == "openai" || prov == "muse" {
+                    let kind = omni_gemini::WebProviderKind::from_str_lossy(&prov);
+                    if let Ok(Ok(sync_res)) = tokio::time::timeout(
+                        std::time::Duration::from_secs(18),
+                        st.web_provider_engine.sync_profile(&aid, kind),
+                    )
+                    .await
+                        && let Some(q) = sync_res.quota
+                    {
+                        st.account_pool.set_realtime_quota(&aid, q);
+                    }
+                } else {
+                    let _ = tokio::time::timeout(
+                        std::time::Duration::from_secs(12),
+                        st.web_client.sync_account_usage_quota_for(&aid),
+                    )
+                    .await;
+                }
             }));
         }
         for h in handles {

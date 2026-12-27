@@ -867,8 +867,12 @@ impl WebProviderEngine {
     ) -> Result<WebProviderSyncResult, String> {
         let cmd_tx = self.ensure_warm(profile_id, provider).await?;
         let expr = match provider {
-            WebProviderKind::OpenAi => "window.__omniOpenAiWire.sync()".to_owned(),
-            WebProviderKind::Muse => "window.__omniMuseWire.sync()".to_owned(),
+            WebProviderKind::OpenAi => {
+                format!("(async () => {{ if (!window.__omniOpenAiWire) {{ {OPENAI_DIRECT_WIRE_JS} }} return await window.__omniOpenAiWire.sync(); }})()")
+            }
+            WebProviderKind::Muse => {
+                format!("(async () => {{ if (!window.__omniMuseWire) {{ {MUSE_WARM_JS} }} return window.__omniMuseWire.sync(); }})()")
+            }
             WebProviderKind::Gemini => return Err("use NativeBrowserEngine for gemini".to_owned()),
         };
         let (tx, rx) = oneshot::channel();
@@ -1380,15 +1384,22 @@ async fn spawn_provider_ws_worker(
     let _ = send_cdp("Runtime.enable", json!({})).await?;
     let _ = send_cdp("Emulation.setUserAgentOverride", json!({ "userAgent": clean_ua })).await?;
     let _ = send_cdp("Runtime.addBinding", json!({ "name": PROVIDER_BINDING })).await?;
-    let _ = send_cdp("Page.navigate", json!({ "url": provider.warm_url() })).await?;
-
-    // Wait briefly for page DOM & scripts to settle, then inject runtime bootstrap
-    tokio::time::sleep(Duration::from_secs(4)).await;
     let bootstrap_js = match provider {
         WebProviderKind::OpenAi => OPENAI_DIRECT_WIRE_JS,
         WebProviderKind::Muse => MUSE_WARM_JS,
         WebProviderKind::Gemini => "",
     };
+    if !bootstrap_js.is_empty() {
+        let _ = send_cdp(
+            "Page.addScriptToEvaluateOnNewDocument",
+            json!({ "source": bootstrap_js }),
+        )
+        .await;
+    }
+    let _ = send_cdp("Page.navigate", json!({ "url": provider.warm_url() })).await?;
+
+    // Wait briefly for page DOM & scripts to settle, then ensure runtime bootstrap is installed
+    tokio::time::sleep(Duration::from_secs(4)).await;
     let _ = send_cdp(
         "Runtime.evaluate",
         json!({ "expression": bootstrap_js, "awaitPromise": false, "returnByValue": false }),

@@ -1049,6 +1049,7 @@ async fn list_openai_models(
                 "object": "model",
                 "created": 1700000000,
                 "owned_by": "google",
+                "provider": "gemini",
                 "mode_label": "Task protocol",
                 "supports_thinking_level": m.supports_thinking_level,
                 "thinking_options": m.thinking_options,
