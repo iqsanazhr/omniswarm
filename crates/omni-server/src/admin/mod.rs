@@ -120,6 +120,7 @@ pub fn admin_router(state: Arc<AppState>) -> Router {
         .route("/api/muse-bridge/config", post(api_muse_bridge_config))
         .route("/api/muse-bridge/enable", post(api_muse_bridge_enable))
         .route("/api/muse-bridge/disable", post(api_muse_bridge_disable))
+        .route("/api/muse-bridge/auto-pair", post(api_muse_bridge_auto_pair))
         .route("/api/muse-bridge/events", get(api_muse_bridge_events))
         .route("/api/plugins", get(api_plugins_list))
         .route("/api/plugins/sync", post(api_plugins_sync))

@@ -1486,6 +1486,7 @@ async fn chat_completions(
         Err(resp) => return resp,
     };
     if muse_bridge_active
+        && state.muse_bridge.has_seen_muse()
         && req
             .get("tools")
             .and_then(Value::as_array)
@@ -1498,7 +1499,7 @@ async fn chat_completions(
             "Direct Bridge + Live Progress"
         };
         prompt.push_str(&format!(
-            "\n\n[AGY Omni Muse Bridge] Custom MCP connector 'agy-omni-bridge' is active in {mode_hint}. Use its MCP tools when local workspace files or commands are needed, and prefer agy_batch to bundle multiple reads/searches into a single round-trip."
+            "\n\n[AGY Omni Muse Bridge] Custom MCP connector 'agy-omni-bridge' is connected in {mode_hint}. Use its MCP tools when local workspace files or commands are needed, and prefer agy_batch to bundle multiple reads/searches into a single round-trip."
         ));
     }
 

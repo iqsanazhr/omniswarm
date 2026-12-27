@@ -298,6 +298,10 @@ impl MuseBridgeState {
             .store(unix_now_secs(), Ordering::Relaxed);
     }
 
+    pub fn has_seen_muse(&self) -> bool {
+        self.last_muse_seen_epoch.load(Ordering::Relaxed) > 0
+    }
+
     pub fn increment_total_calls(&self) -> u64 {
         self.total_calls.fetch_add(1, Ordering::Relaxed) + 1
     }

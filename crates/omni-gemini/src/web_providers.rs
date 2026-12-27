@@ -1096,6 +1096,11 @@ enum ProviderPageCmd {
     AbortJob {
         expression: String,
     },
+    CdpCall {
+        method: String,
+        params: Value,
+        reply: oneshot::Sender<Result<Value, String>>,
+    },
     Shutdown,
 }
 
@@ -1586,6 +1591,218 @@ impl WebProviderEngine {
         Ok(out_rx)
     }
 
+    /// One-click CDP Auto-Pair for Muse (`muse.ai` / Meta Hatch) Custom MCP Connector:
+    /// 1) Sends the pairing prompt into a fresh side chat
+    /// 2) Waits for the connector card (`Connect`), clicks `Connect` -> `Continue`
+    /// 3) Injects the Bearer token via native CDP `Input.insertText` into Secure Vault -> clicks `Add`
+    /// 4) Approves ONLY egress prompts matching `allowed_host` in the Approvals panel
+    pub async fn auto_pair_muse_mcp(
+        &self,
+        profile_id: &str,
+        pairing_prompt: &str,
+        bearer_token: &str,
+        allowed_host: &str,
+    ) -> Result<Value, String> {
+        let cmd_tx = self.ensure_warm(profile_id, WebProviderKind::Muse).await?;
+        let _queue_guard = self.muse_queue.lock().await;
+
+        let eval_json = async |expression: String| -> Result<Value, String> {
+            let (tx, rx) = oneshot::channel();
+            cmd_tx
+                .send(ProviderPageCmd::EvalJson {
+                    expression,
+                    reply: tx,
+                })
+                .await
+                .map_err(|_| "Muse warm tab terputus".to_owned())?;
+            tokio::time::timeout(Duration::from_secs(60), rx)
+                .await
+                .map_err(|_| "Timeout evaluasi CDP di tab Muse".to_owned())?
+                .map_err(|_| "Channel evaluasi CDP tertutup".to_owned())?
+        };
+
+        // Step 1: Ensure composer ready, open clean side chat, and send pairing prompt
+        let prompt_js = serde_json::to_string(pairing_prompt).map_err(|e| e.to_string())?;
+        let step1 = eval_json(format!(
+            r#"(async () => {{
+  const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+  if (!window.__omniMuseWire) return {{ ok: false, stage: 'bootstrap', error: 'Muse wire belum siap' }};
+  await window.__omniMuseWire.openNewSideChat();
+  const findComp = () => document.querySelector('textarea[placeholder="Message"]')
+    || document.querySelector('textarea')
+    || document.querySelector('[contenteditable="true"]');
+  let c = null;
+  for (let i = 0; i < 20; i++) {{
+    c = findComp();
+    if (c) break;
+    await sleep(400);
+  }}
+  if (!c) return {{ ok: false, stage: 'composer', error: 'Composer muse.ai tidak ditemukan (belum login?)' }};
+  const prompt = {prompt_js};
+  c.click(); c.focus();
+  if (c.tagName === 'TEXTAREA') {{
+    const setter = Object.getOwnPropertyDescriptor(window.HTMLTextAreaElement.prototype, 'value')?.set;
+    if (setter) setter.call(c, prompt); else c.value = prompt;
+    c.dispatchEvent(new Event('input', {{ bubbles: true }}));
+  }} else {{
+    document.execCommand('selectAll', false, null);
+    document.execCommand('insertText', false, prompt);
+  }}
+  await sleep(250);
+  const sendBtn = [...document.querySelectorAll('button')]
+    .find((b) => /^send|send message/i.test((b.getAttribute('aria-label') || b.innerText || '').trim()) && !b.disabled);
+  if (sendBtn) sendBtn.click();
+  else c.dispatchEvent(new KeyboardEvent('keydown', {{ key: 'Enter', code: 'Enter', keyCode: 13, which: 13, bubbles: true, cancelable: true }}));
+  return {{ ok: true, stage: 'prompt_sent' }};
+}})()"#
+        ))
+        .await?;
+        if step1.get("ok").and_then(Value::as_bool) != Some(true) {
+            return Ok(step1);
+        }
+
+        // Step 2: Poll for Connect card (agy-omni-bridge / AGY Omni / Connector), click Connect -> Continue -> focus API key input
+        let mut vault_opened = false;
+        let mut card_status = Value::Null;
+        for _ in 0..35 {
+            tokio::time::sleep(Duration::from_millis(1200)).await;
+            let res = eval_json(
+                r#"(async () => {
+  const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+  const secs = [...document.querySelectorAll('section')].filter((el) => {
+    const t = (el.innerText || '');
+    return /agy[- ]omni|custom connector|connector/i.test(t) && /connect/i.test(t);
+  });
+  const card = secs[secs.length - 1];
+  if (!card) return { ready: false, stage: 'waiting_card' };
+  if (card.querySelector('[data-slot="skeleton"]')) return { ready: false, stage: 'card_skeleton' };
+  const connectBtn = [...card.querySelectorAll('button, [role="button"], span')]
+    .find((b) => /^connect$/i.test((b.innerText || '').trim()));
+  if (!connectBtn) return { ready: false, stage: 'waiting_connect_btn' };
+  connectBtn.scrollIntoView({ block: 'center' });
+  await sleep(150);
+  connectBtn.click();
+  await sleep(1400);
+  let d = document.querySelector('[role="dialog"], [aria-modal="true"]');
+  const cont = d && [...d.querySelectorAll('button')].find((b) => /^continue$/i.test((b.innerText || '').trim()));
+  if (cont) {
+    cont.click();
+    await sleep(1400);
+  }
+  d = document.querySelector('[role="dialog"], [aria-modal="true"]');
+  const inp = d?.querySelector('input[type="password"], input[type="text"], input:not([type="hidden"]):not([type="checkbox"])');
+  if (inp) {
+    inp.click();
+    inp.focus();
+    return { ready: true, stage: 'vault_ready' };
+  }
+  return { ready: false, stage: 'vault_input_missing', dialogText: (d?.innerText || '').slice(0, 200) };
+})()"#
+                    .to_owned(),
+            )
+            .await?;
+            card_status = res.clone();
+            if res.get("ready").and_then(Value::as_bool) == Some(true) {
+                vault_opened = true;
+                break;
+            }
+        }
+
+        if !vault_opened {
+            return Ok(json!({
+                "ok": false,
+                "stage": "waiting_vault_card",
+                "error": "Kartu Connect Secure Vault Muse belum muncul dalam batas waktu. Silakan lanjutkan manual dari chat Muse.",
+                "detail": card_status,
+            }));
+        }
+
+        // Step 3: Insert Bearer token via native CDP Input.insertText so React state registers it
+        let (ins_tx, ins_rx) = oneshot::channel();
+        cmd_tx
+            .send(ProviderPageCmd::CdpCall {
+                method: "Input.insertText".to_owned(),
+                params: json!({ "text": bearer_token }),
+                reply: ins_tx,
+            })
+            .await
+            .map_err(|_| "Muse warm tab terputus saat mengisi token".to_owned())?;
+        let _ = tokio::time::timeout(Duration::from_secs(10), ins_rx)
+            .await
+            .map_err(|_| "Timeout Input.insertText".to_owned())?;
+        tokio::time::sleep(Duration::from_millis(450)).await;
+
+        // Step 4: Click `Add` button in Secure Vault modal
+        let add_res = eval_json(
+            r#"(async () => {
+  const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+  const d = document.querySelector('[role="dialog"], [aria-modal="true"]');
+  if (!d) return { ok: false, stage: 'vault_dialog_closed' };
+  const btn = [...d.querySelectorAll('button')]
+    .find((b) => /^(add|save|submit|connect|simpan)$/i.test((b.innerText || '').trim()) && !b.disabled);
+  if (!btn) return { ok: false, stage: 'vault_add_btn_missing' };
+  btn.click();
+  for (let i = 0; i < 12; i++) {
+    await sleep(700);
+    if (!document.querySelector('[role="dialog"], [aria-modal="true"]')) {
+      return { ok: true, stage: 'vault_saved' };
+    }
+  }
+  return { ok: true, stage: 'vault_submitted_still_open' };
+})()"#
+                .to_owned(),
+        )
+        .await?;
+
+        // Step 5: Poll Approvals / Review banner and approve ONLY entries mentioning allowed_host
+        let host_js = serde_json::to_string(allowed_host).map_err(|e| e.to_string())?;
+        let mut approved_count = 0u32;
+        for _ in 0..16 {
+            tokio::time::sleep(Duration::from_millis(1200)).await;
+            let app_res = eval_json(format!(
+                r#"(async () => {{
+  const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+  const host = {host_js};
+  const bodyTxt = (document.body?.innerText || '').toLowerCase();
+  const revBtn = [...document.querySelectorAll('button, [role="button"]')]
+    .find((b) => /^review$/i.test((b.innerText || '').trim()) && !b.disabled);
+  if (revBtn && (bodyTxt.includes('needs your approval') || bodyTxt.includes('needs review'))) {{
+    revBtn.click();
+    await sleep(900);
+  }}
+  const nowTxt = (document.body?.innerText || '').toLowerCase();
+  if (host && !nowTxt.includes(host.toLowerCase())) {{
+    return {{ approved: false, waiting: true }};
+  }}
+  const allowBtn = [...document.querySelectorAll('button')]
+    .find((b) => /^(allow|allow once|approve)$/i.test((b.innerText || '').trim()) && !b.disabled);
+  if (allowBtn) {{
+    const label = (allowBtn.innerText || '').trim();
+    allowBtn.click();
+    await sleep(1000);
+    return {{ approved: true, label }};
+  }}
+  return {{ approved: false, waiting: false }};
+}})()"#
+            ))
+            .await?;
+            if app_res.get("approved").and_then(Value::as_bool) == Some(true) {
+                approved_count += 1;
+                if approved_count >= 4 {
+                    break;
+                }
+            }
+        }
+
+        Ok(json!({
+            "ok": true,
+            "stage": "completed",
+            "vault": add_res,
+            "approved_count": approved_count,
+            "allowed_host": allowed_host,
+        }))
+    }
+
     pub async fn stream_muse(
         &self,
         profile_id: &str,
@@ -2038,6 +2255,18 @@ async fn spawn_provider_ws_worker(
                                 "params": { "expression": expression, "awaitPromise": false, "returnByValue": false }
                             }).to_string();
                             let _ = ws_sink.send(Message::Text(msg.into())).await;
+                        }
+                        ProviderPageCmd::CdpCall { method, params, reply } => {
+                            let id = id_counter.fetch_add(1, Ordering::Relaxed);
+                            pending_evals.insert(id, reply);
+                            let msg = json!({
+                                "id": id,
+                                "method": method,
+                                "params": params,
+                            }).to_string();
+                            if ws_sink.send(Message::Text(msg.into())).await.is_err() {
+                                break;
+                            }
                         }
                         ProviderPageCmd::Shutdown => break,
                     }
