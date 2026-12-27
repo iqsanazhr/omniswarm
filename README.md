@@ -106,7 +106,15 @@ OmniSwarm supports native **Gemini Multi-Account Routing** alongside **Custom Op
 | **`Gemini Helium`** *(Fast Default)* | `Low` / `Med` / `High` | Ultra-fast daily coding, multi-step tool execution in Hermes / Codex CLI, rapid file inspection, and parallel swarm workers. |
 | **`Gemini 4 Neon`** *(Deep Reasoning)* | `Med` / `High` | Complex architecture planning, multi-file refactoring, `/boost` and `/goal` deep autonomous runs, and tricky debugging. |
 | **`Auto Smart`** *(Adaptive Routing)* | `Auto` | Automatically routes lightweight turns to high-speed models and escalates heavy reasoning/coding turns to reasoning models. |
+| **`Claude Sonnet 5.6 / Haiku 5.5`** *(Claude Web2API)* | `Low` / `Med` / `High` / `Extra` / `Max` | Full external agentic tool-calling (`read_file`, `edit_file`, `run_command`), 200K context window, and live **5-Hour & 7-Day quota** telemetry. |
+| **`ChatGPT GPT-6 / GPT-6 Mini`** *(OpenAI Web2API)* | Native | Direct-Wire Sentinel (`__reactRouterManifest`), external tool-calling, and live `wham/usage` quota (Free tier: 32K context window). |
+| **`Muse 1.3 Spark`** *(Meta Hatch Web2API)* | Native | Fast chat, writing, brainstorming, pure code generation, and strict JSON data formatting (see important tooling note below). |
 | **Custom Providers (`BYOK` / OpenAI-Compat)** | Provider-native | Add any external OpenAI-compatible endpoint (`https://.../v1`) with an API key or `env:VAR_NAME`, click **Scan Model dari API Key** (`POST /api/custom-providers/scan`), select discovered models, and route them transparently through `:8081/v1`. |
+
+> [!IMPORTANT]
+> **Multi-Provider Tool-Calling Capability Matrix (Important Note on Muse 1.3 Spark):**
+> - **Full External Agentic Tool-Calling (`<omni_call>` Lossless Codec):** **Gemini (`Helium` / `Neon`)**, **Claude (`Sonnet 5.6` / `Haiku 5.5` / `Opus` / `Fable`)**, and **OpenAI (`GPT-6` / `GPT-6 Mini`)** fully support local file editing, shell execution, and parallel multi-tool calls in Antigravity, Hermes, Codex CLI, and Claude Code.
+> - **Muse (`muse-1.3-spark` / Meta Hatch) — Chat, Writing, Code & JSON Only (No External Tool Proxy):** Meta Hatch (`muse.ai`) runs as a persistent personal agent VM with a built-in **anti-tool-proxy guardrail** and cross-chat episodic memory (`memory/*.md`). Empirical testing across 12 framing techniques confirmed that Muse explicitly refuses to emit external tool-call payloads for third-party hosts and instead executes checks inside its own Meta sandbox VM. To prevent `<omni_call>` XML wrappers from bloating requests or poisoning Muse's persistent memory, OmniSwarm intentionally bypasses `<omni_call>` tool-schema injection for `muse-*` models so Muse stays fast and clean for pure chat, coding, synthesis, and structured JSON.
 
 > **Security Guarantee:** Custom provider keys support `env:YOUR_API_KEY_VAR` references so secrets never need to be stored in plaintext configuration files, and all API keys are automatically masked in Admin/System API responses.
 
