@@ -722,11 +722,15 @@ impl GeminiWebClient {
                     ),
                 })?;
             let profile_id = lease.session.id.clone();
+            let (clean_model_raw, think_tag) = match req.model.trim().split_once("@think=") {
+                Some((base, eff)) => (base.trim(), Some(eff.trim().to_ascii_lowercase())),
+                None => (req.model.trim(), None),
+            };
             let raw_rx = if prov == "openai" {
-                let eff_model = if req.model.eq_ignore_ascii_case("openai-auto") {
+                let eff_model = if clean_model_raw.eq_ignore_ascii_case("openai-auto") {
                     "auto".to_owned()
                 } else {
-                    req.model.clone()
+                    clean_model_raw.to_owned()
                 };
                 engine
                     .stream_openai(
@@ -734,7 +738,7 @@ impl GeminiWebClient {
                         OpenAiWireRequest {
                             model: eff_model,
                             prompt: req.prompt.clone(),
-                            thinking_effort: None,
+                            thinking_effort: think_tag,
                             conversation_id: req.cursor.as_ref().map(|c| c.conversation_id.clone()),
                             parent_message_id: req
                                 .cursor
@@ -747,22 +751,34 @@ impl GeminiWebClient {
                     .await
                     .map_err(GeminiError::Transport)?
             } else if prov == "claude" {
-                let raw_model = req.model.trim();
-                let (base_model, effort) = if let Some(m) = raw_model.strip_suffix("-max") {
-                    (m.to_owned(), "max".to_owned())
-                } else if let Some(m) = raw_model.strip_suffix("-extra") {
-                    (m.to_owned(), "extra".to_owned())
-                } else if let Some(m) = raw_model.strip_suffix("-high") {
-                    (m.to_owned(), "high".to_owned())
-                } else if let Some(m) = raw_model.strip_suffix("-medium") {
-                    (m.to_owned(), "medium".to_owned())
-                } else if let Some(m) = raw_model.strip_suffix("-low") {
-                    (m.to_owned(), "low".to_owned())
-                } else if raw_model.eq_ignore_ascii_case("claude") {
-                    ("claude-sonnet-5-6".to_owned(), "medium".to_owned())
+                let (base_model, suffix_effort) = if let Some(m) = clean_model_raw.strip_suffix("-max") {
+                    (m.to_owned(), Some("max"))
+                } else if let Some(m) = clean_model_raw.strip_suffix("-extra") {
+                    (m.to_owned(), Some("extra"))
+                } else if let Some(m) = clean_model_raw.strip_suffix("-high") {
+                    (m.to_owned(), Some("high"))
+                } else if let Some(m) = clean_model_raw.strip_suffix("-medium") {
+                    (m.to_owned(), Some("medium"))
+                } else if let Some(m) = clean_model_raw.strip_suffix("-low") {
+                    (m.to_owned(), Some("low"))
+                } else if clean_model_raw.eq_ignore_ascii_case("claude") {
+                    ("claude-sonnet-5-6".to_owned(), None)
                 } else {
-                    (raw_model.to_owned(), "medium".to_owned())
+                    (clean_model_raw.to_owned(), None)
                 };
+                let effort = suffix_effort
+                    .map(str::to_owned)
+                    .or_else(|| {
+                        think_tag.as_deref().map(|t| match t {
+                            "minimal" | "low" => "low".to_owned(),
+                            "medium" | "standard" => "medium".to_owned(),
+                            "high" | "extended" => "high".to_owned(),
+                            "extra" => "extra".to_owned(),
+                            "xhigh" | "max" => "max".to_owned(),
+                            _ => "medium".to_owned(),
+                        })
+                    })
+                    .unwrap_or_else(|| "medium".to_owned());
                 engine
                     .stream_claude(
                         &profile_id,
