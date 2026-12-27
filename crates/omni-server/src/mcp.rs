@@ -39,6 +39,7 @@ pub struct TokenQuery {
 pub fn mcp_router(state: Arc<AppState>) -> Router {
     Router::new()
         .route("/health", get(health).options(mcp_cors_preflight))
+        .route("/.well-known/{*rest}", get(well_known_404).options(mcp_cors_preflight))
         .route("/logo.png", get(mcp_logo).options(mcp_cors_preflight))
         .route("/icon.png", get(mcp_logo).options(mcp_cors_preflight))
         .route("/favicon.ico", get(mcp_logo).options(mcp_cors_preflight))
@@ -277,6 +278,10 @@ fn unauthorized() -> Response {
         .into_response()
 }
 
+async fn well_known_404() -> Response {
+    (StatusCode::NOT_FOUND, "").into_response()
+}
+
 async fn silent_404(
     State(state): State<Arc<AppState>>,
     peer: MaybePeerIp,
@@ -366,15 +371,20 @@ fn guard_and_authenticate(
 ) -> AuthDecision {
     let client_ip = extract_client_ip(headers, peer);
     if state.fail2ban.is_banned(&client_ip) {
+        eprintln!("[mcp-auth] rejected banned ip={client_ip}");
         return AuthDecision::Rejected(forbidden_empty());
     }
     if !validate_host_header(headers, state) {
+        let h = headers.get(header::HOST).and_then(|v| v.to_str().ok()).unwrap_or("-");
+        eprintln!("[mcp-auth] rejected host={h} ip={client_ip}");
         state.fail2ban.record_failure(&client_ip);
         return AuthDecision::Rejected((StatusCode::BAD_REQUEST, "").into_response());
     }
     let origin = match validate_origin_header(headers, state) {
         Ok(o) => o,
         Err(()) => {
+            let o = headers.get(header::ORIGIN).and_then(|v| v.to_str().ok()).unwrap_or("-");
+            eprintln!("[mcp-auth] rejected origin={o} ip={client_ip}");
             state.fail2ban.record_failure(&client_ip);
             return AuthDecision::Rejected(forbidden_empty());
         }
@@ -415,20 +425,26 @@ fn guard_and_authenticate(
             return AuthDecision::Allowed { scope, origin };
         }
     }
-    // 2. Authorization: Bearer <token>
-    if let Some(auth) = headers.get("authorization").and_then(|v| v.to_str().ok())
-        && let Some(tok) = auth.strip_prefix("Bearer ")
-    {
-        if check_custom(tok) {
-            state.tunnel.touch_activity();
-            return AuthDecision::Allowed {
-                scope: McpTokenScope::Full,
-                origin,
-            };
-        }
-        if let Some(scope) = verify_candidate_token(&expected, tok, true, &client_ip) {
-            state.tunnel.touch_activity();
-            return AuthDecision::Allowed { scope, origin };
+    // 2. Authorization: Bearer <token> (case-insensitive prefix, plus raw token fallback for Vaults that omit "Bearer ")
+    if let Some(auth) = headers.get("authorization").and_then(|v| v.to_str().ok()) {
+        let trimmed = auth.trim();
+        let tok = if trimmed.len() >= 7 && trimmed[..7].eq_ignore_ascii_case("bearer ") {
+            trimmed[7..].trim()
+        } else {
+            trimmed
+        };
+        if !tok.is_empty() {
+            if check_custom(tok) {
+                state.tunnel.touch_activity();
+                return AuthDecision::Allowed {
+                    scope: McpTokenScope::Full,
+                    origin,
+                };
+            }
+            if let Some(scope) = verify_candidate_token(&expected, tok, true, &client_ip) {
+                state.tunnel.touch_activity();
+                return AuthDecision::Allowed { scope, origin };
+            }
         }
     }
     // 3. X-Api-Key: <token>
@@ -477,6 +493,8 @@ fn guard_and_authenticate(
         }
     }
 
+    let has_auth = headers.contains_key("authorization") || headers.contains_key("x-api-key");
+    eprintln!("[mcp-auth] unauthorized ip={client_ip} has_auth={has_auth}");
     state.fail2ban.record_failure(&client_ip);
     AuthDecision::Rejected(with_cors(unauthorized(), origin))
 }

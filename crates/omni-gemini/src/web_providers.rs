@@ -724,6 +724,46 @@ const OPENAI_DIRECT_WIRE_JS: &str = r#"
 const MUSE_WARM_JS: &str = r#"
 (() => {
   if (window.__omniMuseWire) return;
+  window.__omniMuseWs = window.__omniMuseWs || {
+    openCount: 0,
+    connected: false,
+    lastOpenAt: 0,
+    lastRxAt: 0,
+    lastCloseAt: 0,
+    lastUrl: '',
+  };
+  const OrigWS = window.WebSocket;
+  if (typeof OrigWS === 'function' && !OrigWS.__omniMuseWrapped) {
+    const WrappedWS = function(url, protocols) {
+      const ws = protocols !== undefined ? new OrigWS(url, protocols) : new OrigWS(url);
+      const uStr = String(url || '');
+      if (uStr.includes('metaaivm.com')) {
+        window.__omniMuseWs.lastUrl = uStr.split('?')[0];
+        ws.addEventListener('open', () => {
+          window.__omniMuseWs.openCount += 1;
+          window.__omniMuseWs.connected = true;
+          window.__omniMuseWs.lastOpenAt = Date.now();
+        });
+        ws.addEventListener('message', () => {
+          window.__omniMuseWs.connected = true;
+          window.__omniMuseWs.lastRxAt = Date.now();
+        });
+        ws.addEventListener('close', () => {
+          window.__omniMuseWs.openCount = Math.max(0, window.__omniMuseWs.openCount - 1);
+          window.__omniMuseWs.connected = window.__omniMuseWs.openCount > 0;
+          window.__omniMuseWs.lastCloseAt = Date.now();
+        });
+        ws.addEventListener('error', () => {
+          window.__omniMuseWs.connected = window.__omniMuseWs.openCount > 0;
+        });
+      }
+      return ws;
+    };
+    WrappedWS.prototype = OrigWS.prototype;
+    Object.assign(WrappedWS, OrigWS);
+    WrappedWS.__omniMuseWrapped = true;
+    window.WebSocket = WrappedWS;
+  }
   function emit(obj) {
     try {
       if (typeof window.__omniProviderEmit === 'function') {
@@ -740,9 +780,19 @@ const MUSE_WARM_JS: &str = r#"
     if (document.querySelector('button[aria-label*="Stop" i], button[aria-label*="Cancel" i]')) {
       return false;
     }
+    const thread = getThreadEl();
+    if (thread) {
+      const tail = (thread.innerText || '').slice(-160).toLowerCase();
+      if (/\b(working|thinking|running|still sending)\b/.test(tail)) {
+        return false;
+      }
+    }
     const lines = getStatusText().split(/\r?\n/).map((s) => s.trim().toLowerCase()).filter(Boolean);
     if (!lines.length) return true;
     const head = lines.slice(0, 2).join(' ');
+    if (/\b(working|running|thinking|searching|executing|reconnecting|connecting)\b/.test(head)) {
+      return false;
+    }
     return head.includes('idle') || head.includes('connected');
   }
   function countCopyButtons() {
@@ -783,6 +833,22 @@ const MUSE_WARM_JS: &str = r#"
         title: document.title,
       };
     },
+    wsHealth() {
+      const ws = window.__omniMuseWs || {};
+      const statusTxt = getStatusText();
+      const lowerSt = statusTxt.toLowerCase();
+      const uiConnected = lowerSt.includes('connected') || lowerSt.includes('idle') || lowerSt.includes('working');
+      return {
+        connected: Boolean(ws.connected) || (ws.openCount > 0),
+        openCount: Number(ws.openCount || 0),
+        lastRxAt: Number(ws.lastRxAt || 0),
+        uiConnected,
+        hasComposer: Boolean(getComposer()),
+        hasThread: Boolean(getThreadEl()),
+        url: location.href,
+        statusText: statusTxt.slice(0, 120),
+      };
+    },
     cancelActive() {
       if (activeObserver) { try { activeObserver.disconnect(); } catch {} activeObserver = null; }
       if (activeTimer) { clearInterval(activeTimer); activeTimer = null; }
@@ -805,7 +871,7 @@ const MUSE_WARM_JS: &str = r#"
       if (newBtn) { newBtn.click(); await sleep(650); }
     },
     async dispatch(cfg) {
-      const { jobId, prompt = '', newSideChat = true, timeoutMs = 90000 } = cfg;
+      const { jobId, prompt = '', newSideChat = true, timeoutMs = 90000, approvedBridgeHost = '' } = cfg;
       this.cancelActive();
       const startedAt = Date.now();
       if (newSideChat) await this.openNewSideChat();
@@ -846,10 +912,73 @@ const MUSE_WARM_JS: &str = r#"
       let lastEmitted = '';
       let sawStart = false;
       let lastChangeAt = Date.now();
+      let lastApproveAttemptAt = 0;
+      let approveBusy = false;
+
+      async function maybeApproveBridgeHost() {
+        if (!approvedBridgeHost || approveBusy) return;
+        const now = Date.now();
+        if (now - lastApproveAttemptAt < 2400) return;
+        const stLower = getStatusText().toLowerCase();
+        const bodyLower = (document.body?.innerText || '').toLowerCase();
+        const needsApp = stLower.includes('needs approval')
+          || stLower.includes('needs review')
+          || bodyLower.includes('needs your approval');
+        if (!needsApp) return;
+        lastApproveAttemptAt = now;
+        approveBusy = true;
+        try {
+          const revBtn = [...document.querySelectorAll('button, [role="button"]')]
+            .find((b) => /^review$/i.test((b.innerText || '').trim()) && !b.disabled);
+          if (revBtn) {
+            revBtn.click();
+            await sleep(600);
+          }
+          const nowLower = (document.body?.innerText || '').toLowerCase();
+          if (!nowLower.includes(approvedBridgeHost.toLowerCase())) return;
+          const moreBtn = document.querySelector('button[aria-label="More allow options"]');
+          if (moreBtn && !moreBtn.disabled) {
+            moreBtn.focus();
+            moreBtn.dispatchEvent(new PointerEvent('pointerdown', { bubbles: true, cancelable: true, button: 0, pointerId: 1, pointerType: 'mouse', isPrimary: true }));
+            await sleep(450);
+            let alwaysEl = [...document.querySelectorAll('[data-radix-popper-content-wrapper] [role="menuitem"], [role="menuitem"], [data-radix-popper-content-wrapper] *, [role="option"]')]
+              .find((el) => /always allow/i.test((el.innerText || '').trim()));
+            if (!alwaysEl) {
+              moreBtn.click();
+              await sleep(450);
+              alwaysEl = [...document.querySelectorAll('[data-radix-popper-content-wrapper] [role="menuitem"], [role="menuitem"], [data-radix-popper-content-wrapper] *, [role="option"]')]
+                .find((el) => /always allow/i.test((el.innerText || '').trim()));
+            }
+            if (alwaysEl) {
+              const target = alwaysEl.closest('[role="menuitem"]') || alwaysEl;
+              target.dispatchEvent(new PointerEvent('pointerdown', { bubbles: true, cancelable: true, button: 0, pointerId: 1, pointerType: 'mouse', isPrimary: true }));
+              target.dispatchEvent(new MouseEvent('mouseup', { bubbles: true, cancelable: true, button: 0 }));
+              target.click();
+              await sleep(700);
+              return;
+            }
+          }
+          const directAlwaysBtn = [...document.querySelectorAll('button')]
+            .find((b) => /^always allow/i.test((b.innerText || '').trim()) && !b.disabled);
+          if (directAlwaysBtn) {
+            directAlwaysBtn.click();
+            await sleep(800);
+            return;
+          }
+          const allowBtn = [...document.querySelectorAll('button')]
+            .find((b) => /^(allow|allow once|approve)$/i.test((b.innerText || '').trim()) && !b.disabled);
+          if (allowBtn) {
+            allowBtn.click();
+            await sleep(600);
+          }
+        } finally {
+          approveBusy = false;
+        }
+      }
 
       function stripTransientMuseStatus(raw) {
         if (!raw) return '';
-        const transientRe = /^(?:still\s+sending\.{0,3}|sending\.{0,3}|sent|delivered|just\s+now|thinking\.{0,3}|working\.{0,3}|typing\.{0,3}|generating\.{0,3}|searching\.{0,3})$/i;
+        const transientRe = /^(?:still\s+sending\.{0,3}|sending\.{0,3}|delivery\s+not\s+confirmed\.{0,3}|sent|delivered|just\s+now|thinking\.{0,3}|working\.{0,3}|typing\.{0,3}|generating\.{0,3}|searching\.{0,3})$/i;
         const lines = raw.split(/\r?\n/);
         while (lines.length && (!lines[0].trim() || transientRe.test(lines[0].trim()))) {
           lines.shift();
@@ -878,31 +1007,66 @@ const MUSE_WARM_JS: &str = r#"
 
       const tick = () => {
         const now = Date.now();
+        const elapsed = now - startedAt;
+        if (approvedBridgeHost && !approveBusy) {
+          void maybeApproveBridgeHost();
+        }
         const idle = isAgentIdle();
         const copyDone = countCopyButtons() > baselineCopyCount;
         const reply = computeReply();
         if (reply && reply !== lastEmitted) {
           sawStart = true;
-          const delta = reply.startsWith(lastEmitted) ? reply.slice(lastEmitted.length) : reply;
-          lastEmitted = reply;
+          let delta = '';
+          if (reply.startsWith(lastEmitted)) {
+            delta = reply.slice(lastEmitted.length);
+            lastEmitted = reply;
+          } else if (lastEmitted && reply.includes(lastEmitted)) {
+            const idx = reply.indexOf(lastEmitted);
+            delta = reply.slice(idx + lastEmitted.length);
+            lastEmitted = reply;
+          } else if (!lastEmitted) {
+            delta = reply;
+            lastEmitted = reply;
+          } else {
+            // Re-formatted block (e.g. inline code upgraded to fenced code block): compute common prefix
+            let p = 0;
+            const maxP = Math.min(lastEmitted.length, reply.length);
+            while (p < maxP && lastEmitted[p] === reply[p]) p++;
+            if (reply.length > lastEmitted.length + 2) {
+              delta = reply.slice(p);
+              lastEmitted = reply;
+            }
+          }
           lastChangeAt = now;
           if (delta) emit({ job_id: jobId, t: 'delta', text: delta });
         }
         const quietMs = now - lastChangeAt;
-        if (sawStart && ((copyDone && quietMs >= 350) || (idle && quietMs >= 1100) || quietMs >= 3500)) {
+        const hardQuietMs = approvedBridgeHost ? 55000 : 18000;
+        if (sawStart && ((copyDone && idle && quietMs >= 400) || (idle && quietMs >= 1200) || quietMs >= hardQuietMs)) {
           this.cancelActive();
           emit({ job_id: jobId, t: 'done', status: 200 });
           return;
         }
-        if (!sawStart && idle && (now - startedAt) > 18000) {
-          const rawTail = (extractThreadText() || '').slice(-120);
-          if (/still\s+sending/i.test(rawTail)) {
+        if (!sawStart) {
+          const rawTail = (extractThreadText() || '').slice(-220).toLowerCase();
+          if (elapsed > 3500 && rawTail.includes('delivery not confirmed')) {
             this.cancelActive();
-            emit({ job_id: jobId, t: 'err', status: 504, message: 'Muse pesan tertahan di Still sending (prompt terlalu besar atau koneksi VM Muse idle). Coba /new atau ringkas pesan.' });
+            emit({ job_id: jobId, t: 'err', code: 'ws_stale', status: 503, message: 'Muse WebSocket delivery not confirmed (will auto-reload)' });
+            return;
+          }
+          const wsState = window.__omniMuseWs;
+          if (elapsed > 10000 && wsState && wsState.lastUrl && !wsState.connected) {
+            this.cancelActive();
+            emit({ job_id: jobId, t: 'err', code: 'ws_stale', status: 503, message: 'Muse Noise WebSocket disconnected (will auto-reload)' });
+            return;
+          }
+          if (elapsed > 16000 && rawTail.includes('still sending')) {
+            this.cancelActive();
+            emit({ job_id: jobId, t: 'err', code: 'ws_stale', status: 503, message: 'Muse pesan tertahan di Still sending (will auto-reload)' });
             return;
           }
         }
-        if (now - startedAt > timeoutMs) {
+        if (elapsed > timeoutMs) {
           this.cancelActive();
           if (sawStart) emit({ job_id: jobId, t: 'done', status: 200 });
           else emit({ job_id: jobId, t: 'err', status: 504, message: 'Timeout menunggu jawaban muse.ai' });
@@ -1101,6 +1265,9 @@ enum ProviderPageCmd {
         expression: String,
         tx: mpsc::Sender<Value>,
     },
+    CancelJob {
+        job_id: String,
+    },
     AbortJob {
         expression: String,
     },
@@ -1139,6 +1306,7 @@ pub struct WebProviderEngine {
     sessions: Arc<AsyncMutex<HashMap<String, WarmProviderSession>>>,
     muse_queue: Arc<AsyncMutex<()>>,
     claude_quotas: Arc<AsyncMutex<HashMap<String, RealtimeUsageQuota>>>,
+    muse_approved_bridge_host: Arc<std::sync::RwLock<Option<String>>>,
 }
 
 impl WebProviderEngine {
@@ -1148,7 +1316,97 @@ impl WebProviderEngine {
             sessions: Arc::new(AsyncMutex::new(HashMap::new())),
             muse_queue: Arc::new(AsyncMutex::new(())),
             claude_quotas: Arc::new(AsyncMutex::new(HashMap::new())),
+            muse_approved_bridge_host: Arc::new(std::sync::RwLock::new(None)),
         }
+    }
+
+    pub fn set_muse_approved_bridge_host(&self, host: Option<String>) {
+        let clean = host
+            .map(|h| h.trim().to_ascii_lowercase())
+            .filter(|h| !h.is_empty());
+        if let Ok(mut g) = self.muse_approved_bridge_host.write() {
+            *g = clean;
+        }
+    }
+
+    pub fn muse_approved_bridge_host(&self) -> Option<String> {
+        self.muse_approved_bridge_host
+            .read()
+            .ok()
+            .and_then(|g| g.clone())
+    }
+
+    /// Ensures the Muse warm tab has a live Noise WebSocket (`wss://hatch.metaaivm.com/v1/noise`)
+    /// and a mounted composer. If the WS dropped (e.g. HTTP 502 / VM sleep) or `force_reload` is
+    /// set, navigates back to `https://muse.ai/` and waits up to 18s for WS handshake `101`.
+    async fn ensure_muse_ws_ready(
+        cmd_tx: &mpsc::Sender<ProviderPageCmd>,
+        force_reload: bool,
+    ) -> Result<(), String> {
+        let check_health = async || -> Result<Value, String> {
+            let (tx, rx) = oneshot::channel();
+            cmd_tx
+                .send(ProviderPageCmd::EvalJson {
+                    expression: "window.__omniMuseWire ? window.__omniMuseWire.wsHealth() : { connected: false, hasComposer: false }".to_owned(),
+                    reply: tx,
+                })
+                .await
+                .map_err(|_| "Muse warm tab terputus".to_owned())?;
+            tokio::time::timeout(Duration::from_secs(10), rx)
+                .await
+                .map_err(|_| "Timeout cek WS health Muse".to_owned())?
+                .map_err(|_| "Channel WS health Muse tertutup".to_owned())?
+        };
+
+        if !force_reload
+            && let Ok(h) = check_health().await
+            && h.get("connected").and_then(Value::as_bool) == Some(true)
+            && h.get("hasComposer").and_then(Value::as_bool) == Some(true)
+        {
+            return Ok(());
+        }
+
+        // Reload https://muse.ai/ to re-establish a clean Noise WebSocket (retries once if VM was waking from 502)
+        for nav_attempt in 0..2 {
+            let (nav_tx, nav_rx) = oneshot::channel();
+            let _ = cmd_tx
+                .send(ProviderPageCmd::CdpCall {
+                    method: "Page.navigate".to_owned(),
+                    params: json!({ "url": "https://muse.ai/" }),
+                    reply: nav_tx,
+                })
+                .await;
+            let _ = tokio::time::timeout(Duration::from_secs(10), nav_rx).await;
+
+            for _ in 0..22 {
+                tokio::time::sleep(Duration::from_millis(650)).await;
+                if let Ok(h) = check_health().await {
+                    let conn = h.get("connected").and_then(Value::as_bool) == Some(true);
+                    let comp = h.get("hasComposer").and_then(Value::as_bool) == Some(true);
+                    if conn && comp {
+                        return Ok(());
+                    }
+                }
+            }
+            if nav_attempt == 0 {
+                tokio::time::sleep(Duration::from_millis(1200)).await;
+            }
+        }
+
+        // Final check: allow if composer is mounted and UI isn't explicitly disconnected
+        if let Ok(h) = check_health().await
+            && h.get("hasComposer").and_then(Value::as_bool) == Some(true)
+        {
+            let st = h
+                .get("statusText")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_ascii_lowercase();
+            if !st.contains("disconnected") && !st.contains("offline") {
+                return Ok(());
+            }
+        }
+        Err("Muse VM/WebSocket tidak merespons setelah reload otomatis (HTTP 502 / VM tidur)".to_owned())
     }
 
     fn profile_dir(&self, profile_id: &str) -> Result<PathBuf, String> {
@@ -1604,19 +1862,22 @@ impl WebProviderEngine {
     /// 2) Waits for the connector card (`Connect`), clicks `Connect` -> `Continue`
     /// 3) Injects the Bearer token via native CDP `Input.insertText` into Secure Vault -> clicks `Add`
     /// 4) Approves ONLY egress prompts matching `allowed_host` in the Approvals panel
-    pub async fn auto_pair_muse_mcp<F>(
+    pub async fn auto_pair_muse_mcp<F, H>(
         &self,
         profile_id: &str,
         pairing_prompt: &str,
         bearer_token: &str,
         allowed_host: &str,
         mut on_progress: F,
+        is_handshake_seen: H,
     ) -> Result<Value, String>
     where
         F: FnMut(&str) + Send,
+        H: Fn() -> bool + Send,
     {
-        on_progress("1/5 Opening Muse browser tab…");
+        on_progress("1/5 Checking Muse WebSocket connection…");
         let cmd_tx = self.ensure_warm(profile_id, WebProviderKind::Muse).await?;
+        Self::ensure_muse_ws_ready(&cmd_tx, false).await?;
 
         let eval_json = async |expression: String| -> Result<Value, String> {
             let (tx, rx) = oneshot::channel();
@@ -1679,85 +1940,130 @@ impl WebProviderEngine {
         }
 
         // Step 2: Poll for Connect card (no queue lock held!)
-        on_progress("2/5 Waiting for Muse Connect card…");
+        // Also detect re-pair fast-path: if `agy-omni-bridge` already exists in Secure Vault,
+        // Muse updates the URL directly and jumps straight to Approvals or MCP handshake without a new Connect card!
+        on_progress("2/5 Waiting for Muse Connect card (or direct Approvals on re-pair)…");
         let mut vault_opened = false;
+        let mut jumped_to_approvals = false;
         let mut card_status = Value::Null;
+        let host_js = serde_json::to_string(allowed_host).map_err(|e| e.to_string())?;
         for attempt in 0..30 {
+            if is_handshake_seen() {
+                jumped_to_approvals = true;
+                break;
+            }
             if attempt > 0 && attempt % 5 == 0 {
                 on_progress(&format!("2/5 Waiting for Muse Connect card ({attempt}/30)…"));
             }
             tokio::time::sleep(Duration::from_millis(1200)).await;
-            let res = eval_json(
-                r#"(async () => {
+            let res = eval_json(format!(
+                r#"(async () => {{
   const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
-  const secs = [...document.querySelectorAll('section')].filter((el) => {
+  const host = ({host_js} || '').toLowerCase();
+  const secs = [...document.querySelectorAll('section')].filter((el) => {{
     const t = (el.innerText || '');
     return /agy[- ]omni|custom connector|connector/i.test(t) && /connect/i.test(t);
-  });
+  }});
   const card = secs[secs.length - 1];
-  if (!card) return { ready: false, stage: 'waiting_card' };
-  if (card.querySelector('[data-slot="skeleton"]')) return { ready: false, stage: 'card_skeleton' };
+  if (!card) {{
+    // Re-pair fast-path: ONLY jump to Approvals if an approval card OUTSIDE the chat thread explicitly mentions our new host
+    const thread = document.querySelector('[role="region"][aria-label="Chat thread"]');
+    const approvalBtns = [...document.querySelectorAll('button[aria-label="More allow options"], button')].filter((b) => {{
+      if (b.disabled) return false;
+      if (b.getAttribute('aria-label') === 'More allow options') return true;
+      return /^(allow|allow once|approve)$/i.test((b.innerText || '').trim());
+    }});
+    for (const ab of approvalBtns) {{
+      let box = ab;
+      for (let d = 0; d < 6 && box?.parentElement && box.parentElement !== document.body; d++) {{
+        if (thread && box.parentElement.contains(thread)) break;
+        box = box.parentElement;
+      }}
+      const txt = (box?.innerText || '').toLowerCase();
+      if (host && txt.includes(host)) {{
+        return {{ ready: false, jumpedToApprovals: true, stage: 'already_at_approvals' }};
+      }}
+    }}
+    return {{ ready: false, stage: 'waiting_card' }};
+  }}
+  if (card.querySelector('[data-slot="skeleton"]')) return {{ ready: false, stage: 'card_skeleton' }};
   const connectBtn = [...card.querySelectorAll('button, [role="button"], span')]
     .find((b) => /^connect$/i.test((b.innerText || '').trim()));
-  if (!connectBtn) return { ready: false, stage: 'waiting_connect_btn' };
-  connectBtn.scrollIntoView({ block: 'center' });
+  if (!connectBtn) return {{ ready: false, stage: 'waiting_connect_btn' }};
+  connectBtn.scrollIntoView({{ block: 'center' }});
   await sleep(150);
   connectBtn.click();
   await sleep(1400);
   let d = document.querySelector('[role="dialog"], [aria-modal="true"]');
   const cont = d && [...d.querySelectorAll('button')].find((b) => /^continue$/i.test((b.innerText || '').trim()));
-  if (cont) {
+  if (cont) {{
     cont.click();
     await sleep(1400);
-  }
+  }}
   d = document.querySelector('[role="dialog"], [aria-modal="true"]');
   const inp = d?.querySelector('input[type="password"], input[type="text"], input:not([type="hidden"]):not([type="checkbox"])');
-  if (inp) {
+  if (inp) {{
     inp.click();
     inp.focus();
-    return { ready: true, stage: 'vault_ready' };
-  }
-  return { ready: false, stage: 'vault_input_missing', dialogText: (d?.innerText || '').slice(0, 200) };
-})()"#
-                    .to_owned(),
-            )
+    return {{ ready: true, stage: 'vault_ready' }};
+  }}
+  return {{ ready: false, stage: 'vault_input_missing', dialogText: (d?.innerText || '').slice(0, 200) }};
+}})()"#
+            ))
             .await?;
             card_status = res.clone();
+            if res.get("jumpedToApprovals").and_then(Value::as_bool) == Some(true) {
+                jumped_to_approvals = true;
+                eprintln!("[muse-auto-pair] re-pair fast-path: jumped directly to Approvals!");
+                break;
+            }
             if res.get("ready").and_then(Value::as_bool) == Some(true) {
                 vault_opened = true;
                 break;
             }
         }
 
-        if !vault_opened {
-            return Ok(json!({
-                "ok": false,
-                "stage": "waiting_vault_card",
-                "error": "Kartu Connect Secure Vault Muse belum muncul dalam batas waktu. Silakan lanjutkan manual dari chat Muse.",
-                "detail": card_status,
-            }));
+        if !vault_opened && !jumped_to_approvals {
+            // Check if Muse already updated the connector silently (no new vault needed)
+            let tail_txt = eval_json("(document.querySelector('[role=\"region\"][aria-label=\"Chat thread\"]')?.innerText || '').slice(-600)".to_owned())
+                .await
+                .ok()
+                .and_then(|v| v.as_str().map(str::to_owned))
+                .unwrap_or_default();
+            eprintln!("[muse-auto-pair] step2 timeout thread_tail={tail_txt:?}");
+            if !tail_txt.to_ascii_lowercase().contains(&allowed_host.to_ascii_lowercase())
+                && !tail_txt.to_ascii_lowercase().contains("agy-omni-bridge")
+            {
+                return Ok(json!({
+                    "ok": false,
+                    "stage": "waiting_vault_card",
+                    "error": "Kartu Connect Secure Vault Muse belum muncul dalam batas waktu. Silakan lanjutkan manual dari chat Muse.",
+                    "detail": card_status,
+                }));
+            }
         }
 
-        // Step 3: Insert Bearer token via native CDP Input.insertText so React state registers it
-        on_progress("3/5 Entering Bearer token into Muse Secure Vault…");
-        let (ins_tx, ins_rx) = oneshot::channel();
-        cmd_tx
-            .send(ProviderPageCmd::CdpCall {
-                method: "Input.insertText".to_owned(),
-                params: json!({ "text": bearer_token }),
-                reply: ins_tx,
-            })
-            .await
-            .map_err(|_| "Muse warm tab terputus saat mengisi token".to_owned())?;
-        let _ = tokio::time::timeout(Duration::from_secs(10), ins_rx)
-            .await
-            .map_err(|_| "Timeout Input.insertText".to_owned())?;
-        tokio::time::sleep(Duration::from_millis(450)).await;
+        let add_res = if vault_opened {
+            // Step 3: Insert Bearer token via native CDP Input.insertText so React state registers it
+            on_progress("3/5 Entering Bearer token into Muse Secure Vault…");
+            let (ins_tx, ins_rx) = oneshot::channel();
+            cmd_tx
+                .send(ProviderPageCmd::CdpCall {
+                    method: "Input.insertText".to_owned(),
+                    params: json!({ "text": bearer_token }),
+                    reply: ins_tx,
+                })
+                .await
+                .map_err(|_| "Muse warm tab terputus saat mengisi token".to_owned())?;
+            let _ = tokio::time::timeout(Duration::from_secs(10), ins_rx)
+                .await
+                .map_err(|_| "Timeout Input.insertText".to_owned())?;
+            tokio::time::sleep(Duration::from_millis(450)).await;
 
-        // Step 4: Click `Add` button in Secure Vault modal
-        on_progress("3/5 Submitting Secure Vault (Add)…");
-        let add_res = eval_json(
-            r#"(async () => {
+            // Step 4: Click `Add` button in Secure Vault modal
+            on_progress("3/5 Submitting Secure Vault (Add)…");
+            eval_json(
+                r#"(async () => {
   const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
   const d = document.querySelector('[role="dialog"], [aria-modal="true"]');
   if (!d) return { ok: false, stage: 'vault_dialog_closed' };
@@ -1773,100 +2079,341 @@ impl WebProviderEngine {
   }
   return { ok: true, stage: 'vault_submitted_still_open' };
 })()"#
-                .to_owned(),
-        )
-        .await?;
+                    .to_owned(),
+            )
+            .await?
+        } else {
+            on_progress("3/5 Existing Secure Vault reused — proceeding to host approval…");
+            json!({ "ok": true, "stage": "vault_reused" })
+        };
+        eprintln!("[muse-auto-pair] step4 add_res={add_res}");
+
+        // Helper: send a real browser-trusted CDP mouse click (isTrusted = true) at (x, y).
+        // Meta Hatch's Radix UI Approvals dropdown & Always Allow button ignore synthetic JS events.
+        let cdp_click = async |x: f64, y: f64| {
+            for (ev_type, click_count) in [
+                ("mouseMoved", 0),
+                ("mousePressed", 1),
+                ("mouseReleased", 1),
+            ] {
+                let (tx, rx) = oneshot::channel();
+                let params = if ev_type == "mouseMoved" {
+                    json!({ "type": ev_type, "x": x, "y": y })
+                } else {
+                    json!({ "type": ev_type, "x": x, "y": y, "button": "left", "clickCount": click_count })
+                };
+                let _ = cmd_tx
+                    .send(ProviderPageCmd::CdpCall {
+                        method: "Input.dispatchMouseEvent".to_owned(),
+                        params,
+                        reply: tx,
+                    })
+                    .await;
+                let _ = tokio::time::timeout(Duration::from_secs(5), rx).await;
+                tokio::time::sleep(Duration::from_millis(60)).await;
+            }
+        };
 
         // Step 5: Poll Approvals / Review banner and approve ONLY entries mentioning allowed_host
+        // using real CDP trusted mouse clicks (`isTrusted: true`).
         on_progress(&format!("4/5 Waiting to approve host {allowed_host} in Approvals…"));
-        let host_js = serde_json::to_string(allowed_host).map_err(|e| e.to_string())?;
         let mut approved_count = 0u32;
         for _ in 0..16 {
+            if is_handshake_seen() {
+                break;
+            }
             tokio::time::sleep(Duration::from_millis(1200)).await;
-            let app_res = eval_json(format!(
+            if is_handshake_seen() {
+                break;
+            }
+            let locate_res = eval_json(format!(
                 r#"(async () => {{
-  const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
-  const host = {host_js};
+  const host = ({host_js} || '').toLowerCase();
+  const thread = document.querySelector('[role="region"][aria-label="Chat thread"]');
+  const rectOf = (el) => {{
+    if (!el) return null;
+    el.scrollIntoView({{ block: 'center' }});
+    const r = el.getBoundingClientRect();
+    if (r.width <= 0 || r.height <= 0) return null;
+    return {{ x: r.left + r.width / 2, y: r.top + r.height / 2, label: (el.innerText || el.getAttribute('aria-label') || '').trim() }};
+  }};
+  const containerMatchesHost = (el) => {{
+    if (!host) return true;
+    let box = el;
+    for (let d = 0; d < 7 && box?.parentElement && box.parentElement !== document.body; d++) {{
+      if (thread && box.parentElement.contains(thread)) break;
+      box = box.parentElement;
+      const t = (box.innerText || '').toLowerCase();
+      if (t.includes('allow muse to share') || t.includes('always allow')) {{
+        return t.includes(host);
+      }}
+    }}
+    return (box?.innerText || '').toLowerCase().includes(host);
+  }};
   const bodyTxt = (document.body?.innerText || '').toLowerCase();
+  const alwaysBtns = [...document.querySelectorAll('button')]
+    .filter((b) => /^always allow/i.test((b.innerText || '').trim()) && !b.disabled);
+  const matchingAlways = alwaysBtns.find((b) => containerMatchesHost(b));
+  if (matchingAlways) {{
+    return {{ action: 'always', pt: rectOf(matchingAlways) }};
+  }}
+  const moreBtns = [...document.querySelectorAll('button[aria-label="More allow options"]')].filter((b) => !b.disabled);
+  const matchingMore = moreBtns.find((b) => containerMatchesHost(b));
+  if (matchingMore) {{
+    return {{ action: 'more', pt: rectOf(matchingMore) }};
+  }}
   const revBtn = [...document.querySelectorAll('button, [role="button"]')]
     .find((b) => /^review$/i.test((b.innerText || '').trim()) && !b.disabled);
-  if (revBtn && (bodyTxt.includes('needs your approval') || bodyTxt.includes('needs review'))) {{
-    revBtn.click();
-    await sleep(900);
+  if (revBtn && (bodyTxt.includes('needs your approval') || bodyTxt.includes('needs review') || bodyTxt.includes('needs approval'))) {{
+    return {{ action: 'review', pt: rectOf(revBtn) }};
   }}
-  const nowTxt = (document.body?.innerText || '').toLowerCase();
-  if (host && !nowTxt.includes(host.toLowerCase())) {{
-    return {{ approved: false, waiting: true }};
+  const allowBtns = [...document.querySelectorAll('button')]
+    .filter((b) => /^(allow|allow once|approve)$/i.test((b.innerText || '').trim()) && !b.disabled);
+  const matchingAllow = allowBtns.find((b) => containerMatchesHost(b));
+  if (matchingAllow) {{
+    return {{ action: 'allow', pt: rectOf(matchingAllow) }};
   }}
-  // Prefer "Always allow this site" from Radix dropdown so future chats never pause on Needs approval
-  const moreBtn = document.querySelector('button[aria-label="More allow options"]');
-  if (moreBtn && !moreBtn.disabled) {{
-    moreBtn.focus();
-    moreBtn.dispatchEvent(new PointerEvent('pointerdown', {{ bubbles: true, button: 0 }}));
-    moreBtn.dispatchEvent(new MouseEvent('mousedown', {{ bubbles: true, button: 0 }}));
-    moreBtn.click();
-    await sleep(550);
-    const alwaysEl = [...document.querySelectorAll('[data-radix-popper-content-wrapper] *, [role="menuitem"], [role="option"], button, div')]
-      .filter((el) => el.children.length === 0 && /always allow/i.test((el.innerText || '').trim()))
-      .pop();
-    if (alwaysEl) {{
-      const label = (alwaysEl.innerText || '').trim();
-      alwaysEl.click();
-      await sleep(1000);
-      return {{ approved: true, always: true, label }};
-    }}
-  }}
-  const allowBtn = [...document.querySelectorAll('button')]
-    .find((b) => /^(allow|allow once|approve)$/i.test((b.innerText || '').trim()) && !b.disabled);
-  if (allowBtn) {{
-    const label = (allowBtn.innerText || '').trim();
-    allowBtn.click();
-    await sleep(1000);
-    return {{ approved: true, always: false, label }};
-  }}
-  return {{ approved: false, waiting: false }};
+  return {{ action: 'waiting' }};
 }})()"#
             ))
             .await?;
-            if app_res.get("approved").and_then(Value::as_bool) == Some(true) {
-                approved_count += 1;
-                on_progress(&format!("4/5 Approved {allowed_host} ({approved_count})…"));
-                if approved_count >= 4 {
+
+            let act = locate_res.get("action").and_then(Value::as_str).unwrap_or("none");
+            let pt = locate_res.get("pt");
+            let coords = pt.and_then(|p| Some((p.get("x")?.as_f64()?, p.get("y")?.as_f64()?)));
+            match (act, coords) {
+                ("always", Some((x, y))) => {
+                    cdp_click(x, y).await;
+                    approved_count += 1;
+                    let lbl = pt.and_then(|p| p.get("label")).and_then(Value::as_str).unwrap_or("Always allow this site");
+                    eprintln!("[muse-auto-pair] trusted CDP click DIRECT ALWAYS #{approved_count} ({lbl}) at ({x:.0},{y:.0})");
+                    on_progress(&format!("4/5 Approved {allowed_host} ({lbl} #{approved_count})…"));
+                    tokio::time::sleep(Duration::from_millis(1400)).await;
                     break;
+                }
+                ("review", Some((x, y))) => {
+                    cdp_click(x, y).await;
+                    tokio::time::sleep(Duration::from_millis(850)).await;
+                }
+                ("more", Some((x, y))) => {
+                    cdp_click(x, y).await;
+                    tokio::time::sleep(Duration::from_millis(550)).await;
+                    let menu_res = eval_json(
+                        r#"(() => {
+  const rectOf = (el) => {
+    if (!el) return null;
+    const r = el.getBoundingClientRect();
+    if (r.width <= 0 || r.height <= 0) return null;
+    return { x: r.left + r.width / 2, y: r.top + r.height / 2, label: (el.innerText || '').trim() };
+  };
+  const items = [...document.querySelectorAll('[data-radix-popper-content-wrapper] [role="menuitem"], [role="menuitem"], [data-radix-popper-content-wrapper] *, [role="option"]')];
+  const alwaysEl = items.find((el) => /always allow/i.test((el.innerText || '').trim()));
+  if (alwaysEl) {
+    const target = alwaysEl.closest('[role="menuitem"]') || alwaysEl;
+    return { found: true, pt: rectOf(target) };
+  }
+  const allowBtn = [...document.querySelectorAll('button')]
+    .find((b) => /^(allow|allow once|approve)$/i.test((b.innerText || '').trim()) && !b.disabled);
+  return { found: false, fallback: rectOf(allowBtn) };
+})()"#
+                            .to_owned(),
+                    )
+                    .await?;
+                    if let Some((ax, ay)) = menu_res
+                        .get("pt")
+                        .and_then(|p| Some((p.get("x")?.as_f64()?, p.get("y")?.as_f64()?)))
+                    {
+                        cdp_click(ax, ay).await;
+                        approved_count += 1;
+                        let lbl = menu_res.pointer("/pt/label").and_then(Value::as_str).unwrap_or("Always allow");
+                        eprintln!("[muse-auto-pair] trusted CDP click #{approved_count} ({lbl}) at ({ax:.0},{ay:.0})");
+                        on_progress(&format!("4/5 Approved {allowed_host} ({lbl} #{approved_count})…"));
+                        tokio::time::sleep(Duration::from_millis(1200)).await;
+                        // Verify approval banner cleared; break once no more `More allow options` remain
+                        let still = eval_json("Boolean(document.querySelector('button[aria-label=\"More allow options\"]'))".to_owned())
+                            .await
+                            .ok()
+                            .and_then(|v| v.as_bool())
+                            .unwrap_or(false);
+                        if !still || approved_count >= 3 {
+                            break;
+                        }
+                    } else if let Some((fx, fy)) = menu_res
+                        .get("fallback")
+                        .and_then(|p| Some((p.get("x")?.as_f64()?, p.get("y")?.as_f64()?)))
+                    {
+                        cdp_click(fx, fy).await;
+                        approved_count += 1;
+                        eprintln!("[muse-auto-pair] trusted CDP click fallback Allow #{approved_count} at ({fx:.0},{fy:.0})");
+                        on_progress(&format!("4/5 Approved {allowed_host} (Allow #{approved_count})…"));
+                        tokio::time::sleep(Duration::from_millis(1000)).await;
+                    }
+                }
+                ("allow", Some((x, y))) => {
+                    cdp_click(x, y).await;
+                    approved_count += 1;
+                    eprintln!("[muse-auto-pair] trusted CDP click Allow #{approved_count} at ({x:.0},{y:.0})");
+                    on_progress(&format!("4/5 Approved {allowed_host} (Allow #{approved_count})…"));
+                    tokio::time::sleep(Duration::from_millis(1000)).await;
+                    if approved_count >= 4 {
+                        break;
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        // Step 5: Verify handshake — click retry quick-reply if rendered, or send short follow-up
+        // asking Muse to run list-tools, while continuing to approve any late egress prompt via trusted CDP click.
+        on_progress("5/5 Verifying Muse MCP handshake…");
+        let mut retried_list_tools = false;
+        let mut sent_followup = false;
+        for step_i in 0..16 {
+            if is_handshake_seen() {
+                on_progress("5/5 Muse MCP handshake verified!");
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(1400)).await;
+            if is_handshake_seen() {
+                on_progress("5/5 Muse MCP handshake verified!");
+                break;
+            }
+            let scan_res = eval_json(format!(
+                r#"(async () => {{
+  const host = ({host_js} || '').toLowerCase();
+  const thread = document.querySelector('[role="region"][aria-label="Chat thread"]');
+  const rectOf = (el) => {{
+    if (!el) return null;
+    el.scrollIntoView({{ block: 'center' }});
+    const r = el.getBoundingClientRect();
+    if (r.width <= 0 || r.height <= 0) return null;
+    return {{ x: r.left + r.width / 2, y: r.top + r.height / 2, label: (el.innerText || el.getAttribute('aria-label') || '').trim() }};
+  }};
+  const containerMatchesHost = (el) => {{
+    if (!host) return true;
+    let box = el;
+    for (let d = 0; d < 7 && box?.parentElement && box.parentElement !== document.body; d++) {{
+      if (thread && box.parentElement.contains(thread)) break;
+      box = box.parentElement;
+    }}
+    return (box?.innerText || '').toLowerCase().includes(host);
+  }};
+  const alwaysBtn = [...document.querySelectorAll('button')]
+    .find((b) => /^always allow/i.test((b.innerText || '').trim()) && !b.disabled && containerMatchesHost(b));
+  if (alwaysBtn) return {{ action: 'always', pt: rectOf(alwaysBtn) }};
+  const moreBtn = [...document.querySelectorAll('button[aria-label="More allow options"]')]
+    .find((b) => !b.disabled && containerMatchesHost(b));
+  if (moreBtn) return {{ action: 'more', pt: rectOf(moreBtn) }};
+  const bodyTxt = (document.body?.innerText || '').toLowerCase();
+  const revBtn = [...document.querySelectorAll('button, [role="button"]')]
+    .find((b) => /^review$/i.test((b.innerText || '').trim()) && !b.disabled);
+  if (revBtn && (bodyTxt.includes('needs your approval') || bodyTxt.includes('needs review') || bodyTxt.includes('needs approval'))) {{
+    return {{ action: 'review', pt: rectOf(revBtn) }};
+  }}
+  const allowBtn = [...document.querySelectorAll('button')]
+    .find((b) => /^(allow|allow once|approve)$/i.test((b.innerText || '').trim()) && !b.disabled && containerMatchesHost(b));
+  if (allowBtn) return {{ action: 'allow', pt: rectOf(allowBtn) }};
+  const btn = [...document.querySelectorAll('button')].find((b) =>
+    /(coba\s+list-tools\s+lagi|retry\s+list-tools|try\s+list-tools\s+again|check\s+connection\s+again|coba\s+lagi)/i.test((b.innerText || '').trim())
+    && !b.disabled
+  );
+  if (btn) return {{ action: 'retry', pt: rectOf(btn) }};
+  return {{ action: 'idle' }};
+}})()"#
+            ))
+            .await?;
+
+            let act = scan_res.get("action").and_then(Value::as_str).unwrap_or("idle");
+            let coords = scan_res
+                .get("pt")
+                .and_then(|p| Some((p.get("x")?.as_f64()?, p.get("y")?.as_f64()?)));
+            match (act, coords) {
+                ("always", Some((x, y))) => {
+                    cdp_click(x, y).await;
+                    approved_count += 1;
+                    eprintln!("[muse-auto-pair] step5 trusted CDP click DIRECT ALWAYS #{approved_count} at ({x:.0},{y:.0})");
+                    on_progress(&format!("5/5 Approved {allowed_host} (Always allow #{approved_count}) — waiting for handshake…"));
+                    tokio::time::sleep(Duration::from_millis(1200)).await;
+                }
+                ("review", Some((x, y))) => {
+                    cdp_click(x, y).await;
+                    tokio::time::sleep(Duration::from_millis(700)).await;
+                }
+                ("more", Some((x, y))) => {
+                    cdp_click(x, y).await;
+                    tokio::time::sleep(Duration::from_millis(500)).await;
+                    let menu_res = eval_json(
+                        r#"(() => {
+  const items = [...document.querySelectorAll('[data-radix-popper-content-wrapper] [role="menuitem"], [role="menuitem"], [data-radix-popper-content-wrapper] *, [role="option"]')];
+  const alwaysEl = items.find((el) => /always allow/i.test((el.innerText || '').trim()));
+  if (!alwaysEl) return null;
+  const target = alwaysEl.closest('[role="menuitem"]') || alwaysEl;
+  const r = target.getBoundingClientRect();
+  return r.width > 0 && r.height > 0 ? { x: r.left + r.width / 2, y: r.top + r.height / 2 } : null;
+})()"#
+                            .to_owned(),
+                    )
+                    .await?;
+                    if let Some((ax, ay)) = menu_res
+                        .get("x")
+                        .and_then(Value::as_f64)
+                        .zip(menu_res.get("y").and_then(Value::as_f64))
+                    {
+                        cdp_click(ax, ay).await;
+                        approved_count += 1;
+                        on_progress(&format!("5/5 Approved {allowed_host} (Always allow #{approved_count}) — waiting for handshake…"));
+                    }
+                }
+                ("allow", Some((x, y))) => {
+                    cdp_click(x, y).await;
+                    approved_count += 1;
+                    on_progress(&format!("5/5 Approved {allowed_host} (Allow #{approved_count}) — waiting for handshake…"));
+                }
+                ("retry", Some((x, y))) => {
+                    cdp_click(x, y).await;
+                    retried_list_tools = true;
+                    on_progress("5/5 Clicked retry list-tools — waiting for Muse MCP handshake…");
+                }
+                _ => {
+                    if step_i == 3 && !sent_followup && !retried_list_tools {
+                        sent_followup = true;
+                        let _ = eval_json(
+                            r#"(async () => {
+  const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+  const c = document.querySelector('textarea[placeholder="Message"]')
+    || document.querySelector('textarea')
+    || document.querySelector('[contenteditable="true"]');
+  if (!c) return { sent: false };
+  const msg = 'Domain sudah disetujui (Always Allow). Silakan jalankan list-tools ke agy-omni-bridge sekarang untuk verifikasi.';
+  c.click(); c.focus();
+  if (c.tagName === 'TEXTAREA') {
+    const setter = Object.getOwnPropertyDescriptor(window.HTMLTextAreaElement.prototype, 'value')?.set;
+    if (setter) setter.call(c, msg); else c.value = msg;
+    c.dispatchEvent(new Event('input', { bubbles: true }));
+  } else {
+    document.execCommand('selectAll', false, null);
+    document.execCommand('insertText', false, msg);
+  }
+  await sleep(220);
+  const sendBtn = [...document.querySelectorAll('button')]
+    .find((b) => /^send|send message/i.test((b.getAttribute('aria-label') || b.innerText || '').trim()) && !b.disabled);
+  if (sendBtn) sendBtn.click();
+  else c.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', code: 'Enter', keyCode: 13, which: 13, bubbles: true, cancelable: true }));
+  return { sent: true };
+})()"#
+                                .to_owned(),
+                        )
+                        .await;
+                        on_progress("5/5 Triggered list-tools verification in Muse — waiting for handshake…");
+                    }
                 }
             }
         }
 
-        // Step 5: If Muse hit a temporary 403 egress race before approvals finished and rendered a
-        // quick-reply retry button (e.g. "coba list-tools lagi" / "retry list-tools"), click it!
-        on_progress("5/5 Checking for handshake retry button…");
-        let mut retried_list_tools = false;
-        for _ in 0..5 {
-            tokio::time::sleep(Duration::from_millis(1200)).await;
-            let retry_res = eval_json(
-                r#"(async () => {
-  const btn = [...document.querySelectorAll('button')].find((b) =>
-    /(coba\s+list-tools\s+lagi|retry\s+list-tools|try\s+list-tools\s+again|check\s+connection\s+again)/i.test((b.innerText || '').trim())
-    && !b.disabled
-  );
-  if (btn) {
-    const label = (btn.innerText || '').trim();
-    btn.click();
-    return { clicked: true, label };
-  }
-  return { clicked: false };
-})()"#
-                    .to_owned(),
-            )
-            .await?;
-            if retry_res.get("clicked").and_then(Value::as_bool) == Some(true) {
-                retried_list_tools = true;
-                on_progress("5/5 Clicked retry list-tools — waiting for Muse MCP handshake…");
-                break;
-            }
-        }
-
-        if !retried_list_tools {
+        let handshake_verified = is_handshake_seen();
+        if handshake_verified {
+            on_progress("5/5 Muse MCP Bridge paired & connected!");
+        } else if !retried_list_tools {
             on_progress("5/5 Auto-Pair complete — waiting for Muse MCP handshake…");
         }
         Ok(json!({
@@ -1875,6 +2422,7 @@ impl WebProviderEngine {
             "vault": add_res,
             "approved_count": approved_count,
             "retried_list_tools": retried_list_tools,
+            "handshake_verified": handshake_verified,
             "allowed_host": allowed_host,
         }))
     }
@@ -1886,54 +2434,171 @@ impl WebProviderEngine {
     ) -> Result<mpsc::Receiver<Result<StreamEvent, String>>, String> {
         let cmd_tx = self.ensure_warm(profile_id, WebProviderKind::Muse).await?;
         let queue_lock = Arc::clone(&self.muse_queue);
+        let approved_host = self.muse_approved_bridge_host().unwrap_or_default();
         let (out_tx, out_rx) = mpsc::channel(64);
         tokio::spawn(async move {
-            let _guard = queue_lock.lock().await;
-            let job_id = Uuid::new_v4().to_string();
-            let cfg = json!({
-                "jobId": job_id,
-                "prompt": req.prompt,
-                "newSideChat": req.new_side_chat,
-                "timeoutMs": 90000,
-            });
-            let expr = format!("window.__omniMuseWire.dispatch({cfg})");
-            let (ev_tx, mut ev_rx) = mpsc::channel(128);
-            if cmd_tx
-                .send(ProviderPageCmd::DispatchJob {
-                    job_id,
-                    expression: expr,
-                    tx: ev_tx,
-                })
-                .await
-                .is_err()
-            {
-                let _ = out_tx.send(Err("Muse warm tab terputus".to_owned())).await;
+            if out_tx.is_closed() {
                 return;
             }
-            while let Some(ev) = ev_rx.recv().await {
-                let t = ev.get("t").and_then(Value::as_str).unwrap_or("");
-                match t {
-                    "delta" => {
-                        if let Some(txt) = ev.get("text").and_then(Value::as_str)
-                            && !txt.is_empty()
-                            && out_tx.send(Ok(StreamEvent::Delta(txt.to_owned()))).await.is_err()
-                        {
+            let _guard = match tokio::time::timeout(Duration::from_secs(75), queue_lock.lock()).await {
+                Ok(g) => g,
+                Err(_) => {
+                    let _ = out_tx
+                        .send(Err("Antrean Muse penuh terlalu lama (>75s), silakan coba lagi".to_owned()))
+                        .await;
+                    return;
+                }
+            };
+            if out_tx.is_closed() {
+                return;
+            }
+            if let Err(e) = Self::ensure_muse_ws_ready(&cmd_tx, false).await {
+                let _ = out_tx.send(Err(e)).await;
+                return;
+            }
+
+            let bridge_active = !approved_host.is_empty();
+            let first_idle_secs = if bridge_active { 85 } else { 45 };
+            let next_idle_secs = if bridge_active { 60 } else { 35 };
+            let turn_max_secs = if bridge_active { 180 } else { 115 };
+            let js_timeout_ms = if bridge_active { 165_000 } else { 90_000 };
+
+            let mut emitted_any = false;
+            for attempt in 0..2 {
+                if out_tx.is_closed() {
+                    return;
+                }
+                if attempt > 0 {
+                    if let Err(e) = Self::ensure_muse_ws_ready(&cmd_tx, true).await {
+                        let _ = out_tx.send(Err(e)).await;
+                        return;
+                    }
+                }
+                let job_id = Uuid::new_v4().to_string();
+                let cfg = json!({
+                    "jobId": job_id,
+                    "prompt": req.prompt,
+                    "newSideChat": req.new_side_chat || attempt > 0,
+                    "timeoutMs": js_timeout_ms,
+                    "approvedBridgeHost": approved_host,
+                });
+                let expr = format!("window.__omniMuseWire.dispatch({cfg})");
+                let (ev_tx, mut ev_rx) = mpsc::channel(128);
+                if cmd_tx
+                    .send(ProviderPageCmd::DispatchJob {
+                        job_id: job_id.clone(),
+                        expression: expr,
+                        tx: ev_tx,
+                    })
+                    .await
+                    .is_err()
+                {
+                    let _ = out_tx.send(Err("Muse warm tab terputus".to_owned())).await;
+                    return;
+                }
+
+                let turn_deadline = tokio::time::Instant::now() + Duration::from_secs(turn_max_secs);
+                let mut idle_deadline = tokio::time::Instant::now() + Duration::from_secs(first_idle_secs);
+                let retry_ws_stale: bool;
+
+                loop {
+                    tokio::select! {
+                        _ = out_tx.closed() => {
                             let _ = cmd_tx.try_send(ProviderPageCmd::AbortJob {
-                                expression: "window.__omniMuseWire.cancelActive()".to_owned(),
+                                expression: "window.__omniMuseWire && window.__omniMuseWire.cancelActive()".to_owned(),
                             });
+                            let _ = cmd_tx.try_send(ProviderPageCmd::CancelJob { job_id: job_id.clone() });
                             return;
                         }
+                        _ = tokio::time::sleep_until(idle_deadline) => {
+                            let _ = cmd_tx.try_send(ProviderPageCmd::AbortJob {
+                                expression: "window.__omniMuseWire && window.__omniMuseWire.cancelActive()".to_owned(),
+                            });
+                            let _ = cmd_tx.try_send(ProviderPageCmd::CancelJob { job_id: job_id.clone() });
+                            if emitted_any {
+                                let _ = out_tx.send(Ok(StreamEvent::Done)).await;
+                                return;
+                            }
+                            if attempt == 0 {
+                                retry_ws_stale = true;
+                                break;
+                            }
+                            let _ = out_tx
+                                .send(Err("Timeout menunggu respons Muse (Noise WebSocket tidak merespons)".to_owned()))
+                                .await;
+                            return;
+                        }
+                        _ = tokio::time::sleep_until(turn_deadline) => {
+                            let _ = cmd_tx.try_send(ProviderPageCmd::AbortJob {
+                                expression: "window.__omniMuseWire && window.__omniMuseWire.cancelActive()".to_owned(),
+                            });
+                            let _ = cmd_tx.try_send(ProviderPageCmd::CancelJob { job_id: job_id.clone() });
+                            if emitted_any {
+                                let _ = out_tx.send(Ok(StreamEvent::Done)).await;
+                            } else {
+                                let _ = out_tx
+                                    .send(Err("Timeout batas waktu giliran Muse tercapai".to_owned()))
+                                    .await;
+                            }
+                            return;
+                        }
+                        maybe_ev = ev_rx.recv() => {
+                            let Some(ev) = maybe_ev else {
+                                let _ = cmd_tx.try_send(ProviderPageCmd::CancelJob { job_id: job_id.clone() });
+                                if emitted_any {
+                                    let _ = out_tx.send(Ok(StreamEvent::Done)).await;
+                                    return;
+                                }
+                                if attempt == 0 {
+                                    retry_ws_stale = true;
+                                    break;
+                                }
+                                let _ = out_tx
+                                    .send(Err("Muse stream terputus sebelum selesai".to_owned()))
+                                    .await;
+                                return;
+                            };
+                            let t = ev.get("t").and_then(Value::as_str).unwrap_or("");
+                            match t {
+                                "delta" => {
+                                    if let Some(txt) = ev.get("text").and_then(Value::as_str)
+                                        && !txt.is_empty()
+                                    {
+                                        emitted_any = true;
+                                        idle_deadline = tokio::time::Instant::now() + Duration::from_secs(next_idle_secs);
+                                        if out_tx.send(Ok(StreamEvent::Delta(txt.to_owned()))).await.is_err()
+                                        {
+                                            let _ = cmd_tx.try_send(ProviderPageCmd::AbortJob {
+                                                expression: "window.__omniMuseWire && window.__omniMuseWire.cancelActive()".to_owned(),
+                                            });
+                                            let _ = cmd_tx.try_send(ProviderPageCmd::CancelJob { job_id: job_id.clone() });
+                                            return;
+                                        }
+                                    }
+                                }
+                                "done" => {
+                                    let _ = cmd_tx.try_send(ProviderPageCmd::CancelJob { job_id: job_id.clone() });
+                                    let _ = out_tx.send(Ok(StreamEvent::Done)).await;
+                                    return;
+                                }
+                                "err" => {
+                                    let _ = cmd_tx.try_send(ProviderPageCmd::CancelJob { job_id: job_id.clone() });
+                                    let code = ev.get("code").and_then(Value::as_str).unwrap_or("");
+                                    if matches!(code, "ws_stale" | "page_reloaded") && !emitted_any && attempt == 0 {
+                                        retry_ws_stale = true;
+                                        break;
+                                    }
+                                    let msg = ev.get("message").and_then(Value::as_str).unwrap_or("Muse error");
+                                    let _ = out_tx.send(Err(msg.to_owned())).await;
+                                    return;
+                                }
+                                _ => {}
+                            }
+                        }
                     }
-                    "done" => {
-                        let _ = out_tx.send(Ok(StreamEvent::Done)).await;
-                        return;
-                    }
-                    "err" => {
-                        let msg = ev.get("message").and_then(Value::as_str).unwrap_or("Muse error");
-                        let _ = out_tx.send(Err(msg.to_owned())).await;
-                        return;
-                    }
-                    _ => {}
+                }
+                if !retry_ws_stale {
+                    return;
                 }
             }
         });
@@ -2307,7 +2972,8 @@ async fn spawn_provider_ws_worker(
                                 "method": "Runtime.evaluate",
                                 "params": { "expression": expression, "awaitPromise": true, "returnByValue": true }
                             }).to_string();
-                            if ws_sink.send(Message::Text(msg.into())).await.is_err() {
+                            if let Err(e) = ws_sink.send(Message::Text(msg.into())).await {
+                                eprintln!("[web_providers] ws_sink send err (EvalJson): {e}");
                                 break;
                             }
                         }
@@ -2319,9 +2985,13 @@ async fn spawn_provider_ws_worker(
                                 "method": "Runtime.evaluate",
                                 "params": { "expression": expression, "awaitPromise": false, "returnByValue": false }
                             }).to_string();
-                            if ws_sink.send(Message::Text(msg.into())).await.is_err() {
+                            if let Err(e) = ws_sink.send(Message::Text(msg.into())).await {
+                                eprintln!("[web_providers] ws_sink send err (EvalJson): {e}");
                                 break;
                             }
+                        }
+                        ProviderPageCmd::CancelJob { job_id } => {
+                            job_streams.remove(&job_id);
                         }
                         ProviderPageCmd::AbortJob { expression } => {
                             let id = id_counter.fetch_add(1, Ordering::Relaxed);
@@ -2340,7 +3010,8 @@ async fn spawn_provider_ws_worker(
                                 "method": method,
                                 "params": params,
                             }).to_string();
-                            if ws_sink.send(Message::Text(msg.into())).await.is_err() {
+                            if let Err(e) = ws_sink.send(Message::Text(msg.into())).await {
+                                eprintln!("[web_providers] ws_sink send err (EvalJson): {e}");
                                 break;
                             }
                         }
@@ -2348,7 +3019,21 @@ async fn spawn_provider_ws_worker(
                     }
                 }
                 maybe_ws = ws_rx.next() => {
-                    let Some(Ok(frame)) = maybe_ws else { break; };
+                    let frame = match maybe_ws {
+                        Some(Ok(f)) => f,
+                        Some(Err(e)) => {
+                            eprintln!("[web_providers] CDP ws_rx error: {e}");
+                            break;
+                        }
+                        None => {
+                            eprintln!("[web_providers] CDP ws_rx EOF (closed by browser)");
+                            break;
+                        }
+                    };
+                    if let Message::Close(cf) = &frame {
+                        eprintln!("[web_providers] CDP ws_rx Close frame: {cf:?}");
+                        break;
+                    }
                     if let Message::Text(txt) = frame
                         && let Ok(val) = serde_json::from_str::<Value>(&txt)
                     {
@@ -2375,6 +3060,20 @@ async fn spawn_provider_ws_worker(
                             }
                             if done_or_err {
                                 job_streams.remove(jid);
+                            }
+                        } else if val.get("method").and_then(Value::as_str) == Some("Page.frameNavigated")
+                            && val.pointer("/params/frame/parentId").is_none()
+                        {
+                            // Full top-level navigation/reload invalidates any in-flight DOM observers;
+                            // drain job_streams immediately so callers never deadlock on ev_rx.recv().
+                            for (jid, tx) in job_streams.drain() {
+                                let _ = tx.try_send(json!({
+                                    "job_id": jid,
+                                    "t": "err",
+                                    "code": "page_reloaded",
+                                    "status": 503,
+                                    "message": "Muse page reloaded"
+                                }));
                             }
                         }
                     }

@@ -65,6 +65,12 @@ pub struct MuseBridgeConfig {
     pub allow_direct_proxy: bool,
     #[serde(default = "default_true")]
     pub batch_tool_enabled: bool,
+    /// Last MCP URL for which one or more Muse accounts completed pairing (persists across restarts for permanent URLs).
+    #[serde(default)]
+    pub paired_url: String,
+    /// Muse account IDs that have completed pairing for `paired_url`.
+    #[serde(default)]
+    pub paired_account_ids: Vec<String>,
 }
 
 fn default_execution_mode() -> String {
@@ -95,6 +101,8 @@ impl Default for MuseBridgeConfig {
             allow_direct_shell: false,
             allow_direct_proxy: true,
             batch_tool_enabled: true,
+            paired_url: String::new(),
+            paired_account_ids: Vec::new(),
         }
     }
 }
@@ -181,6 +189,7 @@ pub struct MuseBridgeState {
     pairing_stage: RwLock<String>,
     pairing_error: RwLock<Option<String>>,
     pairing_completed_at: AtomicU64,
+    paired_accounts: RwLock<HashMap<String, u64>>,
 }
 
 impl MuseBridgeState {
@@ -215,6 +224,7 @@ impl MuseBridgeState {
             pairing_stage: RwLock::new(String::new()),
             pairing_error: RwLock::new(None),
             pairing_completed_at: AtomicU64::new(0),
+            paired_accounts: RwLock::new(HashMap::new()),
         }
     }
 
@@ -318,6 +328,7 @@ impl MuseBridgeState {
         {
             return false;
         }
+        self.last_muse_seen_epoch.store(0, Ordering::Relaxed);
         if let Ok(mut s) = self.pairing_stage.write() {
             *s = initial_stage.to_owned();
         }
@@ -356,6 +367,46 @@ impl MuseBridgeState {
         if let Ok(mut e) = self.pairing_error.write() {
             *e = None;
         }
+        if let Ok(mut p) = self.paired_accounts.write() {
+            p.clear();
+        }
+    }
+
+    pub fn mark_account_paired(&self, account_id: &str, mcp_url: Option<&str>) {
+        if let Ok(mut p) = self.paired_accounts.write() {
+            p.insert(account_id.to_owned(), unix_now_secs());
+        }
+        if let Some(url) = mcp_url.map(str::trim).filter(|u| !u.is_empty()) {
+            let mut cfg = self.config.write().unwrap_or_else(|e| e.into_inner());
+            if cfg.paired_url != url {
+                cfg.paired_url = url.to_owned();
+                cfg.paired_account_ids.clear();
+            }
+            if !cfg.paired_account_ids.iter().any(|id| id == account_id) {
+                cfg.paired_account_ids.push(account_id.to_owned());
+            }
+            let _ = self.persist_config_locked(&cfg);
+        }
+    }
+
+    pub fn paired_at_for_account(&self, account_id: &str) -> Option<u64> {
+        self.paired_accounts
+            .read()
+            .ok()
+            .and_then(|p| p.get(account_id).copied())
+    }
+
+    pub fn is_account_paired(&self, account_id: &str, current_mcp_url: Option<&str>) -> bool {
+        if self.paired_at_for_account(account_id).is_some() {
+            return true;
+        }
+        let Some(cur) = current_mcp_url.map(str::trim).filter(|u| !u.is_empty()) else {
+            return false;
+        };
+        let cfg = self.config();
+        !cfg.paired_url.is_empty()
+            && cfg.paired_url == cur
+            && cfg.paired_account_ids.iter().any(|id| id == account_id)
     }
 
     pub fn increment_total_calls(&self) -> u64 {
@@ -777,6 +828,12 @@ impl MuseBridgeState {
         parsed.host_str().map(str::to_ascii_lowercase)
     }
 
+    pub fn effective_public_host_with_tunnel(&self, tunnel: &TunnelStatus) -> Option<String> {
+        let url = self.effective_mcp_url(tunnel)?;
+        let parsed = url::Url::parse(url.trim()).ok()?;
+        parsed.host_str().map(str::to_ascii_lowercase)
+    }
+
     pub fn build_pairing_prompt(&self, mcp_url: &str) -> String {
         let cfg = self.config();
         let mode_note = if cfg.execution_mode == "native_ide_relay" {
@@ -785,11 +842,19 @@ impl MuseBridgeState {
             "Mode Direct Bridge + Live Progress aktif dengan allowlist ketat (utamakan agy_batch untuk meminimalkan jumlah round-trip)."
         };
         format!(
-            "Pasang custom MCP server bernama \"agy-omni-bridge\" dengan Streamable HTTP URL:\n{mcp_url}\nGunakan autentikasi Header Authorization: Bearer <token yang akan saya masukkan lewat Secure Vault>.\n{mode_note}\nSetelah saya memasukkan token di Secure Vault dan menyetujui akses domain, silakan jalankan list-tools untuk memverifikasi koneksinya."
+            "Pasang ulang (re-register) custom MCP server bernama \"agy-omni-bridge\" dengan Streamable HTTP URL:\n{mcp_url}\nWAJIB tampilkan kartu Connect Secure Vault baru agar saya dapat memasukkan ulang Header Authorization: Bearer <token> yang terikat ke domain tersebut (jika konektor agy-omni-bridge sudah ada dengan domain lama, hapus/timpa konfigurasinya dan tetap tampilkan kartu Connect Secure Vault baru agar header Authorization terkirim ke domain baru ini).\n{mode_note}\nSetelah saya memasukkan token di Secure Vault dan menyetujui akses domain, silakan jalankan list-tools ke URL di atas untuk memverifikasi koneksinya."
         )
     }
 
     pub async fn status_json(&self, tunnel: &TunnelStatus) -> Value {
+        self.status_json_with_accounts(tunnel, Vec::new()).await
+    }
+
+    pub async fn status_json_with_accounts(
+        &self,
+        tunnel: &TunnelStatus,
+        muse_accounts: Vec<Value>,
+    ) -> Value {
         let cfg = self.config();
         let mcp_url = self.effective_mcp_url(tunnel);
         let last_seen = self.last_muse_seen_epoch.load(Ordering::Relaxed);
@@ -828,7 +893,11 @@ impl MuseBridgeState {
             .ok()
             .and_then(|g| g.clone());
         let pairing_completed_at = self.pairing_completed_at.load(Ordering::Relaxed);
-        let paired = last_seen > 0;
+        let persisted_paired_for_url = mcp_url
+            .as_deref()
+            .map(|u| !u.is_empty() && cfg.paired_url == u && !cfg.paired_account_ids.is_empty())
+            .unwrap_or(false);
+        let paired = last_seen > 0 || (pairing_completed_at == 0 && persisted_paired_for_url);
         let pairing_status = if pairing_in_progress {
             "pairing"
         } else if paired {
@@ -851,6 +920,7 @@ impl MuseBridgeState {
             "pairing_stage": pairing_stage,
             "pairing_error": pairing_error,
             "pairing_completed_at": pairing_completed_at,
+            "muse_accounts": muse_accounts,
             "execution_mode": cfg.execution_mode,
             "transport": cfg.transport,
             "custom_public_url": cfg.custom_public_url,
