@@ -955,7 +955,7 @@ pub fn clean_path_for_chromium(path: &Path) -> String {
     raw
 }
 
-fn is_profile_locked(profile_dir: &Path) -> bool {
+pub(crate) fn is_profile_locked(profile_dir: &Path) -> bool {
     let lockfile = profile_dir.join("lockfile");
     if lockfile.exists() {
         // On Windows, a stale lockfile can be opened for write/delete; an active Chrome lock cannot.
@@ -978,7 +978,7 @@ fn is_profile_locked(profile_dir: &Path) -> bool {
     profile_dir.join("SingletonLock").exists()
 }
 
-async fn wait_for_profile_unlock(profile_dir: &Path, timeout: Duration) -> bool {
+pub(crate) async fn wait_for_profile_unlock(profile_dir: &Path, timeout: Duration) -> bool {
     let deadline = Instant::now() + timeout;
     loop {
         if !is_profile_locked(profile_dir) {
@@ -993,7 +993,7 @@ async fn wait_for_profile_unlock(profile_dir: &Path, timeout: Duration) -> bool 
 
 /// Terminates ONLY orphaned Chromium/Edge/Brave processes whose command line references
 /// this exact `profile_dir` (never touches the user's normal browsing session).
-async fn release_stale_profile_processes(profile_dir: &Path) {
+pub(crate) async fn release_stale_profile_processes(profile_dir: &Path) {
     let needle = clean_path_for_chromium(profile_dir);
     if needle.len() < 8 {
         return;

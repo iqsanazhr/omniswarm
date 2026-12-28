@@ -24,7 +24,10 @@ use uuid::Uuid;
 
 use crate::catalog::{AccountCatalog, AccountModel, RealtimeUsageQuota};
 use crate::cdp_renew::{find_chromium_binary, parse_devtools_active_port, sanitize_profile_id};
-use crate::cdp_transport::clean_path_for_chromium;
+use crate::cdp_transport::{
+    clean_path_for_chromium, is_profile_locked, release_stale_profile_processes,
+    wait_for_profile_unlock,
+};
 use crate::protocol::ConversationCursor;
 use crate::provider::StreamEvent;
 
@@ -967,8 +970,37 @@ const MUSE_WARM_JS: &str = r#"
   let activeObserver = null;
   let activeTimer = null;
 
+  function isLikelyMuseLoginScreen() {
+    const host = (location.hostname || '').toLowerCase();
+    const path = (location.pathname || '').toLowerCase();
+    if (host !== 'muse.ai' && !host.endsWith('.muse.ai')) return true;
+    if (path.includes('/login') || path.includes('/signin') || path.includes('/auth')) return true;
+    if (getComposer() || getThreadEl()) return false;
+    const btns = [...document.querySelectorAll('button, a')];
+    return btns.some((b) => /^(sign in|log in|continue with meta|continue with google|continue with email)/i.test((b.innerText || '').trim()));
+  }
+
   window.__omniMuseWire = {
-    sync() {
+    async sync(maxWaitMs = 18000) {
+      const deadline = Date.now() + Math.max(1000, Number(maxWaitMs) || 18000);
+      let loginScreenSince = 0;
+      while (Date.now() < deadline) {
+        const authed = Boolean(getComposer() || getThreadEl());
+        if (authed) {
+          return {
+            authenticated: true,
+            url: location.href,
+            title: document.title,
+          };
+        }
+        if (isLikelyMuseLoginScreen()) {
+          if (!loginScreenSince) loginScreenSince = Date.now();
+          if (Date.now() - loginScreenSince >= 3500) break;
+        } else {
+          loginScreenSince = 0;
+        }
+        await sleep(450);
+      }
       return {
         authenticated: Boolean(getComposer() || getThreadEl()),
         url: location.href,
@@ -1615,8 +1647,12 @@ impl WebProviderEngine {
         }
     }
 
-    /// Launches a visible Chrome/Edge window for interactive login to OpenAI (`chatgpt.com`)
-    /// or Muse (`muse.ai`), waits until the user closes it, then headless-syncs account metadata.
+    /// Launches a visible Chrome/Edge window for interactive login to OpenAI (`chatgpt.com`),
+    /// Claude (`claude.ai`), or Muse (`muse.ai`), then headless-syncs account metadata.
+    ///
+    /// For Muse (`muse.ai`), attaches a loopback CDP port so OmniSwarm automatically detects
+    /// when the user lands on the authenticated Muse workspace and closes the login window
+    /// immediately without waiting for manual close (manual close still works at any time).
     pub async fn interactive_login_and_sync(
         &self,
         profile_id: &str,
@@ -1628,17 +1664,28 @@ impl WebProviderEngine {
             .map_err(|e| format!("failed to create profile dir: {e}"))?;
 
         self.stop_profile(profile_id).await;
+        release_stale_profile_processes(&profile_dir).await;
+        let _ = wait_for_profile_unlock(&profile_dir, Duration::from_secs(3)).await;
+
         let bin = find_chromium_binary()
             .ok_or_else(|| "Chrome/Edge/Brave tidak ditemukan di sistem".to_owned())?;
         let clean_profile = clean_path_for_chromium(&profile_dir);
+        let port_file = profile_dir.join("DevToolsActivePort");
+        let _ = std::fs::remove_file(&port_file);
 
+        let auto_detect_muse = provider == WebProviderKind::Muse;
         let mut cmd = Command::new(&bin);
         cmd.arg(format!("--user-data-dir={clean_profile}"))
             .arg("--no-first-run")
             .arg("--no-default-browser-check")
             .arg("--disable-background-mode")
-            .arg("--new-window")
-            .arg(provider.login_url())
+            .arg("--new-window");
+        if auto_detect_muse {
+            cmd.arg("--remote-debugging-port=0")
+                .arg("--remote-debugging-address=127.0.0.1")
+                .arg("--disable-blink-features=AutomationControlled");
+        }
+        cmd.arg(provider.login_url())
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null());
@@ -1648,19 +1695,70 @@ impl WebProviderEngine {
             .map_err(|e| format!("gagal meluncurkan {}: {e}", bin.display()))?;
 
         let deadline = Instant::now() + timeout;
+        let launched_at = Instant::now();
+        let mut last_probe_at = Instant::now();
+        let mut consecutive_authed: u8 = 0;
+        let mut cached_cdp: Option<(u16, String)> = None;
+
         loop {
             if let Ok(Some(_)) = child.try_wait() {
+                // On Windows, Chrome/Edge may delegate to a child process and exit the launcher
+                // immediately. Keep waiting while the profile lock is still held.
+                if launched_at.elapsed() < Duration::from_secs(4) && is_profile_locked(&profile_dir)
+                {
+                    if Instant::now() >= deadline {
+                        release_stale_profile_processes(&profile_dir).await;
+                        return Err("waktu tunggu login browser habis".to_owned());
+                    }
+                    tokio::time::sleep(Duration::from_millis(350)).await;
+                    continue;
+                }
                 break;
             }
+
+            if auto_detect_muse
+                && launched_at.elapsed() >= Duration::from_secs(2)
+                && last_probe_at.elapsed() >= Duration::from_millis(1000)
+            {
+                last_probe_at = Instant::now();
+                if cached_cdp.is_none()
+                    && let Ok(raw) = std::fs::read_to_string(&port_file)
+                    && let Ok(parsed) = parse_devtools_active_port(&raw)
+                {
+                    cached_cdp = Some(parsed);
+                }
+                if let Some((port, ref browser_ws_path)) = cached_cdp {
+                    if probe_muse_login_authenticated(port).await {
+                        consecutive_authed = consecutive_authed.saturating_add(1);
+                        if consecutive_authed >= 2 {
+                            // Give Chromium a moment to flush cookies & IndexedDB before closing.
+                            tokio::time::sleep(Duration::from_millis(1200)).await;
+                            close_cdp_browser(port, browser_ws_path).await;
+                            let _ = tokio::time::timeout(Duration::from_secs(4), child.wait()).await;
+                            let _ = child.kill().await;
+                            let _ = child.wait().await;
+                            break;
+                        }
+                    } else {
+                        consecutive_authed = 0;
+                    }
+                }
+            }
+
             if Instant::now() >= deadline {
                 let _ = child.kill().await;
                 let _ = child.wait().await;
+                release_stale_profile_processes(&profile_dir).await;
                 return Err("waktu tunggu login browser habis".to_owned());
             }
             tokio::time::sleep(Duration::from_millis(250)).await;
         }
 
         tokio::time::sleep(Duration::from_millis(800)).await;
+        if !wait_for_profile_unlock(&profile_dir, Duration::from_secs(5)).await {
+            release_stale_profile_processes(&profile_dir).await;
+            let _ = wait_for_profile_unlock(&profile_dir, Duration::from_secs(3)).await;
+        }
         self.sync_profile(profile_id, provider).await
     }
 
@@ -1675,7 +1773,7 @@ impl WebProviderEngine {
                 format!("(async () => {{ if (!window.__omniOpenAiWire) {{ {OPENAI_DIRECT_WIRE_JS} }} return await window.__omniOpenAiWire.sync(); }})()")
             }
             WebProviderKind::Muse => {
-                format!("(async () => {{ if (!window.__omniMuseWire) {{ {MUSE_WARM_JS} }} return window.__omniMuseWire.sync(); }})()")
+                format!("(async () => {{ if (!window.__omniMuseWire) {{ {MUSE_WARM_JS} }} return await window.__omniMuseWire.sync(18000); }})()")
             }
             WebProviderKind::Claude => {
                 format!("(async () => {{ if (!window.__omniClaudeWire) {{ {CLAUDE_DIRECT_WIRE_JS} }} return await window.__omniClaudeWire.sync(); }})()")
@@ -1690,7 +1788,7 @@ impl WebProviderEngine {
             })
             .await
             .map_err(|_| "provider page channel closed".to_owned())?;
-        let val = tokio::time::timeout(Duration::from_secs(20), rx)
+        let val = tokio::time::timeout(Duration::from_secs(30), rx)
             .await
             .map_err(|_| "sync timeout".to_owned())?
             .map_err(|_| "sync reply dropped".to_owned())??;
@@ -2991,83 +3089,94 @@ async fn spawn_provider_headless(profile_dir: &Path) -> Result<(Child, u16, WinJ
         .ok_or_else(|| "no Chrome/Edge/Brave binary found".to_owned())?;
     let clean_profile = clean_path_for_chromium(profile_dir);
     let port_file = profile_dir.join("DevToolsActivePort");
-    let _ = std::fs::remove_file(&port_file);
+    let mut last_err = "timed out waiting for DevToolsActivePort".to_owned();
 
-    let use_headless = std::env::var("GEMINI_OMNI_CHROME_HEADLESS")
-        .map(|v| !matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "false" | "no"))
-        .unwrap_or(true);
-
-    let mut cmd = Command::new(&bin);
-    if use_headless {
-        cmd.arg("--headless=new");
-    }
-    #[cfg(target_os = "linux")]
-    {
-        cmd.arg("--password-store=basic");
-    }
-    cmd.arg("--disable-gpu")
-        .arg("--disable-blink-features=AutomationControlled")
-        .arg("--window-size=1280,860")
-        .arg("--disable-background-timer-throttling")
-        .arg("--disable-renderer-backgrounding")
-        .arg("--disable-backgrounding-occluded-windows")
-        .arg("--disable-sync")
-        .arg("--disable-default-apps")
-        .arg("--disable-translate")
-        .arg("--disable-extensions")
-        .arg("--mute-audio")
-        .arg("--no-first-run")
-        .arg("--no-default-browser-check")
-        .arg("--remote-debugging-port=0")
-        .arg("--remote-debugging-address=127.0.0.1")
-        .arg(format!("--user-data-dir={clean_profile}"))
-        .arg("about:blank")
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null());
-    #[cfg(windows)]
-    {
-        cmd.creation_flags(0x0800_0000);
-    }
-
-    let mut child = cmd
-        .spawn()
-        .map_err(|e| format!("failed to spawn headless browser: {e}"))?;
-
-    #[cfg(windows)]
-    let win_job: WinJob = {
-        let mut assigned = None;
-        if let Ok(job) = win32job::Job::create() {
-            let mut info = win32job::ExtendedLimitInfo::new();
-            info.limit_kill_on_job_close();
-            if job.set_extended_limit_info(&info).is_ok()
-                && let Some(raw_h) = child.raw_handle()
-            {
-                let _ = job.assign_process(raw_h as isize);
-                assigned = Some(job);
-            }
+    for attempt in 0..2 {
+        if attempt > 0 || is_profile_locked(profile_dir) {
+            release_stale_profile_processes(profile_dir).await;
+            let _ = wait_for_profile_unlock(profile_dir, Duration::from_secs(3)).await;
         }
-        assigned
-    };
-    #[cfg(not(windows))]
-    let win_job: WinJob = ();
+        let _ = std::fs::remove_file(&port_file);
 
-    let deadline = Instant::now() + Duration::from_secs(15);
-    loop {
-        if let Ok(Some(st)) = child.try_wait() {
-            return Err(format!("headless browser exited early ({st})"));
+        let use_headless = std::env::var("GEMINI_OMNI_CHROME_HEADLESS")
+            .map(|v| !matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "false" | "no"))
+            .unwrap_or(true);
+
+        let mut cmd = Command::new(&bin);
+        if use_headless {
+            cmd.arg("--headless=new");
         }
-        if let Ok(raw) = std::fs::read_to_string(&port_file)
-            && let Ok((port, _)) = parse_devtools_active_port(&raw)
+        #[cfg(target_os = "linux")]
         {
-            return Ok((child, port, win_job));
+            cmd.arg("--password-store=basic");
         }
-        if Instant::now() >= deadline {
-            let _ = child.kill().await;
-            return Err("timed out waiting for DevToolsActivePort".to_owned());
+        cmd.arg("--disable-gpu")
+            .arg("--disable-blink-features=AutomationControlled")
+            .arg("--window-size=1280,860")
+            .arg("--disable-background-timer-throttling")
+            .arg("--disable-renderer-backgrounding")
+            .arg("--disable-backgrounding-occluded-windows")
+            .arg("--disable-sync")
+            .arg("--disable-default-apps")
+            .arg("--disable-translate")
+            .arg("--disable-extensions")
+            .arg("--mute-audio")
+            .arg("--no-first-run")
+            .arg("--no-default-browser-check")
+            .arg("--remote-debugging-port=0")
+            .arg("--remote-debugging-address=127.0.0.1")
+            .arg(format!("--user-data-dir={clean_profile}"))
+            .arg("about:blank")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        #[cfg(windows)]
+        {
+            cmd.creation_flags(0x0800_0000);
         }
-        tokio::time::sleep(Duration::from_millis(120)).await;
+
+        let mut child = cmd
+            .spawn()
+            .map_err(|e| format!("failed to spawn headless browser: {e}"))?;
+
+        #[cfg(windows)]
+        let win_job: WinJob = {
+            let mut assigned = None;
+            if let Ok(job) = win32job::Job::create() {
+                let mut info = win32job::ExtendedLimitInfo::new();
+                info.limit_kill_on_job_close();
+                if job.set_extended_limit_info(&info).is_ok()
+                    && let Some(raw_h) = child.raw_handle()
+                {
+                    let _ = job.assign_process(raw_h as isize);
+                    assigned = Some(job);
+                }
+            }
+            assigned
+        };
+        #[cfg(not(windows))]
+        let win_job: WinJob = ();
+
+        let deadline = Instant::now() + Duration::from_secs(25);
+        let failed_reason = loop {
+            if let Ok(Some(st)) = child.try_wait() {
+                break format!("headless browser exited early ({st})");
+            }
+            if let Ok(raw) = std::fs::read_to_string(&port_file)
+                && let Ok((port, _)) = parse_devtools_active_port(&raw)
+            {
+                return Ok((child, port, win_job));
+            }
+            if Instant::now() >= deadline {
+                let _ = child.kill().await;
+                let _ = child.wait().await;
+                break "timed out waiting for DevToolsActivePort".to_owned();
+            }
+            tokio::time::sleep(Duration::from_millis(120)).await;
+        };
+        last_err = failed_reason;
     }
+    Err(last_err)
 }
 
 async fn resolve_page_ws(port: u16) -> Result<(String, String), String> {
@@ -3140,8 +3249,10 @@ async fn spawn_provider_ws_worker(
     }
     let _ = send_cdp("Page.navigate", json!({ "url": provider.warm_url() })).await?;
 
-    // Wait briefly for page DOM & scripts to settle, then ensure runtime bootstrap is installed
-    tokio::time::sleep(Duration::from_secs(4)).await;
+    // Wait briefly for page DOM & scripts to settle, then ensure runtime bootstrap is installed.
+    // Muse uses an active hydration polling loop inside `sync(18000)`, so it only needs a short settle.
+    let settle_ms = if provider == WebProviderKind::Muse { 1500 } else { 4000 };
+    tokio::time::sleep(Duration::from_millis(settle_ms)).await;
     let _ = send_cdp(
         "Runtime.evaluate",
         json!({ "expression": bootstrap_js, "awaitPromise": false, "returnByValue": false }),
@@ -3278,4 +3389,116 @@ async fn spawn_provider_ws_worker(
     });
 
     Ok((cmd_tx, alive))
+}
+
+fn is_muse_app_url(raw_url: &str) -> bool {
+    let Ok(parsed) = url::Url::parse(raw_url) else {
+        return false;
+    };
+    let Some(host) = parsed.host_str().map(str::to_ascii_lowercase) else {
+        return false;
+    };
+    if host != "muse.ai" && !host.ends_with(".muse.ai") {
+        return false;
+    }
+    let path = parsed.path().to_ascii_lowercase();
+    !path.contains("/login") && !path.contains("/signin") && !path.contains("/auth")
+}
+
+async fn probe_muse_login_authenticated(port: u16) -> bool {
+    let Ok(client) = reqwest::Client::builder()
+        .no_proxy()
+        .timeout(Duration::from_secs(2))
+        .build()
+    else {
+        return false;
+    };
+    let Ok(resp) = client.get(format!("http://127.0.0.1:{port}/json/list")).send().await else {
+        return false;
+    };
+    let Ok(Value::Array(pages)) = resp.json::<Value>().await else {
+        return false;
+    };
+    let Some(page_ws) = pages.iter().find_map(|p| {
+        if p.get("type").and_then(Value::as_str) != Some("page") {
+            return None;
+        }
+        let page_url = p.get("url").and_then(Value::as_str).unwrap_or("");
+        if !is_muse_app_url(page_url) {
+            return None;
+        }
+        p.get("webSocketDebuggerUrl").and_then(Value::as_str).map(str::to_owned)
+    }) else {
+        return false;
+    };
+
+    let Ok(Ok((mut ws, _))) = tokio::time::timeout(Duration::from_secs(2), connect_async(&page_ws)).await else {
+        return false;
+    };
+    let expr = r#"(() => {
+        const host = (location.hostname || '').toLowerCase();
+        const path = (location.pathname || '').toLowerCase();
+        if ((host !== 'muse.ai' && !host.endsWith('.muse.ai')) || path.includes('/login') || path.includes('/signin') || path.includes('/auth')) return false;
+        return Boolean(
+            document.querySelector('textarea[placeholder="Message"]')
+            || document.querySelector('[role="region"][aria-label="Chat thread"]')
+        );
+    })()"#;
+    let req = json!({
+        "id": 1,
+        "method": "Runtime.evaluate",
+        "params": { "expression": expr, "returnByValue": true }
+    })
+    .to_string();
+    if ws.send(Message::Text(req.into())).await.is_err() {
+        return false;
+    }
+    let res = tokio::time::timeout(Duration::from_secs(2), async {
+        while let Some(Ok(frame)) = ws.next().await {
+            if let Message::Text(txt) = frame
+                && let Ok(val) = serde_json::from_str::<Value>(&txt)
+                && val.get("id").and_then(Value::as_u64) == Some(1)
+            {
+                return val.pointer("/result/result/value").and_then(Value::as_bool).unwrap_or(false);
+            }
+        }
+        false
+    })
+    .await
+    .unwrap_or(false);
+    let _ = ws.close(None).await;
+    res
+}
+
+async fn close_cdp_browser(port: u16, browser_ws_path: &str) {
+    let browser_ws = format!("ws://127.0.0.1:{port}{browser_ws_path}");
+    if let Ok(Ok((mut ws, _))) = tokio::time::timeout(Duration::from_secs(2), connect_async(&browser_ws)).await {
+        let req = json!({ "id": 1, "method": "Browser.close", "params": {} }).to_string();
+        let _ = ws.send(Message::Text(req.into())).await;
+        let _ = tokio::time::timeout(Duration::from_millis(600), ws.next()).await;
+        let _ = ws.close(None).await;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_is_muse_app_url_filters_auth_redirects() {
+        assert!(is_muse_app_url("https://muse.ai/"));
+        assert!(is_muse_app_url("https://muse.ai/chat/abc"));
+        assert!(is_muse_app_url("https://app.muse.ai/"));
+        assert!(!is_muse_app_url("https://muse.ai/login"));
+        assert!(!is_muse_app_url("https://muse.ai/auth/callback"));
+        assert!(!is_muse_app_url("https://auth.meta.com/login"));
+        assert!(!is_muse_app_url("https://accounts.google.com/o/oauth2/auth"));
+        assert!(!is_muse_app_url("about:blank"));
+    }
+
+    #[test]
+    fn test_muse_warm_js_uses_async_hydration_sync() {
+        assert!(MUSE_WARM_JS.contains("async sync(maxWaitMs = 18000)"));
+        assert!(MUSE_WARM_JS.contains("isLikelyMuseLoginScreen"));
+    }
 }
