@@ -52,8 +52,10 @@ pub use models::{
     think_mode_to_level_name,
 };
 pub use multimodal::{
-    DownloadedImage, detect_file_mime, detect_image_mime, download_generated_image,
-    parse_page_tokens_from_html, resolve_image_input, upload_file_scotty, upload_image_scotty,
+    DownloadedImage, WebChannelAttachment, detect_file_mime, detect_image_mime,
+    download_generated_image, lookup_webchannel_attachment, parse_page_tokens_from_html,
+    record_uploaded_attachment_metadata, resolve_image_input, upload_file_scotty,
+    upload_image_scotty,
 };
 pub use protocol::{
     ConversationCursor, GeminiError, WrbStreamParser, clean_text, compute_incremental_delta,

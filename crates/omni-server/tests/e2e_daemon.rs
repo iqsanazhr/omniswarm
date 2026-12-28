@@ -848,9 +848,9 @@ async fn test_e2e_maintenance_and_gateway_image_limit() {
     let rss = maint_body["daemon_rss_mb"].as_f64().unwrap();
     assert!(rss.is_finite() && rss >= 0.0);
 
-    // 2. OpenAI /v1/chat/completions rejects > 6 image attachments with 400 Bad Request
+    // 2. OpenAI /v1/chat/completions rejects > 64 image attachments (hard cap) with 400 Bad Request
     let mut openai_parts = vec![json!({"type": "text", "text": "Compare these images"})];
-    for _ in 0..7 {
+    for _ in 0..65 {
         openai_parts.push(json!({
             "type": "image_url",
             "image_url": {"url": "data:image/png;base64,iVBORw0KGgo="}
@@ -870,13 +870,13 @@ async fn test_e2e_maintenance_and_gateway_image_limit() {
     let oai_body: Value = oai_resp.json().await.unwrap();
     let oai_msg = oai_body["error"]["message"].as_str().unwrap_or("");
     assert!(
-        oai_msg.contains("too many image attachments") && oai_msg.contains("max 6"),
+        oai_msg.contains("too many image attachments") && oai_msg.contains("max 64"),
         "unexpected error message: {oai_msg}"
     );
 
-    // 3. Google /v1beta/models/{model}:generateContent rejects > 6 inlineData images with 400
+    // 3. Google /v1beta/models/{model}:generateContent rejects > 64 inlineData images with 400
     let mut google_parts = vec![json!({"text": "Analyze these images"})];
-    for _ in 0..7 {
+    for _ in 0..65 {
         google_parts.push(json!({
             "inlineData": {
                 "mimeType": "image/png",
@@ -899,7 +899,7 @@ async fn test_e2e_maintenance_and_gateway_image_limit() {
     let goog_body: Value = goog_resp.json().await.unwrap();
     let goog_msg = goog_body["error"]["message"].as_str().unwrap_or("");
     assert!(
-        goog_msg.contains("too many image attachments") && goog_msg.contains("max 6"),
+        goog_msg.contains("too many image attachments") && goog_msg.contains("max 64"),
         "unexpected error message: {goog_msg}"
     );
 

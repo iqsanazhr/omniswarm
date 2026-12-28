@@ -1083,15 +1083,19 @@ impl GeminiWebClient {
 
                     // Tier 1A Primary Fast-Path: Gemini Web 2026 Native WebChannel (`executeGraphqlStream`)
                     // inside the warm Chromium tab (2-5s latency vs 30-75s legacy StreamGenerate).
-                    // Automatically falls back to Tier 1B (`StreamGenerate`) if multimodal files are attached
-                    // or if WebChannel fails before emitting any tokens.
+                    // Supports both text-only and multimodal Scotty attachments (`query.attachments[].blob`)
+                    // across OXYGEN (`FEATURE_MODE_REMY`) and standard GGRAPH attempts.
                     let wc_enabled = std::env::var("GEMINI_OMNI_WEBCHANNEL_FASTPATH")
                         .map(|v| !matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "false" | "off"))
                         .unwrap_or(true);
                     let mut wc_attempted = false;
                     let mut wc_hit_canned = false;
+                    let wc_attachments: Vec<crate::multimodal::WebChannelAttachment> = req
+                        .file_refs
+                        .iter()
+                        .map(|r| crate::multimodal::lookup_webchannel_attachment(r))
+                        .collect();
                     if wc_enabled
-                        && req.file_refs.is_empty()
                         && let Some(ref acc) = native_acc
                         && let Some(auth_hdr) = crate::cookies::make_google_auth_header(
                             acc.sapisid.as_deref(),
@@ -1166,6 +1170,7 @@ impl GeminiWebClient {
                                 persisted_query_id: cached_sub_sig.clone(),
                                 model: active_resolved.name.clone(),
                                 account_id: Some(acc.id.clone()),
+                                attachments: wc_attachments.clone(),
                             };
                             if let Ok((mut chunk_rx, mut job_guard)) =
                                 native.dispatch_webchannel(&profile_id, wc_req).await

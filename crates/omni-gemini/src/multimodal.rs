@@ -1,9 +1,12 @@
-use std::sync::OnceLock;
-use std::time::Duration;
+use std::collections::HashMap;
+use std::sync::{Mutex, OnceLock};
+use std::time::{Duration, Instant};
 
 use omni_egress::{EgressPolicy, safe_fetch_bytes};
 use regex::Regex;
 use reqwest::Client;
+use serde::{Deserialize, Serialize};
+use sha1::{Digest, Sha1};
 
 use crate::cookies::{AccountSession, make_google_auth_header, unix_now_secs};
 pub use crate::tools_codec::ImageInput;
@@ -11,6 +14,79 @@ use crate::types::{GeminiError, GeneratedImage, PageTokens};
 
 pub const MAX_IMAGE_FETCH_BYTES: usize = 15 * 1024 * 1024;
 pub const MAX_GENERATED_IMAGE_BYTES: usize = 25 * 1024 * 1024;
+const SCOTTY_CACHE_TTL: Duration = Duration::from_secs(20 * 60);
+const SCOTTY_CACHE_MAX_ENTRIES: usize = 256;
+const FILE_REF_META_TTL: Duration = Duration::from_secs(24 * 3600);
+const FILE_REF_META_MAX_ENTRIES: usize = 512;
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct WebChannelAttachment {
+    pub blob_id: String,
+    pub mime_type: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+}
+
+fn scotty_upload_cache() -> &'static Mutex<HashMap<String, (String, Instant)>> {
+    static CACHE: OnceLock<Mutex<HashMap<String, (String, Instant)>>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn file_ref_meta_cache() -> &'static Mutex<HashMap<String, (String, Option<String>, Instant)>> {
+    static CACHE: OnceLock<Mutex<HashMap<String, (String, Option<String>, Instant)>>> =
+        OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+pub fn record_uploaded_attachment_metadata(
+    file_ref: &str,
+    mime_type: &str,
+    filename: Option<&str>,
+) {
+    if let Ok(mut guard) = file_ref_meta_cache().lock() {
+        if guard.len() >= FILE_REF_META_MAX_ENTRIES {
+            guard.retain(|_, (_, _, ts)| ts.elapsed() < FILE_REF_META_TTL);
+            if guard.len() >= FILE_REF_META_MAX_ENTRIES {
+                guard.clear();
+            }
+        }
+        guard.insert(
+            file_ref.to_owned(),
+            (
+                mime_type.to_owned(),
+                filename.map(str::to_owned),
+                Instant::now(),
+            ),
+        );
+    }
+}
+
+pub fn lookup_webchannel_attachment(file_ref: &str) -> WebChannelAttachment {
+    if let Ok(guard) = file_ref_meta_cache().lock()
+        && let Some((mime, name, ts)) = guard.get(file_ref)
+        && ts.elapsed() < FILE_REF_META_TTL
+    {
+        return WebChannelAttachment {
+            blob_id: file_ref.to_owned(),
+            mime_type: mime.clone(),
+            name: name.clone(),
+        };
+    }
+    WebChannelAttachment {
+        blob_id: file_ref.to_owned(),
+        mime_type: "image/jpeg".to_owned(),
+        name: None,
+    }
+}
+
+fn scotty_cache_key(account: Option<&AccountSession>, bytes: &[u8], mime_type: &str) -> String {
+    let mut hasher = Sha1::new();
+    hasher.update(bytes);
+    let digest = hasher.finalize();
+    let hex: String = digest.iter().map(|b| format!("{b:02x}")).collect();
+    let acc_id = account.map(|a| a.id.as_str()).unwrap_or("anon");
+    format!("{acc_id}|{mime_type}|{hex}")
+}
 
 pub fn detect_image_mime(bytes: &[u8], fallback: &str) -> String {
     if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
@@ -231,6 +307,17 @@ pub async fn upload_file_scotty(
     mime_type: &str,
     filename: Option<&str>,
 ) -> Result<String, GeminiError> {
+    let cache_key = scotty_cache_key(account, &bytes, mime_type);
+    if let Ok(guard) = scotty_upload_cache().lock()
+        && let Some((cached_ref, ts)) = guard.get(&cache_key)
+        && ts.elapsed() < SCOTTY_CACHE_TTL
+    {
+        let cached = cached_ref.clone();
+        drop(guard);
+        record_uploaded_attachment_metadata(&cached, mime_type, filename);
+        return Ok(cached);
+    }
+
     let push_id = account
         .and_then(|a| a.push_id.as_deref())
         .unwrap_or("feeds/mcudyrk2a4khkz");
@@ -317,6 +404,16 @@ pub async fn upload_file_scotty(
             "invalid Scotty file ref: {}",
             &file_ref[..file_ref.len().min(80)]
         )));
+    }
+    record_uploaded_attachment_metadata(&file_ref, mime_type, filename);
+    if let Ok(mut guard) = scotty_upload_cache().lock() {
+        if guard.len() >= SCOTTY_CACHE_MAX_ENTRIES {
+            guard.retain(|_, (_, ts)| ts.elapsed() < SCOTTY_CACHE_TTL);
+            if guard.len() >= SCOTTY_CACHE_MAX_ENTRIES {
+                guard.clear();
+            }
+        }
+        guard.insert(cache_key, (file_ref.clone(), Instant::now()));
     }
     Ok(file_ref)
 }

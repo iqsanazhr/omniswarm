@@ -784,7 +784,8 @@ fn responses_input_to_messages(req: &Value, include_instructions: bool) -> Vec<V
 }
 
 const MAX_BODY_BYTES: usize = 32 * 1024 * 1024;
-pub const MAX_GATEWAY_IMAGES: usize = 6;
+pub const MAX_GATEWAY_IMAGES: usize = 10;
+pub const HARD_MAX_GATEWAY_IMAGES: usize = 64;
 
 #[derive(Deserialize, Default)]
 pub struct ApiKeyQuery {
@@ -862,13 +863,13 @@ fn unauthorized() -> Response {
 
 async fn upload_gateway_images(
     state: &AppState,
-    images: Vec<ImageInput>,
+    mut images: Vec<ImageInput>,
     account_id: Option<&str>,
 ) -> Result<Vec<String>, Response> {
     if images.is_empty() {
         return Ok(Vec::new());
     }
-    if images.len() > MAX_GATEWAY_IMAGES {
+    if images.len() > HARD_MAX_GATEWAY_IMAGES {
         return Err((
             StatusCode::BAD_REQUEST,
             Json(json!({
@@ -876,36 +877,51 @@ async fn upload_gateway_images(
                     "message": format!(
                         "too many image attachments: {} (max {})",
                         images.len(),
-                        MAX_GATEWAY_IMAGES
+                        HARD_MAX_GATEWAY_IMAGES
                     )
                 }
             })),
         )
             .into_response());
     }
-    let policy = EgressPolicy::default();
-    let mut file_refs = Vec::with_capacity(images.len());
-    for img in images {
-        let (bytes, mime) = resolve_image_input(&img, &policy).await.map_err(|e| {
-            (
-                StatusCode::BAD_REQUEST,
-                Json(json!({"error": {"message": format!("invalid image attachment: {e}")}})),
-            )
-                .into_response()
-        })?;
-        // bytes is moved into upload_image and dropped immediately after Scotty upload completes
-        let file_ref = state
-            .web_client
-            .upload_image(account_id, bytes, &mime)
-            .await
-            .map_err(|e| {
+    // Sliding window: keep the latest MAX_GATEWAY_IMAGES attachments so long multi-turn
+    // conversations (e.g. reading 8-16 video frames) never lock up with a permanent HTTP 400.
+    if images.len() > MAX_GATEWAY_IMAGES {
+        let drop_count = images.len() - MAX_GATEWAY_IMAGES;
+        images.drain(0..drop_count);
+    }
+    use futures_util::stream::{self, StreamExt};
+    let acc_owned = account_id.map(str::to_owned);
+    let results: Vec<Result<String, Response>> = stream::iter(images.into_iter().map(|img| {
+        let acc_ref = acc_owned.clone();
+        async move {
+            let policy = EgressPolicy::default();
+            let (bytes, mime) = resolve_image_input(&img, &policy).await.map_err(|e| {
                 (
-                    StatusCode::BAD_GATEWAY,
-                    Json(json!({"error": {"message": format!("image upload failed: {e}")}})),
+                    StatusCode::BAD_REQUEST,
+                    Json(json!({"error": {"message": format!("invalid image attachment: {e}")}})),
                 )
                     .into_response()
             })?;
-        file_refs.push(file_ref);
+            state
+                .web_client
+                .upload_image(acc_ref.as_deref(), bytes, &mime)
+                .await
+                .map_err(|e| {
+                    (
+                        StatusCode::BAD_GATEWAY,
+                        Json(json!({"error": {"message": format!("image upload failed: {e}")}})),
+                    )
+                        .into_response()
+                })
+        }
+    }))
+    .buffered(4)
+    .collect()
+    .await;
+    let mut file_refs = Vec::with_capacity(results.len());
+    for res in results {
+        file_refs.push(res?);
     }
     Ok(file_refs)
 }

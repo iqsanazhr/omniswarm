@@ -84,6 +84,7 @@ pub struct NativeWebChannelRequest {
     pub persisted_query_id: String,
     pub model: String,
     pub account_id: Option<String>,
+    pub attachments: Vec<crate::multimodal::WebChannelAttachment>,
 }
 
 #[derive(Debug, Clone, Default, Serialize)]
@@ -508,6 +509,7 @@ impl NativeBrowserEngine {
             "mcpConnectorName": req.mcp_connector_name,
             "isConfirmationResponse": req.is_confirmation_response,
             "persistedQueryId": req.persisted_query_id,
+            "attachments": req.attachments,
         });
         let cfg_json = serde_json::to_string(&cfg_val).map_err(|e| e.to_string())?;
         cmd_tx
@@ -1229,7 +1231,7 @@ async fn ensure_gemini_page_target(port: u16, auth_user: &str) -> Result<(String
 }
 
 const HELPER_BOOTSTRAP_JS: &str = r#"(() => {
-  if (window.__omniNativeHelperVersion === 10) return true;
+  if (window.__omniNativeHelperVersion === 11) return true;
   window.__omniControllers = window.__omniControllers || new Map();
   window.__omniAbort = (jobId) => {
     const ctrl = window.__omniControllers.get(jobId);
@@ -1466,7 +1468,32 @@ const HELPER_BOOTSTRAP_JS: &str = r#"(() => {
           };
         }
 
-        const reqPrompt = Object.assign({}, reqObj, { query: { text: promptText, isZeroStatePrompt: false } });
+        const wcAttachments = Array.isArray(cfg.attachments)
+          ? cfg.attachments
+              .filter(a => a && a.blob_id && a.mime_type)
+              .map((a, idx) => {
+                const ext = a.mime_type === 'image/png' ? '.png'
+                  : a.mime_type === 'image/webp' ? '.webp'
+                  : a.mime_type === 'image/gif' ? '.gif'
+                  : a.mime_type === 'application/pdf' ? '.pdf'
+                  : '.jpg';
+                return {
+                  name: a.name || ('attachment_' + (idx + 1) + ext),
+                  blob: {
+                    blobId: a.blob_id,
+                    mimeType: a.mime_type,
+                    fileSource: 'FILE_SOURCE_USER_UPLOADED'
+                  }
+                };
+              })
+          : [];
+        const reqPrompt = Object.assign({}, reqObj, {
+          query: {
+            text: promptText,
+            isZeroStatePrompt: false,
+            ...(wcAttachments.length > 0 ? { attachments: wcAttachments } : {})
+          }
+        });
         if (cfg.isConfirmationResponse) {
           reqPrompt.isConfirmationResponse = true;
         } else if (mcpMention) {
@@ -1769,7 +1796,7 @@ const HELPER_BOOTSTRAP_JS: &str = r#"(() => {
     return true;
   };
   window.__omniNativeHelperInstalled = true;
-  window.__omniNativeHelperVersion = 10;
+  window.__omniNativeHelperVersion = 11;
   return true;
 })()"#;
 
@@ -1981,7 +2008,7 @@ async fn spawn_page_ws_worker(
                         Some(PageCmd::DispatchWebChannel { job_id, cfg_json, tx }) => {
                             pending_jobs.insert(job_id.clone(), tx);
                             let call_expr = format!(
-                                "(() => {{ if (window.__omniNativeHelperVersion !== 10 || typeof window.__omniWebChannelFetch !== 'function') {{ {HELPER_BOOTSTRAP_JS}; }} return window.__omniWebChannelFetch({}, {}); }})()",
+                                "(() => {{ if (window.__omniNativeHelperVersion !== 11 || typeof window.__omniWebChannelFetch !== 'function') {{ {HELPER_BOOTSTRAP_JS}; }} return window.__omniWebChannelFetch({}, {}); }})()",
                                 serde_json::to_string(&job_id).unwrap_or_else(|_| "\"\"".to_owned()),
                                 cfg_json,
                             );
